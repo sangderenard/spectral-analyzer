@@ -1047,8 +1047,7 @@ SK_API AcousticCoEvolverState* coevolver_create(
     st->modal_stride = modal_stride;
 
     /* How many FDTD sub-steps per audio sample */
-    float ratio = st->dt_audio / st->dt_fdtd;
-    st->substeps = (int)ceilf(ratio);
+    st->substeps = (int)ceilf(st->dt_audio / st->dt_fdtd);
     if (st->substeps < 1)  st->substeps = 1;
     if (st->substeps > MAX_SUBSTEPS) st->substeps = MAX_SUBSTEPS;
 

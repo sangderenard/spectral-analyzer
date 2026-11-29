@@ -1,0 +1,186 @@
+{
+  "saved_object": {
+    "derived": {
+      "massKg": 0.02
+    },
+    "design": {
+      "base-shape": "marble",
+      "kind": "cat_eye",
+      "seed": 5
+    },
+    "generator": "meowdoku-marble-object-v1",
+    "geometry_sha256": "b0e63e0ab75f4629f6b6c2b04c5017340b990699cb5b5d680728b9cda9a0201b",
+    "materials": {
+      "extra": {
+        "coated": 1,
+        "paintA": 1,
+        "paintB": 1
+      },
+      "index": {
+        "eye": 1,
+        "glass": 0
+      },
+      "tables": {
+        "enamel": {
+          "data": [
+            0.8999999761581421,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.0,
+            0.0,
+            1.0,
+            1.5199999809265137,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.0,
+            0.0,
+            0.0,
+            1.5199999809265137,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "stride": 16
+        },
+        "pbr": {
+          "data": [
+            0.8999999761581421,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.0,
+            0.0,
+            1.0,
+            1.5199999809265137,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.0,
+            0.0,
+            0.0,
+            1.5199999809265137,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "stride": 16
+        },
+        "phong": {
+          "data": [
+            0.8999999761581421,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.0,
+            0.0,
+            1.0,
+            1.5199999809265137,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.0,
+            0.0,
+            0.0,
+            1.5199999809265137,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "stride": 16
+        },
+        "texstack": {
+          "data": [
+            0.8999999761581421,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.0,
+            0.0,
+            1.0,
+            1.5199999809265137,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.8999999761581421,
+            0.0,
+            0.0,
+            0.0,
+            1.5199999809265137,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "stride": 16
+        }
+      }
+    },
+    "name": "Photo source",
+    "physical": {
+      "radius-mm": 25
+    },
+    "v": 1
+  },
+  "scene": {
+    "content_type": "application/octet-stream",
+    "encoding": "base64",
+    "blob": "TVJQMVQBAAACAAAAAAAAAHsib2JqZWN0X2RpZ2VzdCI6ICIxYzAzOTRmOGQzNzk2YTRlOTIyZTZlYmUyMTA2ZTRjNTg3N2Y3OTUzMjE1N2Q1NDZlZWEyNTc5ZDU4ODdjOTQxIiwgImV4cG9zdXJlX3NlY29uZHMiOiAxLCAidHJhbnNwb3J0IjogImZpeGVkOjMiLCAiZml4dHVyZXMiOiB7InZlcnRpY2VzIjogWzAsIDAsIDAuMiwgMC4wMSwgMCwgMC4yLCAwLCAwLjAxLCAwLjJdLCAibWF0ZXJpYWxfaWRzIjogWzBdLCAicGJyIjogWzAuMCwgMC4wLCAwLjAsIDEuMCwgMC4wLCAwLjAsIDAuMCwgMS4wLCAxLjAsIDAuNSwgMC4yNSwgMC4wLCAwLjAsIDAuMCwgMC4wLCAwLjBdLCAiZW1pc3NpdmVfbWF0ZXJpYWxfaWRzIjogWzBdfX0AAAAAAAAAAAAAgD8AAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgL8AAAAAAACAPwAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAQAAAA==",
+    "sha256": "ea54e0468e5194fd1766fb90a2ae8f5cc7e72178b2c9bdb3ab0a3213defe494e"
+  }
+}

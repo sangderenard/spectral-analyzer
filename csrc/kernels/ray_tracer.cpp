@@ -18673,7 +18673,12 @@ static void pipeline_wave_solver(RayPipelineState& ps)
  * `pipeline` is the opaque RayPipelineState* handle (never a C++ reference
  * across the DLL boundary). Returns the number of WaveIntents processed
  * this call (0 = queue was empty). */
-extern "C" __declspec(dllexport)
+extern "C"
+#ifdef _WIN32
+__declspec(dllexport)
+#else
+SK_API
+#endif
 int spectral_wave_t4_tick(void* pipeline)
 {
     if (!pipeline) return 0;

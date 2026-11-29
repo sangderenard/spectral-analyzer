@@ -282,3 +282,29 @@ def test_scalar_epoch_discard_is_explicit_and_never_claims_progressive_sum():
     assert r['discarded_epochs']==1 and r['discarded_entries']==1
     assert r['recent_discards'][0]['source_population_sha256']=='population-a'
     assert r['discarded_identity_digest'] and 'no cross-epoch accumulation' in r['mode']
+
+
+def test_response_lock_excludes_another_process_and_keeps_the_field_lock_independent(tmp_path):
+    """The photo API and publisher lease and prune the same files on Windows and Linux."""
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    from camera_designer.studio_field_package import package_lock
+    from camera_designer.studio_response_product import response_lock
+
+    snippet = """
+import sys
+from camera_designer.studio_response_product import response_lock
+try:
+    with response_lock(sys.argv[1], timeout=.1):
+        pass
+except TimeoutError:
+    raise SystemExit(3)
+"""
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1")
+    argv = [sys.executable, "-c", snippet, str(tmp_path)]
+    with response_lock(tmp_path), package_lock(tmp_path):
+        assert subprocess.run(argv, env=env, timeout=10).returncode == 3
+    assert subprocess.run(argv, env=env, timeout=10).returncode == 0

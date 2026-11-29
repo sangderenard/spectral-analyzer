@@ -60,14 +60,18 @@ def lease_name(package_id):
     return f'light-field-{package_id}.leases.json'
 
 
-@contextmanager
 def package_lock(directory, package_id=None, timeout=5.0):
+    return artifact_lock(Path(directory) / 'light-field-packages.lock', timeout,
+                         ValueError('field package lock is busy'))
+
+
+@contextmanager
+def artifact_lock(path, timeout, busy_error):
     """One bounded cross-process job lock for API leases and publisher pruning.
 
     The single lockfile is never unlinked, avoiding a second inode/handle lock
     domain while another process is waiting. No per-population lockfile growth.
     """
-    path = Path(directory) / 'light-field-packages.lock'
     if path.exists():
         info = path.lstat()
         require(stat.S_ISREG(info.st_mode) and not path.is_symlink()
@@ -90,7 +94,7 @@ def package_lock(directory, package_id=None, timeout=5.0):
                 locked = True
             except OSError:
                 if time.monotonic() >= until:
-                    raise ValueError('field package lock is busy') from None
+                    raise busy_error from None
                 time.sleep(.01)
         yield
     finally:

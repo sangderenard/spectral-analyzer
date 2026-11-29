@@ -1,8 +1,9 @@
 """Bounded publication of native copied component results, never raw history."""
-import contextlib,hashlib,json,os,re,time,uuid
+import hashlib,json,os,re,time,uuid
 from pathlib import Path
 import numpy as np
 from .studio_response_lineage import recipient_id
+from .studio_field_package import artifact_lock
 ROW=np.dtype([('pixel','<u4',(2,)),('recipient','<u4'),('component','<u4'),('rgb','<f4',(3,)),('availability','<f4'),('available','<u4'),('samples','<u4')])
 assert ROW.itemsize==40
 NAME=re.compile(r'^light-response-([0-9a-f]{32})\.bin$')
@@ -11,21 +12,9 @@ MAX_FILES=3
 LEASE_SECONDS=600
 
 
-@contextlib.contextmanager
-def response_lock(directory,timeout=5):
-    import msvcrt
-    path=Path(directory)/'light-response.lock'
-    with path.open('a+b') as stream:
-        stream.seek(0,2)
-        if stream.tell()==0:stream.write(b'0');stream.flush()
-        deadline=time.monotonic()+timeout
-        while True:
-            try:stream.seek(0);msvcrt.locking(stream.fileno(),msvcrt.LK_NBLCK,1);break
-            except OSError:
-                if time.monotonic()>=deadline:raise TimeoutError('response artifact lock busy')
-                time.sleep(.01)
-        try:yield
-        finally:stream.seek(0);msvcrt.locking(stream.fileno(),msvcrt.LK_UNLCK,1)
+def response_lock(directory, timeout=5):
+    return artifact_lock(Path(directory) / 'light-response.lock', timeout,
+                         TimeoutError('response artifact lock busy'))
 
 
 def encode_product(product):

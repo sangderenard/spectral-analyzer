@@ -179,6 +179,9 @@ def main():
         with np.load(payload, allow_pickle=False) as saved:
             _, _, stats, _ = prepare_photo_geometry(config, saved["vertices"], saved["material_ids"], saved["pbr"])
         print(json.dumps({"ok": True, "geometry_stats": stats}), flush=True)
+    except ImportError as error:
+        print(json.dumps({"ok": False, "kind": "dependency", "error": str(error)}), flush=True)
+        raise SystemExit(2)
     except Exception as error:
         print(json.dumps({"ok": False, "error": str(error)}), flush=True)
         raise SystemExit(2)

@@ -14382,7 +14382,7 @@ public:
          * >1 GB for the default hot set.  Per-dispatch readback makes GPU mode
          * PCIe/CPU-bound; the GPU buffer is allowed to keep accumulating until
          * the next scheduled readback.                                      */
-        const auto uv_now = Clock::now();
+        const auto uv_now = std::chrono::steady_clock::now();
         const bool do_uv_readback = !use_gpu_resident
             && n_uv_groups > 0 && st.uv_accum_total > 0
             && std::chrono::duration<double>(uv_now - last_uv_readback_t).count() >=

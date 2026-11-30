@@ -141,7 +141,9 @@ def with_region_media(source):
     new=region_boundary_helpers()
     source=source.replace(STUDIO_BOUNDARY_GLSL,new)
     old='(!boundary_only || (geom_tris[ti].v0.w>=1.0 && shade_tris[ti].mat_out.w<0.999))'
-    replacement='''(!boundary_only || ((geom_tris[ti].v0.w>=1.0 || geom_tris[ti].v0.w<=-1.0) && shade_tris[ti].mat_out.w<0.999)) && (studio_region_filter<0 || studio_matches_region(geom_tris[ti].v0.w,geom_tris[ti].e1.w,studio_region_filter))'''
+    # An opaque numeral still closes the host for point-in-volume queries.
+    # Ordinary hits use its own surface BSDF and opacity in studio_boundary.
+    replacement='''(!boundary_only || geom_tris[ti].v0.w<=-1.0 || (geom_tris[ti].v0.w>=1.0 && shade_tris[ti].mat_out.w<0.999)) && (studio_region_filter<0 || studio_matches_region(geom_tris[ti].v0.w,geom_tris[ti].e1.w,studio_region_filter))'''
     if source.count(old)!=1:raise RuntimeError('Studio BVH membership seam changed')
     source=source.replace(old,replacement)
     source=source.replace('if(!studio_boundary_step(tri,rd,', 'studio_region_hit_position=hp;\n            if(!studio_boundary_step(tri,rd,')
@@ -172,7 +174,7 @@ def with_region_spheres(source):
                           'studio_region_epsilon(ro)*ray_length/sphere.w')
     source=source.replace('Tri b=load_tri(hit);','Tri b=studio_hit_tri(hit,ro+rd*t);')
     old='if(boundary_only && !(geom_tris[ti].v0.w>=1.0 && shade_tris[ti].mat_out.w<0.999)) continue;'
-    new='''if(boundary_only && !((geom_tris[ti].v0.w>=1.0 || geom_tris[ti].v0.w<=-1.0) && shade_tris[ti].mat_out.w<0.999)) continue;
+    new='''if(boundary_only && !(geom_tris[ti].v0.w<=-1.0 || (geom_tris[ti].v0.w>=1.0 && shade_tris[ti].mat_out.w<0.999))) continue;
         if(studio_region_filter>=0 && !studio_matches_region(geom_tris[ti].v0.w,geom_tris[ti].e1.w,studio_region_filter))continue;'''
     if source.count(old)!=1:raise RuntimeError('Studio sphere membership seam changed')
     source=source.replace(old,new)
@@ -189,7 +191,9 @@ def with_region_spheres(source):
     source=source.replace(old_hit,new_hit)
     source=source.replace('Tri t=load_tri(ti);','''Tri t=load_tri(ti);
     if(studio_partition_hit && studio_region_filter<0 && ti==studio_partition_owner_triangle){
-        t.normal.xyz=studio_partition_normal;return t;
+        // The computed rod divider has its own transparent interface, even
+        // when the representative host triangle carries an opaque numeral.
+        t.normal.xyz=studio_partition_normal;t.mat_out.w=0.0;return t;
     }''',1)
     return source
 
@@ -238,7 +242,10 @@ def validate_region_records(records,geometry,shade,material_count):
         if np.any(np.asarray(shade)[fixed,7]!=0):
             raise ValueError('standalone boundaries require opacity zero')
     elif np.any(records[:,0]==4):raise ValueError('standalone records lack geometry')
-    if np.any(np.asarray(shade)[selected,7]!=0):
+    opacity=np.asarray(shade)[selected,7]
+    surface_ids=np.ascontiguousarray(np.asarray(shade)[selected,14],dtype=np.float32).view(np.uint32)
+    opaque_mark=(index==0)&(surface_ids!=records[index,1])&(surface_ids<material_count)&(opacity==1)
+    if np.any((opacity!=0)&~opaque_mark):
         raise ValueError('region boundaries require opacity zero')
     return np.ascontiguousarray(original if bundled else records)
 

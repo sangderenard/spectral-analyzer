@@ -26,6 +26,20 @@ def test_region_map_cannot_skip_or_double_assign_geometry():
     with pytest.raises(ValueError,match='cover'):validate_region_ranges(v,3,2)
 
 
+def test_opaque_numeral_has_a_surface_material_and_still_closes_the_host():
+    spec,owners,_=validate_region_ranges(fixture(),3,2)
+    g=np.zeros((3,16),np.float32)
+    tag_region_geometry(g,spec,owners,np.ones(3,bool),{0:0,1:1})
+    records=region_records_from_geometry(g)
+    shade=np.zeros_like(g)
+    shade[0,14]=np.int32(2).view(np.float32)
+    shade[0,7]=1
+    validate_region_records(records,g,shade,3)
+    shade[1,7]=1
+    with pytest.raises(ValueError,match='opacity'):
+        validate_region_records(records,g,shade,3)
+
+
 def test_shader_variants_share_native_optical_laws_and_leave_default_source_untouched():
     import subprocess,sys
     subprocess.run([sys.executable,'-c',"import demo_pluck_gl as renderer\nfor legacy,source in [(renderer._GPU_RAY_FIELD_CS,renderer._GPU_RAY_FIELD_REGION_CS),\n                      (renderer._GPU_SENSOR_CS,renderer._GPU_SENSOR_REGION_CS)]:\n    assert 'studio_active[32]' not in legacy\n    assert 'studio_active[32]' in source\n    assert source.index('float studio_region_epsilon(vec3 p);') < source.index('bool hit_tri(')\n    assert 'studio_legacy_boundary_step(resolved' in source\n    assert 'studio_classify_regions(studio_region_hit_position+rd*studio_region_epsilon(studio_region_hit_position),rd)' in source\n    assert 'studio_matches_region(geom_tris[ti].v0.w,geom_tris[ti].e1.w,studio_region_filter)' in source\n    assert 'studio_region_hit_position=hp;' in source\n    assert '__SENSOR_HISTORY_HELPERS__' not in source\n    assert '__SENSOR_EVIDENCE_HELPERS__' not in source"],check=True,timeout=20)

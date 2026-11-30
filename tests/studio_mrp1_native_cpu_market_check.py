@@ -26,7 +26,9 @@ def main():
     parser.add_argument("--nodus", required=True, type=Path)
     parser.add_argument("--headless-lib", required=True, type=Path)
     parser.add_argument("--native-module-dir", required=True, type=Path)
+    parser.add_argument("--product-out", type=Path, help="save the accepted native columns as a pickle-free NPZ")
     args = parser.parse_args()
+    product_out = args.product_out.resolve() if args.product_out else None
     spectral = Path(__file__).resolve().parents[1]
     native_dir = args.native_module_dir.resolve(strict=True)
     library = args.headless_lib.resolve(strict=True)
@@ -100,7 +102,10 @@ def main():
             finally:
                 tracer.stop_pipeline()
 
+        verified = None
+
         def commit(product):
+            nonlocal verified
             data = studio_agent.product_bytes(product, content_type="application/octet-stream")
             with np.load(io.BytesIO(data), allow_pickle=False) as rows:
                 if rows["kind"].tolist() != [0, 2] or rows["hit_tri"].tolist() != [45089, -1]:
@@ -110,6 +115,7 @@ def main():
                 receipt.update(bytes=len(data), sha256=product["sha256"], columns=len(rows.files),
                                position_columns_sha256=hashlib.sha256(selected).hexdigest(),
                                hit=int(rows["hit_tri"][0]), hit_z=float(rows["pos"][0, 2]))
+            verified = data
             return 1
 
         producer = studio_product_nodus.StudioProductProducer(contract, prefix=prefix, results=results, commit=commit)
@@ -139,6 +145,10 @@ def main():
         if not producer.admitted_seen or replies != [(33, 1, True)] or "sha256" not in receipt:
             raise TimeoutError("incomplete native submission/commit/receipt")
         receipt["host"], receipt["generation"], receipt["accepted"] = replies[0]
+        if product_out:
+            if verified is None:
+                raise RuntimeError("accepted receipt has no native columns")
+            product_out.write_bytes(verified)
         print(json.dumps(receipt, sort_keys=True))
 
 

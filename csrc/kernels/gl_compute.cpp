@@ -432,7 +432,7 @@ GLuint gl_compute_build_program2(const char* main_source, const char* preamble,
 
 #else  /* !_WIN32 — stub implementation for non-Windows platforms */
 
-bool gl_compute_create_context(GlComputeContext* ctx, void* /*hShareContext*/) {
+bool gl_compute_create_context(GlComputeContext* ctx, void* /*hShareContext*/, void* /*hShareDC*/) {
     if (ctx) snprintf(ctx->error, sizeof(ctx->error),
                       "gl_compute: not supported on this platform");
     return false;

@@ -23,6 +23,9 @@
 #  endif
 #  include <windows.h>
 #  include <GL/gl.h>          /* base GL 1.1 types + constants from Windows SDK */
+#elif defined(__linux__)
+/* The CPU module shares native GL declarations; its WGL context stays unavailable. */
+#  include <GL/gl.h>
 #else
 /* Non-Windows stub types so the header parses on other platforms. */
 typedef unsigned int   GLenum;

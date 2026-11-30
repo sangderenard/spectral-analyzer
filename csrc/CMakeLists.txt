@@ -79,6 +79,9 @@ spectral_common_settings(_spectral_kernels)
 if(WIN32)
   # gl_compute resolves GL entry points through wglGetProcAddress.
   target_link_libraries(_spectral_kernels PRIVATE opengl32)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(OpenGL REQUIRED)
+  target_link_libraries(_spectral_kernels PRIVATE OpenGL::GL)
 endif()
 set_target_properties(_spectral_kernels PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${SPECTRAL_ROOT}"

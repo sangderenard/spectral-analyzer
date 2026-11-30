@@ -64,6 +64,20 @@ def test_original_native_triangle_emitter_samples_named_power(key):
     assert roots[:,10].sum()==pytest.approx(.005*len(wavelengths),rel=1e-5)
     assert len(native_emissive_sources(scene(ref(key,0)),wavelengths,ray_budget=30))==0
 
+
+def test_named_emitter_camera_bands_follow_wavelength_across_source_order():
+    from camera_designer.studio_native_emitters import native_emissive_sources,area_nee_records
+    source=ref('fluorescent_warm_white')
+    outputs=[]
+    for wavelengths in ([.45,.55,.65],[.65,.55,.45]):
+        prepared=scene(source,wavelengths)
+        roots=native_emissive_sources(prepared,wavelengths,ray_budget=30)
+        camera=area_nee_records(roots,*prepared[:4])
+        outputs.append((dict((int(round(float(f))),float(roots[roots[:,8]==f,10].sum()))
+                             for f in np.unique(roots[:,8])),camera[:,4:7]))
+    assert outputs[0][0]==pytest.approx(outputs[1][0],rel=2e-6)
+    np.testing.assert_allclose(outputs[0][1],outputs[1][1],rtol=2e-6)
+
 @pytest.mark.parametrize('bad',[10**400,float('inf'),float('nan')])
 def test_oversized_gain_rejected_as_value_error(bad):
     value=ref(KEYS[0]);value['gain']=bad

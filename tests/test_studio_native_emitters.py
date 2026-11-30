@@ -65,6 +65,20 @@ def test_slice_cannot_turn_on_unprepared_spectral_band():
         reweight_native_sources(roots,scene[1],scene[2],fixture((1.,2.,0.))[2])
 
 
+def test_camera_and_slice_refuse_a_nearest_but_wrong_wavelength():
+    scene=fixture((1.,2.,3.))
+    roots=native_emissive_sources(scene,[.45,.55,.65],ray_budget=60)
+    wrong_roots=roots.copy()
+    wrong_roots[0,8]*=1.05
+    with pytest.raises(ValueError,match='wavelength does not match'):
+        reweight_native_sources(wrong_roots,scene[1],scene[2],scene[2])
+    wrong_materials=scene[2].copy().reshape(-1,32,12)
+    red=np.argmin(abs(wrong_materials[0,:,0]-299792458./650e-9))
+    wrong_materials[0,red,0]*=1.05
+    with pytest.raises(ValueError,match='lacks the requested wavelength'):
+        area_nee_records(roots,scene[0],scene[1],wrong_materials.reshape(-1,12),scene[3])
+
+
 def test_timed_geometry_slice_moves_prepared_roots_without_changing_exposure_energy():
     scene=fixture((1.,2.,3.))
     roots=native_emissive_sources(scene,[.45,.55,.65],ray_budget=120)

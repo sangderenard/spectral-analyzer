@@ -85,6 +85,10 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42):
         roots=np.sort(roots,order='subpath_id');spectra=np.sort(spectra,order='subpath_id')
         if not np.array_equal(roots['subpath_id'],spectra['subpath_id']):
             raise RuntimeError('native emitter spectral/root identity mismatch')
+        band_ids=spectra['band_id'].astype(np.int64)
+        if np.any(band_ids>=bands) or not np.allclose(
+                spectra['frequency_hz'],frequencies[band_ids],rtol=2e-6,atol=0.):
+            raise RuntimeError('native emitter root frequency does not match its material band')
         totals=np.zeros((len(selected),bands),np.float64)
         np.add.at(totals,(roots['tri_id'],spectra['band_id']),spectra['beta_re'])
         expected_energy=area[:,None]*emission
@@ -133,6 +137,8 @@ def reweight_native_sources(roots, shade, baseline_materials, current_materials)
     valid=base_table[:,:,0]>0
     nearest=np.argmin(np.where(valid,abs(base_table[:,:,0]-rows[:,None,8]),np.inf),axis=1)
     indices=np.arange(len(rows))
+    if not np.allclose(base_table[indices,nearest,0],rows[:,8],rtol=2e-6,atol=0.):
+        raise ValueError('native root wavelength does not match prepared material band')
     old=base_table[indices,nearest,5]
     new=current_table[indices,nearest,5]
     if np.any(~valid[indices,nearest]) or np.any(old<=0) or np.any(new<0):
@@ -287,6 +293,8 @@ def area_nee_records(sources, geom, shade, materials, triangles):
         valid=table[mids,:,0]>0
         distance=np.where(valid,abs(table[mids,:,0]-frequency),np.inf)
         nearest=np.argmin(distance,axis=1)
+        if not np.allclose(table[mids,nearest,0],frequency,rtol=2e-6,atol=0.):
+            raise ValueError('area NEE material lacks the requested wavelength')
         out[:,4+band]=table[mids,nearest,5]
     out[:,9]=ids+1  # camera-only packet.y: native emitting triangle identity
     return np.ascontiguousarray(out)

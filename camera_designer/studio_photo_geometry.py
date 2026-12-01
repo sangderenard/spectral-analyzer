@@ -19,7 +19,8 @@ def camera_geometry_key(camera, target_default):
             tuple(np.asarray(camera.get("target_m", target_default), np.float32)),
             float(camera.get("aperture_radius_m", .005)),
             int(camera.get("aperture_blades", 0)),
-            float(camera.get("aperture_rotation_radians", 0)))
+            float(camera.get("aperture_rotation_radians", 0)),
+            camera.get("optical_mode", "analytical"))
 
 
 def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_lineage_out=None,
@@ -43,6 +44,11 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     camera_visible = config.get("camera_visible", True)
     if type(camera_visible) is not bool:
         raise ValueError("camera_visible must be boolean")
+    compound_camera = camera.get("optical_mode", "analytical") == "compound-four-group"
+    if compound_camera:
+        # The analytical housing puts a pupil at the front vertex. Its shell
+        # blocks valid off-axis exits from the four-group physical lens.
+        camera_visible = False
     preset = thin_lens_housing_preset(camera)
     checker = config.get("checker", {})
     checker_pos = checker.get("center_m", [0, 0, .30])
@@ -162,7 +168,10 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         "eye_m": list(map(float, eye)), "target_m": list(map(float, target)),
         "pupil_radius_m": float(preset.aperture_stop.r_outer),
         "front_clearance_m": float(preset.aperture_stop.thickness_m),
-        "optics": "analytical thin lens; native nonrefractive housing behind pupil",
+        "optics": ("solved four-group exact spectral conics; per-frame physical film focus"
+                   if compound_camera else
+                   "analytical thin lens; native nonrefractive housing behind pupil"),
+        "housing_visible": camera_visible,
     }
     if response_lineage_out is not None:
         response_lineage_out.update(response_lineage.snapshot(

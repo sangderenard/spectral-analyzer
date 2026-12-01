@@ -149,14 +149,22 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
                                          n_blades=camera.get("aperture_blades", 0),
                                          aperture_rot=camera.get("aperture_rotation_radians", 0))
                     optical_mode = camera.get('optical_mode', 'analytical')
-                    if optical_mode == 'compound-four-group':
+                    if optical_mode in ('compound-four-group', 'compound-manifest-four-group'):
                         if config.get('transport') != 'fixed:3':
                             raise ValueError('live compound camera requires fixed:3 transport')
-                        from camera_designer.studio_compound_sensor import four_group_camera
-                        accumulator.set_compound_lens(four_group_camera(
-                            (.650, .550, .450), camera['focus_distance_m'],
-                            camera['aperture_radius_m'],
-                            camera.get('compound_focal_length_m', .0493781064)))
+                        if optical_mode == 'compound-manifest-four-group':
+                            from camera_designer.studio_compound_sensor import manifest_four_group_camera
+                            lens = manifest_four_group_camera(
+                                (.650, .550, .450), camera['focus_distance_m'],
+                                camera['aperture_radius_m'], camera['compound_zoom'],
+                                camera['compound_glass'])
+                        else:
+                            from camera_designer.studio_compound_sensor import four_group_camera
+                            lens = four_group_camera(
+                                (.650, .550, .450), camera['focus_distance_m'],
+                                camera['aperture_radius_m'],
+                                camera.get('compound_focal_length_m', .0493781064))
+                        accumulator.set_compound_lens(lens)
                     elif optical_mode == 'analytical':
                         if getattr(accumulator, '_compound_lens_spec', None) is not None:
                             accumulator.set_compound_lens(None)

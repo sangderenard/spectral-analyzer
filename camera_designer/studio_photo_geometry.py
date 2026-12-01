@@ -44,7 +44,8 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     camera_visible = config.get("camera_visible", True)
     if type(camera_visible) is not bool:
         raise ValueError("camera_visible must be boolean")
-    compound_camera = camera.get("optical_mode", "analytical") == "compound-four-group"
+    compound_camera = camera.get("optical_mode", "analytical") in (
+        "compound-four-group", "compound-manifest-four-group")
     if compound_camera:
         # The analytical housing puts a pupil at the front vertex. Its shell
         # blocks valid off-axis exits from the four-group physical lens.

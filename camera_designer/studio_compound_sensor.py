@@ -21,32 +21,40 @@ def _base_lens(wavelengths: tuple[float, ...]):
     return _compound_lens_from_scene(SceneConfig(), sidecar)
 
 
-def four_group_camera(wavelengths_um, focus_distance_m: float,
-                      aperture_radius_m: float) -> dict:
-    """Scale the repository's solved positive-power optical train to 50 mm.
+@lru_cache(maxsize=32)
+def _manifest_lens(wavelengths: tuple[float, ...], zoom: float, glass: str):
+    """Use the original six-by-six camera manifest and optical-design solve."""
+    from dataclasses import replace
+    from camera_designer.camera_preset import GLASS_CATALOG
+    from camera_software.camera_manifest import default_camera_manifest
+    from camera_software.camera_preparation import apply_camera_manifest_to_lab_scene
+    from thick_lens_focus_lab import (
+        SceneConfig, FreeFrequencySidecar, _scene_lenses, _compound_lens_from_stack,
+    )
 
-    Focusing intersects a near-axis real ray from the selected scene distance
-    with the film plane.  This moves the film every frame; it does not alter the
-    authored conics or replace them with a thin-lens focus formula.
-    """
-    wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
-    if wavelengths.size != 3 or not np.all(np.isfinite(wavelengths)):
-        raise ValueError("the Studio compound camera requires fixed:3 wavelength lanes")
-    distance = float(focus_distance_m)
-    if not np.isfinite(distance) or distance <= 0.10:
-        raise ValueError("compound focus distance must exceed 0.10 m")
-    lens = deepcopy(_base_lens(tuple(float(w) for w in wavelengths)))
+    material = GLASS_CATALOG[glass]
+    manifest = default_camera_manifest()
+    manifest["lens"].update(zoom=zoom, glass=glass, default_ior=float(material.n_d))
+    scene = SceneConfig()
+    apply_camera_manifest_to_lab_scene(scene, manifest)
+    scene.focus_distance_m = 1.0  # Keep the original validated group solve.
+    stack = _scene_lenses(scene)
+    if len(stack) != 4 or getattr(scene, "_exact_fixed_back_design_id", None) != id(scene.optical_design):
+        raise ValueError("the original four-group design did not solve this zoom/material")
+    stack = [replace(group, glass=glass) for group in stack]
+    sidecar = FreeFrequencySidecar.from_prepared(np.asarray(wavelengths) * 1000.0)
+    return _compound_lens_from_stack(stack, scene.iris_aperture, sidecar)
+
+
+def _film_camera(lens, wavelengths: np.ndarray, distance: float,
+                 aperture_radius_m: float) -> dict:
     front = min(element.x_pos for element in lens.elements)
-    scale = 0.6  # The solved 82.3 mm train becomes a 49.4 mm camera.
     front_x = -0.06
     for element in lens.elements:
-        element.x_pos = front_x + (element.x_pos - front) * scale
-        for field in ("R_curvature", "aperture_r", "r_clear"):
-            if hasattr(element, field):
-                setattr(element, field, float(getattr(element, field)) * scale)
+        element.x_pos += front_x - front
     stops = [element for element in lens.elements if hasattr(element, "r_clear")]
     if len(stops) != 1:
-        raise ValueError("the solved optical train must have one physical stop")
+        raise ValueError("the optical train must have one physical stop")
     stop = stops[0]
     requested_radius = float(aperture_radius_m)
     if not np.isfinite(requested_radius) or requested_radius <= 0.0:
@@ -54,7 +62,6 @@ def four_group_camera(wavelengths_um, focus_distance_m: float,
     stop.r_clear = min(stop.r_clear, requested_radius)
 
     # A paraxial scene ray through the exact surfaces lands at the film gate.
-    # The direction aims at the first physical conic, not at a fitted pupil.
     origin = np.asarray([front_x - distance, 0.0, 0.0], np.float64)
     direction = np.asarray([distance, 0.001, 0.0], np.float64)
     traced = lens.trace(origin, direction)
@@ -71,6 +78,56 @@ def four_group_camera(wavelengths_um, focus_distance_m: float,
                 stop_x=float(stop.x_pos), stop_radius=float(stop.r_clear),
                 film_width=0.0336, focal_length_m=float(lens.f_eff),
                 focus_distance_m=distance)
+
+
+def manifest_four_group_camera(wavelengths_um, focus_distance_m: float,
+                               aperture_radius_m: float, zoom: float,
+                               glass: str = "BK7") -> dict:
+    """Original manifest zoom/group geometry and named glass dispersion."""
+    wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
+    if wavelengths.size != 3 or not np.all(np.isfinite(wavelengths)):
+        raise ValueError("the Studio compound camera requires fixed:3 wavelength lanes")
+    distance = float(focus_distance_m)
+    if not np.isfinite(distance) or distance < .10:
+        raise ValueError("compound focus distance must be at least 0.10 m")
+    zoom = float(zoom)
+    if not np.isfinite(zoom) or not .5 <= zoom <= 1.0:
+        raise ValueError("validated original four-group zoom is 0.5–1.0")
+    if glass not in ("BK7", "SiO2"):
+        raise ValueError("the original Studio glass must be BK7 or SiO2")
+    lens = deepcopy(_manifest_lens(tuple(float(w) for w in wavelengths), zoom, glass))
+    result = _film_camera(lens, wavelengths, distance, aperture_radius_m)
+    result.update(source="camera_software.camera_manifest", zoom=zoom, glass=glass)
+    return result
+
+
+def four_group_camera(wavelengths_um, focus_distance_m: float,
+                      aperture_radius_m: float,
+                      focal_length_m: float = 0.0493781064) -> dict:
+    """Scale the repository's solved positive-power optical train to the chosen focal length.
+
+    Focusing intersects a near-axis real ray from the selected scene distance
+    with the film plane.  This moves the film every frame; it does not alter the
+    authored conics or replace them with a thin-lens focus formula.
+    """
+    wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
+    if wavelengths.size != 3 or not np.all(np.isfinite(wavelengths)):
+        raise ValueError("the Studio compound camera requires fixed:3 wavelength lanes")
+    distance = float(focus_distance_m)
+    if not np.isfinite(distance) or distance < 0.10:
+        raise ValueError("compound focus distance must be at least 0.10 m")
+    target_focal = float(focal_length_m)
+    if not np.isfinite(target_focal) or not 0.035 <= target_focal <= 0.085:
+        raise ValueError("compound focal length must be 35–85 mm")
+    lens = deepcopy(_base_lens(tuple(float(w) for w in wavelengths)))
+    front = min(element.x_pos for element in lens.elements)
+    scale = target_focal / float(lens.f_eff)
+    for element in lens.elements:
+        element.x_pos = front + (element.x_pos - front) * scale
+        for field in ("R_curvature", "aperture_r", "r_clear"):
+            if hasattr(element, field):
+                setattr(element, field, float(getattr(element, field)) * scale)
+    return _film_camera(lens, wavelengths, distance, aperture_radius_m)
 
 
 COMPOUND_SENSOR_GLSL = r"""

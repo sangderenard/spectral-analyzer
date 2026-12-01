@@ -1048,18 +1048,24 @@ def run(payload: Path, config_path: Path, output: Path, *,
         sensor_spheres = lane['spheres'] if lane is not None else sphere_regions
         sensor_stats = lane['stats'] if lane is not None else geometry_stats
         optical_mode = frame_camera.get('optical_mode', 'analytical')
-        if optical_mode not in ('analytical', 'compound-four-group'):
+        if optical_mode not in ('analytical', 'compound-four-group', 'compound-manifest-four-group'):
             raise ValueError('unsupported Studio optical_mode')
         compound_lens_spec = None
-        if optical_mode == 'compound-four-group':
+        if optical_mode in ('compound-four-group', 'compound-manifest-four-group'):
             if sensor_transport != 'fixed:3' or response_requested:
-                raise ValueError('compound-four-group currently requires ordinary fixed:3 photo transport')
-            from camera_designer.studio_compound_sensor import four_group_camera
-            compound_lens_spec = four_group_camera(
-                (.650, .550, .450),
-                frame_camera.get('focus_distance_m', .23),
-                frame_camera.get('aperture_radius_m', .005),
-            )
+                raise ValueError('compound camera currently requires ordinary fixed:3 photo transport')
+            if optical_mode == 'compound-manifest-four-group':
+                from camera_designer.studio_compound_sensor import manifest_four_group_camera
+                compound_lens_spec = manifest_four_group_camera(
+                    (.650, .550, .450), frame_camera['focus_distance_m'],
+                    frame_camera['aperture_radius_m'], frame_camera['compound_zoom'],
+                    frame_camera['compound_glass'])
+            else:
+                from camera_designer.studio_compound_sensor import four_group_camera
+                compound_lens_spec = four_group_camera(
+                    (.650, .550, .450), frame_camera.get('focus_distance_m', .23),
+                    frame_camera.get('aperture_radius_m', .005),
+                    frame_camera.get('compound_focal_length_m', .0493781064))
         device_limits=_sensor_device_limits(sensor_width,sensor_height)
         print(json.dumps({"sensor_device_limits":device_limits}),flush=True)
         response_owner=None

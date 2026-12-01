@@ -484,7 +484,9 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
                       "fixed:4@450,550,650,850nm" if transport == "fixed:4" else
                       "fixed:3@450,550,650nm" if transport == "fixed:3"
                       else "fixed:1@587.5618nm"),
-        "camera": "Spectral analytical thin lens",
+        "camera": ("Spectral exact four-group compound lens"
+                   if getattr(accumulator, '_compound_lens_spec', None) is not None
+                   else "Spectral analytical thin lens"),
     }
     if getattr(accumulator, "_has_rod_bundle", False):
         from camera_designer.studio_rod_bundle_gpu import read_bundle_failures
@@ -1045,6 +1047,19 @@ def run(payload: Path, config_path: Path, output: Path, *,
         sensor_nodes = lane['nodes'] if lane is not None else nodes
         sensor_spheres = lane['spheres'] if lane is not None else sphere_regions
         sensor_stats = lane['stats'] if lane is not None else geometry_stats
+        optical_mode = frame_camera.get('optical_mode', 'analytical')
+        if optical_mode not in ('analytical', 'compound-four-group'):
+            raise ValueError('unsupported Studio optical_mode')
+        compound_lens_spec = None
+        if optical_mode == 'compound-four-group':
+            if sensor_transport != 'fixed:3' or response_requested:
+                raise ValueError('compound-four-group currently requires ordinary fixed:3 photo transport')
+            from camera_designer.studio_compound_sensor import four_group_camera
+            compound_lens_spec = four_group_camera(
+                (.650, .550, .450),
+                frame_camera.get('focus_distance_m', .23),
+                frame_camera.get('aperture_radius_m', .005),
+            )
         device_limits=_sensor_device_limits(sensor_width,sensor_height)
         print(json.dumps({"sensor_device_limits":device_limits}),flush=True)
         response_owner=None
@@ -1084,6 +1099,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
             ssbo_native_pbr=sensor_state["native_pbr_ssbo"],
             volume_extinction=sensor_state.get("volume_extinction"),
             surface_transport=surface_transport,
+            compound_lens_spec=compound_lens_spec,
             **({"light_field_information":response_owner} if response_owner is not None else {}),
         )
         if response_requested:sensor_state['response_camera_accumulator']=accumulator

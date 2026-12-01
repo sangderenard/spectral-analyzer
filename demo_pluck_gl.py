@@ -4767,9 +4767,8 @@ layout(std430, binding = 9) readonly buffer TriShadeBuf { TriShade shade_tris[];
 layout(std430, binding = 10) readonly buffer MatBuf     { float    mat_buf[];    };
 layout(std430, binding = 1) readonly buffer NodeBuf     { Node     nodes[];      };
 layout(std430, binding = 2) readonly buffer TriIdBuf    { int      tri_ids[];    };
-// Bindings 3-4: reserved (previously used for per-pixel manifold ray dirs/OPLs).
-layout(std430, binding = 3) readonly buffer RayDirBuf { float ray_dirs[]; };
-layout(std430, binding = 4) readonly buffer RayOplBuf { float ray_opls[]; };
+// Exact 14949 spectral conic prescription, shared with native T2.
+layout(std430, binding = 3) readonly buffer CompoundLensBuf { float lens_payload[]; };
 
 // Binding 5 is the same bdpt_sources buffer the forward field tracer bound
 // (persists across program switches; this shader never rebinds it). Read-only
@@ -4877,7 +4876,12 @@ uniform vec2  uTiltShift;
 uniform int   uNBlades;       // 0 = circle; >=3 = regular N-gon
 uniform float uApertureRot;   // first blade edge angle, radians
 uniform vec2  uLensTilt;      // Scheimpflug (x=nod, y=pan) radians — per-ray focus dist modulation
-uniform int   uUseManifold;   // 0 = analytical thin-lens; 1 = read precomputed ray dirs from SSBO
+uniform int   uUseManifold;   // 0 = analytical thin lens; 2 = exact compound lens
+uniform float uCompoundFilmX;
+uniform float uCompoundFrontX;
+uniform float uCompoundStopX;
+uniform float uCompoundStopRadius;
+uniform float uCompoundFilmWidth;
 uniform vec3  uBoxMin;
 uniform vec3  uBoxMax;
 uniform ivec3 uDims;
@@ -5187,6 +5191,7 @@ bool box_intersect(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax,
     return t_out > t_in;
 }
 
+__STUDIO_COMPOUND_LENS_HELPERS__
 void main() {
     ivec2 tile_xy = ivec2(gl_GlobalInvocationID.xy);
     uint dispatch_w = uint(gl_NumWorkGroups.x) * uint(gl_WorkGroupSize.x);
@@ -5246,13 +5251,13 @@ void main() {
         }
         vec3 ro   = uCamEye;
         vec3 rd;
-        if (uUseManifold != 0) {
-            // Manifold path: precomputed world ray direction for this pixel.
-            // The CPU batch-interpolated all pixels; we just index into the result.
-            int px_idx = px.x + px.y * uSensorSize.x;
-            rd = normalize(vec3(ray_dirs[px_idx * 3],
-                                ray_dirs[px_idx * 3 + 1],
-                                ray_dirs[px_idx * 3 + 2]));
+        int compound_band = -1;
+        float compound_transmission = 1.0;
+        if (uUseManifold == 2) {
+            compound_band = int((uint(s) + uint(uSeed) + uint(sensor_px.x)
+                             + uint(sensor_px.y) * uint(full_size.x)) % uint(nl));
+            if (!studio_compound_exit(pu, pv, compound_band, rng,
+                                      ro, rd, compound_transmission)) continue;
         } else {
             // Analytical thin-lens path.
             float fu  = ((pu - 0.5) * 2.0 + uTiltShift.x) * uCamFovTan * uCamAspect;
@@ -5299,7 +5304,9 @@ void main() {
         // Disjoint estimators: NEE owns the next emitter after a diffuse
         // scatter. Camera and delta/specular emitter hits retain emission.
         bool emission_via_bsdf = true;
-        for (int i = 0; i < 8; i++) throughput[i] = 1.0;
+        for (int i = 0; i < 8; i++)
+            throughput[i] = compound_band < 0 ? 1.0 :
+                (i == compound_band ? compound_transmission * float(nl) : 0.0);
 
         for (int bounce = 0; bounce <= uMaxBounces; ++bounce) {
             float surf_t;
@@ -5531,6 +5538,8 @@ void main() {
 # Reads the RGBA32F sensor texture, divides by sample count (.a), tonemaps.
 # ─────────────────────────────────────────────────────────────────────────────
 _GPU_SENSOR_CS = _GPU_SENSOR_CS.replace("__FIXED3_SPECTRAL_HELPERS__", FIXED3_SPECTRAL_GLSL)
+from camera_designer.studio_compound_sensor import with_compound_sensor
+_GPU_SENSOR_CS = with_compound_sensor(_GPU_SENSOR_CS)
 _GPU_SENSOR_CS = _GPU_SENSOR_CS.replace("__STUDIO_BOUNDARY_HELPERS__", STUDIO_DIFFUSE_GLSL + STUDIO_REFLECTOR_GLSL + STUDIO_BOUNDARY_GLSL)
 from camera_designer.studio_sphere_regions import with_sphere_regions
 from camera_designer.studio_region_gpu import with_region_media, with_region_spheres, validate_region_records, region_records_from_geometry
@@ -10340,7 +10349,8 @@ class SensorAccumulator:
                  *, lens_tilt: tuple[float, float] = (0.0, 0.0),
                  full_sensor_size: tuple[int, int] | None = None,
                  sensor_origin: tuple[int, int] = (0, 0),
-                 volume_extinction=None,surface_transport=None,camera_interval_observer=None,field_continuation=False,light_field_information=None):
+                 volume_extinction=None,surface_transport=None,camera_interval_observer=None,field_continuation=False,light_field_information=None,
+                 compound_lens_spec=None):
         (self._w, self._h), self._full_sensor_size, self._sensor_origin = _sensor_tile_coordinates(
             sensor_w, sensor_h, full_sensor_size, sensor_origin)
         # Borrow the prebuilt field; its owner outlives every camera accumulator.
@@ -10359,6 +10369,18 @@ class SensorAccumulator:
             from camera_designer.studio_field_continuation import separate_field_continuation
             sensor_shader_source = separate_field_continuation(sensor_shader_source, enabled=True)
         self._field_continuation = bool(field_continuation)
+        if compound_lens_spec is not None:
+            payload = np.ascontiguousarray(compound_lens_spec['payload'], np.float32).reshape(-1)
+            if payload.size < 8 or payload[0] != np.float32(14949) or int(payload[1]) > 24:
+                raise ValueError('invalid exact compound lens payload')
+            if camera_interval_observer is not None or light_field_information is not None:
+                raise ValueError('compound camera response evidence requires a spectral ray lineage')
+            self._compound_lens_payload = payload
+            self._compound_lens_spec = compound_lens_spec
+        else:
+            self._compound_lens_payload = None
+            self._compound_lens_spec = None
+        self._ssbo_compound_lens = 0
         self._light_field_information = light_field_information
         if light_field_information is not None:
             from camera_designer.studio_sensor_evidence import StudioResponseEvidence
@@ -10544,6 +10566,13 @@ class SensorAccumulator:
             self._active = False
         else:
             print(f"  [SensorAccumulator] compute shader linked OK  {self._w}x{self._h}  rows_per_frame={self._rows_per_frame}", flush=True)
+        if self._active and self._compound_lens_payload is not None:
+            from OpenGL.GL import glGenBuffers, glBindBuffer, glBufferData, GL_SHADER_STORAGE_BUFFER, GL_STATIC_DRAW
+            self._ssbo_compound_lens = int(glGenBuffers(1))
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, self._ssbo_compound_lens)
+            glBufferData(GL_SHADER_STORAGE_BUFFER, self._compound_lens_payload.nbytes,
+                         self._compound_lens_payload, GL_STATIC_DRAW)
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
         self._gx = max(1, int(math.ceil(self._w / 16.0)))
 
     def enable_sample_evidence(self):
@@ -10771,6 +10800,29 @@ class SensorAccumulator:
         """No-op: manifold data is packed into EmissionProfileBuf by build_gpu_tensor()."""
         self._has_manifold = True
 
+    def set_compound_lens(self, spec) -> None:
+        """Install one exact conic prescription at a complete live sweep boundary."""
+        from OpenGL.GL import (glGenBuffers, glDeleteBuffers, glBindBuffer,
+                               glBufferData, GL_SHADER_STORAGE_BUFFER, GL_STATIC_DRAW)
+        if spec is None:
+            if self._ssbo_compound_lens:
+                glDeleteBuffers(1, [self._ssbo_compound_lens])
+                self._ssbo_compound_lens = 0
+            self._compound_lens_payload = self._compound_lens_spec = None
+            return
+        if self._camera_interval_observer is not None:
+            raise ValueError('compound camera response evidence requires a spectral ray lineage')
+        payload = np.ascontiguousarray(spec['payload'], np.float32).reshape(-1)
+        if payload.size < 8 or payload[0] != np.float32(14949) or not 1 <= int(payload[1]) <= 24:
+            raise ValueError('invalid exact compound lens payload')
+        if not self._ssbo_compound_lens:
+            self._ssbo_compound_lens = int(glGenBuffers(1))
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, self._ssbo_compound_lens)
+        glBufferData(GL_SHADER_STORAGE_BUFFER, payload.nbytes, payload, GL_STATIC_DRAW)
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
+        self._compound_lens_payload = payload
+        self._compound_lens_spec = spec
+
     def set_camera(self, camera_eye, camera_target, *, fov_deg: float,
                    aperture_radius: float | None = None,
                    focus_dist: float | None = None,
@@ -10982,6 +11034,8 @@ class SensorAccumulator:
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, self._ssbo_tris)
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, self._ssbo_nodes)
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, self._ssbo_ids)
+        if self._ssbo_compound_lens:
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, self._ssbo_compound_lens)
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, self._ssbo_shade)
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 10, self._ssbo_mat)
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING_STUDIO_NATIVE_PBR, self._ssbo_native_pbr)
@@ -11021,6 +11075,14 @@ class SensorAccumulator:
         _u1i(b'uNEEFullSpectrum', int(full_spectrum_nee))
         _u1i(b'uNEEAreaSources', int(self._nee_area_sources))
         _u1i(b'uSamplesPerPixel', max(1, int(self._samples_per_pixel)))
+        _u1i(b'uUseManifold', 2 if self._ssbo_compound_lens else 0)
+        if self._ssbo_compound_lens:
+            for name, key in ((b'uCompoundFilmX','film_x'),
+                              (b'uCompoundFrontX','front_x'),
+                              (b'uCompoundStopX','stop_x'),
+                              (b'uCompoundStopRadius','stop_radius'),
+                              (b'uCompoundFilmWidth','film_width')):
+                _u1f(name, self._compound_lens_spec[key])
         _u1i(b'uMaxBounces',      self._max_bounces)
         _u1i(b'uVolSteps',        self._vs)
         _u1f(b'uRayFieldScale',   self._rfs)
@@ -11201,11 +11263,12 @@ class SensorAccumulator:
         if self._decay_prog:
             glDeleteProgram(self._decay_prog)
             self._decay_prog = 0
-        for _b in [self._ssbo_sources_nee, self._ssbo_sources_fwd, self._ssbo_seg_dummy, self._ssbo_counter_fwd]:
+        for _b in [self._ssbo_sources_nee, self._ssbo_sources_fwd, self._ssbo_seg_dummy,
+                   self._ssbo_counter_fwd, self._ssbo_compound_lens]:
             if _b:
                 glDeleteBuffers(1, [_b])
         self._ssbo_sources_nee = self._ssbo_sources_original = 0
-        self._ssbo_sources_fwd = self._ssbo_seg_dummy = self._ssbo_counter_fwd = 0
+        self._ssbo_sources_fwd = self._ssbo_seg_dummy = self._ssbo_counter_fwd = self._ssbo_compound_lens = 0
         self._active = False
 
     def clear(self):

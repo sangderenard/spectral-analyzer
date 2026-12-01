@@ -501,6 +501,105 @@ def test_exact_compound_lens_routes_through_physical_aperture_wave_region(revers
         assert np.any(strikes[:, 0] > -0.06)
 
 
+def test_native_wave_integrates_the_doublet_stop_pupil_at_physical_scale():
+    """Check the native T4 material integral against the exact doublet stop.
+
+    This is a coarse pupil-power check, not a diffraction-resolved Studio
+    image. The full millimetre pupil cannot use the microscopic T4 grid from
+    the local wave-patch test without a separate multiscale construction.
+    """
+    from camera_designer.camera_preset import simple_doublet_preset
+    from camera_designer.compound_optics import ApertureStop, CompoundLens
+    from camera_software.physical_aperture import LivePhysicalAperture
+
+    wavelengths = np.asarray([450e-9, 550e-9, 650e-9], np.float64)
+    tracer = _tracer(wavelengths)
+    preset = simple_doublet_preset()
+    lens = CompoundLens.from_preset(
+        preset, wavelengths_um=wavelengths * 1e6, axial_scale=-1.0,
+    )
+    stop = next(element for element in lens.elements
+                if isinstance(element, ApertureStop))
+    assert stop.r_clear == pytest.approx(preset.aperture_stop.r_outer)
+
+    size, pitch = 256, 0.00025
+    assembly_radius = 0.018
+    coords = (np.arange(size) - (size - 1) / 2) * pitch
+    xx, yy = np.meshgrid(coords, coords)
+    illuminated = xx * xx + yy * yy <= assembly_radius**2
+    input_power = float(np.count_nonzero(illuminated))
+    thickness, imag_index = 0.7e-6, 0.25
+    measured = []
+    for opening in (0.005, 0.009, stop.r_clear):
+        aperture = LivePhysicalAperture.circular_hole(
+            "doublet.pupil-integral", opening_radius_m=opening,
+            assembly_radius_m=assembly_radius, thickness_m=thickness,
+            material_n_real=1.45, material_n_imag=imag_index,
+        )
+        re = np.broadcast_to(illuminated.astype(np.float32),
+                             (len(wavelengths), size, size)).copy()
+        im = np.zeros_like(re)
+        result = tracer.t4_apply_aperture_material(
+            len(wavelengths), size, size, pitch, thickness, 1,
+            wavelengths, aperture.wave_payload(), re, im,
+        )
+        output = np.sum(re * re + im * im, axis=(1, 2), dtype=np.float64)
+        measured.append(output / input_power)
+        transmission = np.exp(-4 * np.pi * imag_index * thickness / wavelengths)
+        exact = (opening**2 +
+                 (assembly_radius**2 - opening**2) * transmission) / assembly_radius**2
+        np.testing.assert_allclose(measured[-1], exact, rtol=0.016, atol=0.002)
+        assert result["absorbed_power"] == pytest.approx(
+            len(wavelengths) * input_power - output.sum(), rel=2e-6,
+        )
+    assert np.all(np.diff(np.asarray(measured), axis=0) > 0)
+
+
+def test_native_t4_circular_aperture_diffracts_to_airy_profile():
+    """A native material aperture plus native propagation forms an Airy spot."""
+    from scipy.special import j1
+    from camera_software.physical_aperture import LivePhysicalAperture
+
+    wavelength, n, pitch = 550e-9, 256, 0.25e-6
+    pupil_radius, distance, mount_radius = 4e-6, 200e-6, 30e-6
+    tracer = _tracer(np.asarray([wavelength]))
+    coordinate = (np.arange(n) - (n - 1) / 2) * pitch
+    x, y = np.meshgrid(coordinate, coordinate)
+    radius = np.hypot(x, y)
+    # The mount is finite. Outside it the incoming field is zero, so the
+    # native material law's out-of-assembly no-op cannot leak a plane wave.
+    re = (radius < mount_radius).astype(np.float32)[None]
+    im = np.zeros_like(re)
+    aperture = LivePhysicalAperture.circular_hole(
+        "wave.airy-proof", opening_radius_m=pupil_radius,
+        assembly_radius_m=mount_radius, thickness_m=1e-6,
+        material_n_real=1.5, material_n_imag=5.0,
+    )
+    tracer.t4_apply_aperture_material(
+        1, n, n, pitch, aperture.thickness_m, 1,
+        np.asarray([wavelength]), aperture.wave_payload(), re, im,
+    )
+    pupil_power = float(np.sum(re * re + im * im))
+    tracer.t4_angular_spectrum_step(
+        1, n, n, pitch, distance, 1, np.asarray([wavelength]), re, im,
+    )
+    spot = re[0] * re[0] + im[0] * im[0]
+    assert float(np.sum(spot)) == pytest.approx(pupil_power, rel=0.01)
+    spot /= spot[n // 2, n // 2]
+    for radius_um in (3, 6, 9, 12):
+        r = radius_um * 1e-6
+        measured = float(np.mean(spot[(radius >= r - .5e-6) &
+                                      (radius < r + .5e-6)]))
+        argument = 2 * np.pi * pupil_radius * r / (wavelength * distance)
+        airy = float((2 * j1(argument) / argument)**2)
+        assert measured == pytest.approx(airy, rel=0.07, abs=0.006)
+    # First circular-pupil zero is 1.22 lambda z / diameter.
+    first_zero = 1.22 * wavelength * distance / (2 * pupil_radius)
+    dark_ring = spot[(radius >= first_zero - .5e-6) &
+                     (radius < first_zero + .5e-6)]
+    assert float(np.mean(dark_ring)) < 0.02
+
+
 def test_wave_boundary_preserves_power_tilt_and_authored_axial_extent():
     tracer = _tracer(np.array([550e-9]))
     radius = 64.0e-6

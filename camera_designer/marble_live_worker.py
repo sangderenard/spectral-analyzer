@@ -148,6 +148,19 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
                                          lens_tilt=camera.get("lens_tilt", (0.0, 0.0)),
                                          n_blades=camera.get("aperture_blades", 0),
                                          aperture_rot=camera.get("aperture_rotation_radians", 0))
+                    optical_mode = camera.get('optical_mode', 'analytical')
+                    if optical_mode == 'compound-four-group':
+                        if config.get('transport') != 'fixed:3':
+                            raise ValueError('live compound camera requires fixed:3 transport')
+                        from camera_designer.studio_compound_sensor import four_group_camera
+                        accumulator.set_compound_lens(four_group_camera(
+                            (.650, .550, .450), camera['focus_distance_m'],
+                            camera['aperture_radius_m']))
+                    elif optical_mode == 'analytical':
+                        if getattr(accumulator, '_compound_lens_spec', None) is not None:
+                            accumulator.set_compound_lens(None)
+                    else:
+                        raise ValueError('unsupported live optical_mode')
                     if field.get('forward_response_owner') is not None:
                         from camera_designer.studio_response_factory import admit_response_history_change
                         admit_response_history_change(accumulator,field,live['history_samples'],live.get('checkpoint',False))

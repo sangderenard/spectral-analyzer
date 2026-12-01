@@ -155,7 +155,8 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
                         from camera_designer.studio_compound_sensor import four_group_camera
                         accumulator.set_compound_lens(four_group_camera(
                             (.650, .550, .450), camera['focus_distance_m'],
-                            camera['aperture_radius_m']))
+                            camera['aperture_radius_m'],
+                            camera.get('compound_focal_length_m', .0493781064)))
                     elif optical_mode == 'analytical':
                         if getattr(accumulator, '_compound_lens_spec', None) is not None:
                             accumulator.set_compound_lens(None)

@@ -22,8 +22,9 @@ def _base_lens(wavelengths: tuple[float, ...]):
 
 
 def four_group_camera(wavelengths_um, focus_distance_m: float,
-                      aperture_radius_m: float) -> dict:
-    """Scale the repository's solved positive-power optical train to 50 mm.
+                      aperture_radius_m: float,
+                      focal_length_m: float = 0.0493781064) -> dict:
+    """Scale the repository's solved positive-power optical train to the chosen focal length.
 
     Focusing intersects a near-axis real ray from the selected scene distance
     with the film plane.  This moves the film every frame; it does not alter the
@@ -33,11 +34,14 @@ def four_group_camera(wavelengths_um, focus_distance_m: float,
     if wavelengths.size != 3 or not np.all(np.isfinite(wavelengths)):
         raise ValueError("the Studio compound camera requires fixed:3 wavelength lanes")
     distance = float(focus_distance_m)
-    if not np.isfinite(distance) or distance <= 0.10:
-        raise ValueError("compound focus distance must exceed 0.10 m")
+    if not np.isfinite(distance) or distance < 0.10:
+        raise ValueError("compound focus distance must be at least 0.10 m")
+    target_focal = float(focal_length_m)
+    if not np.isfinite(target_focal) or not 0.035 <= target_focal <= 0.085:
+        raise ValueError("compound focal length must be 35–85 mm")
     lens = deepcopy(_base_lens(tuple(float(w) for w in wavelengths)))
     front = min(element.x_pos for element in lens.elements)
-    scale = 0.6  # The solved 82.3 mm train becomes a 49.4 mm camera.
+    scale = target_focal / float(lens.f_eff)
     front_x = -0.06
     for element in lens.elements:
         element.x_pos = front_x + (element.x_pos - front) * scale

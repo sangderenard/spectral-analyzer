@@ -1059,6 +1059,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 (.650, .550, .450),
                 frame_camera.get('focus_distance_m', .23),
                 frame_camera.get('aperture_radius_m', .005),
+                frame_camera.get('compound_focal_length_m', .0493781064),
             )
         device_limits=_sensor_device_limits(sensor_width,sensor_height)
         print(json.dumps({"sensor_device_limits":device_limits}),flush=True)

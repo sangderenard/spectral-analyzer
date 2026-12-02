@@ -4877,6 +4877,7 @@ uniform int   uNBlades;       // 0 = circle; >=3 = regular N-gon
 uniform float uApertureRot;   // first blade edge angle, radians
 uniform vec2  uLensTilt;      // Scheimpflug (x=nod, y=pan) radians — per-ray focus dist modulation
 uniform int   uUseManifold;   // 0 = analytical thin lens; 2 = exact compound lens
+uniform int   uProjection;    // analytical thin lens only: STUDIO_PROJECTION_CODES
 uniform float uCompoundFilmX;
 uniform float uCompoundFrontX;
 uniform float uCompoundStopX;
@@ -5191,6 +5192,20 @@ bool box_intersect(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax,
     return t_out > t_in;
 }
 
+// Field angle, from the optical axis, of the analytical lens's ray that lands
+// at film radius film_r (in units of the lens-to-film distance), by the
+// projection family's law; -1 where the film lies outside the family's image
+// circle and so receives no direction. Rectilinear (0) never reaches here.
+//   1 equidistant   r = v theta          2 equisolid     r = 2 v sin(theta/2)
+//   3 stereographic r = 2 v tan(theta/2) 4 orthographic  r = v sin(theta)
+float studio_projection_angle(int projection, float film_r) {
+    if (projection == 1) { if (film_r <= PI) return film_r; }
+    else if (projection == 2) { if (film_r <= 2.0) return 2.0 * asin(0.5 * film_r); }
+    else if (projection == 3) { return 2.0 * atan(0.5 * film_r); }
+    else if (projection == 4) { if (film_r <= 1.0) return asin(film_r); }
+    return -1.0;
+}
+
 __STUDIO_COMPOUND_LENS_HELPERS__
 void main() {
     ivec2 tile_xy = ivec2(gl_GlobalInvocationID.xy);
@@ -5273,6 +5288,19 @@ void main() {
                             - fv * tan(uLensTilt.x);
             float fd_eff  = max(uFocusDist, 0.001) / max(0.005, _lt_denom);
             vec3 focus_pt = ro + focal_ray * fd_eff;
+            // Every other projection family turns the film point into a field
+            // angle through its own law, and the lens focuses on the sphere of
+            // radius uFocusDist about the pupil: a plane cannot hold a ray at
+            // 90 degrees or more from the axis. Lens tilt is refused for these
+            // families before a camera reaches the shader. Film outside the
+            // family's image circle receives no ray.
+            if (uProjection != 0) {
+                float film_r = sqrt(fu * fu + fv * fv);
+                float field_theta = studio_projection_angle(uProjection, film_r);
+                if (field_theta < 0.0) continue;
+                vec3 radial = (uCamRight * fu + uCamUp * fv) / max(film_r, 1e-30);
+                focus_pt = ro + (uCamFwd * cos(field_theta) + radial * sin(field_theta)) * max(uFocusDist, 0.001);
+            }
             float ap = max(uApertureRadius, 0.0);
             if (ap > 1e-7) {
                 vec2 apt_off;
@@ -10297,6 +10325,17 @@ def _sensor_tile_coordinates(sensor_w, sensor_h, full_sensor_size, sensor_origin
     return size, full, origin
 
 
+# Analytical thin-lens projection families, by shader code (uProjection).
+STUDIO_PROJECTION_CODES = {"rectilinear": 0, "equidistant": 1, "equisolid": 2,
+                           "stereographic": 3, "orthographic": 4}
+
+
+def _projection_code(projection):
+    if projection not in STUDIO_PROJECTION_CODES:
+        raise ValueError(f"unknown lens projection {projection!r}")
+    return STUDIO_PROJECTION_CODES[projection]
+
+
 class SensorAccumulator:
     """Owns the persistent RGBA32F sensor texture and dispatches a few rows of
     the GPU sensor compute shader each frame, accumulating indefinitely.
@@ -10350,7 +10389,7 @@ class SensorAccumulator:
                  full_sensor_size: tuple[int, int] | None = None,
                  sensor_origin: tuple[int, int] = (0, 0),
                  volume_extinction=None,surface_transport=None,camera_interval_observer=None,field_continuation=False,light_field_information=None,
-                 compound_lens_spec=None):
+                 compound_lens_spec=None, projection="rectilinear"):
         (self._w, self._h), self._full_sensor_size, self._sensor_origin = _sensor_tile_coordinates(
             sensor_w, sensor_h, full_sensor_size, sensor_origin)
         # Borrow the prebuilt field; its owner outlives every camera accumulator.
@@ -10458,6 +10497,7 @@ class SensorAccumulator:
             self._lens_tilt = np.zeros(2, np.float32)
         self._n_blades = max(0, int(n_blades))
         self._aperture_rot = float(aperture_rot)
+        self._projection = _projection_code(projection)
         self._response_initializing=True
         self.set_camera(camera_eye, camera_target, fov_deg=fov_deg)
         self._response_initializing=False
@@ -10884,7 +10924,10 @@ class SensorAccumulator:
                  tilt_shift=None,
                  lens_tilt=None,
                  n_blades: int | None = None,
-                 aperture_rot: float | None = None) -> None:
+                 aperture_rot: float | None = None,
+                 projection: str | None = None) -> None:
+        if projection is not None:
+            self._projection = _projection_code(projection)
         if aperture_radius is not None:
             self._aperture_radius = max(0.0, float(aperture_radius))
         if focus_dist is not None:
@@ -11076,6 +11119,7 @@ class SensorAccumulator:
         _u1i(b'uNEEAreaSources', int(self._nee_area_sources))
         _u1i(b'uSamplesPerPixel', max(1, int(self._samples_per_pixel)))
         _u1i(b'uUseManifold', 2 if self._ssbo_compound_lens else 0)
+        _u1i(b'uProjection', getattr(self, '_projection', 0))
         if self._ssbo_compound_lens:
             for name, key in ((b'uCompoundFilmX','film_x'),
                               (b'uCompoundFrontX','front_x'),

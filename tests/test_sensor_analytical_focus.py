@@ -24,12 +24,20 @@ def renderer_tree():
 
 
 @lru_cache(maxsize=1)
-def analytical_block():
+def sensor_shader():
     node = next(n for n in renderer_tree().body if isinstance(n, ast.Assign)
                 and any(isinstance(t, ast.Name) and t.id == "_GPU_SENSOR_CS" for t in n.targets)
                 and isinstance(n.value, ast.Constant))
-    shader = node.value.value
-    return shader.split("// Analytical thin-lens path.", 1)[1].split("float ap =", 1)[0]
+    return node.value.value
+
+
+@lru_cache(maxsize=1)
+def analytical_block():
+    return sensor_shader().split("// Analytical thin-lens path.", 1)[1].split("float ap =", 1)[0]
+
+
+RECTILINEAR = ["fu", "fv", "focal_ray", "_lt_denom", "fd_eff", "focus_pt"]
+PROJECTED = ["film_r", "field_theta", "radial"]
 
 
 def shader_focus(*, focus, pixel=(.83, .16), tilt=(0., 0.), shift=(0., 0.),
@@ -45,9 +53,47 @@ def shader_focus(*, focus, pixel=(.83, .16), tilt=(0., 0.), shift=(0., 0.),
               tan=math.tan, max=max)
     source = re.sub(r"//[^\n]*", "", analytical_block())
     statements = re.findall(r"(?:float|vec3)\s+(\w+)\s*=\s*([^;]+);", source)
-    assert [name for name, _ in statements] == ["fu", "fv", "focal_ray", "_lt_denom", "fd_eff", "focus_pt"]
-    for name, expression in statements:
+    assert [name for name, _ in statements] == RECTILINEAR + PROJECTED
+    for name, expression in statements[:len(RECTILINEAR)]:
         ns[name] = eval(" ".join(expression.split()), {"__builtins__": {}}, ns)
+    return ns
+
+
+@lru_cache(maxsize=1)
+def projection_laws():
+    """Each family's (domain condition, field angle) exactly as the shader writes them."""
+    body = sensor_shader().split("float studio_projection_angle(int projection, float film_r) {", 1)[1]
+    body = body.split("return -1.0;", 1)[0]
+    laws = {int(code): (condition or None, expression) for code, condition, expression in
+            re.findall(r"projection == (\d)\) \{ (?:if \(([^)]*)\) )?return ([^;]+);", body)}
+    assert sorted(laws) == [1, 2, 3, 4]
+    return laws
+
+
+def shader_angle(code, film_r):
+    condition, expression = projection_laws()[code]
+    ns = dict(film_r=film_r, PI=math.pi, asin=math.asin, atan=math.atan)
+    if condition is not None and not eval(condition, {"__builtins__": {}}, ns):
+        return -1.0
+    return eval(expression, {"__builtins__": {}}, ns)
+
+
+def shader_projected_focus(*, code, focus, pixel, fov, aspect=1.5, shift=(0., 0.), eye=(0., 0., 0.), basis=None):
+    """Run the shader's rectilinear film statements, then its projection statements."""
+    ns = shader_focus(focus=focus, pixel=pixel, fov=fov, aspect=aspect, shift=shift, eye=eye, basis=basis)
+    source = re.sub(r"//[^\n]*", "", analytical_block()).split("if (uProjection != 0) {", 1)[1]
+    statements = re.findall(r"(?:float|vec3)\s+(\w+)\s*=\s*([^;]+);", source)
+    assert [name for name, _ in statements] == PROJECTED
+    ns.update(uProjection=code, studio_projection_angle=shader_angle, sqrt=math.sqrt,
+              cos=math.cos, sin=math.sin)
+    for name, expression in statements[:2]:
+        ns[name] = eval(" ".join(expression.split()), {"__builtins__": {}}, ns)
+    if ns["field_theta"] < 0:
+        assert "if (field_theta < 0.0) continue;" in source
+        return None
+    ns["radial"] = eval(" ".join(statements[2][1].split()), {"__builtins__": {}}, ns)
+    point = re.search(r"focus_pt = ([^;]+);", source).group(1)
+    ns["focus_pt"] = eval(" ".join(point.split()), {"__builtins__": {}}, ns)
     return ns
 
 
@@ -166,4 +212,57 @@ def test_studio_worker_passes_movements_into_real_sensor_and_live_lens():
         calls=[n for n in ast.walk(tree) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr==call_name]
         assert len(calls)==1
         names={k.arg for k in calls[0].keywords}
-        assert {'tilt_shift','lens_tilt'} <= names
+        assert {'tilt_shift','lens_tilt','projection'} <= names
+
+
+# Each family's forward law r/v = g(theta), stated independently of the shader.
+FORWARD = {1: lambda t: t, 2: lambda t: 2 * math.sin(t / 2), 3: lambda t: 2 * math.tan(t / 2), 4: math.sin}
+DOMAIN_END = {1: math.pi, 2: 2., 3: math.inf, 4: 1.}
+
+
+@pytest.mark.parametrize("code", [1, 2, 3, 4])
+def test_shader_projection_laws_invert_each_family(code):
+    for film_r in (0., 1e-6, .1, .5, .99, 1., 1.5, 2., 3., math.pi, 3.5, 40.):
+        theta = shader_angle(code, film_r)
+        if film_r > DOMAIN_END[code]:
+            assert theta == -1.0
+            continue
+        assert 0 <= theta <= math.pi
+        assert FORWARD[code](theta) == pytest.approx(film_r, rel=1e-12, abs=1e-15)
+    assert shader_angle(3, 1e9) < math.pi
+
+
+@pytest.mark.parametrize("code", [1, 2, 3, 4])
+@pytest.mark.parametrize("pixel", [(.5, .5), (0., 0.), (1., 1.), (.1, .9), (.93, .5)])
+@pytest.mark.parametrize("focus", [.0005, .02, 1.])
+def test_projected_rays_focus_on_a_sphere_about_the_pupil(code, pixel, focus):
+    angle = .83
+    basis = np.array([[math.cos(angle), 0, -math.sin(angle)], [0, 1, 0],
+                      [math.sin(angle), 0, math.cos(angle)]])
+    eye = np.array([.7, -.2, 1.1])
+    result = shader_projected_focus(code=code, focus=focus, pixel=pixel, fov=110., aspect=1.4,
+                                    shift=(.05, -.03), eye=eye, basis=basis)
+    fu, fv = ((pixel[0] - .5) * 2 + .05) * math.tan(math.radians(55)) * 1.4, ((.5 - pixel[1]) * 2 - .03) * math.tan(math.radians(55))
+    film_r = math.hypot(fu, fv)
+    if film_r > DOMAIN_END[code]:
+        assert result is None
+        return
+    offset = result["focus_pt"] - eye
+    # Distance from the pupil is the focus distance at every field angle.
+    assert np.linalg.norm(offset) == pytest.approx(max(focus, .001), rel=1e-12)
+    direction = offset / np.linalg.norm(offset)
+    theta = math.acos(max(-1., min(1., direction @ basis[2])))
+    assert FORWARD[code](theta) == pytest.approx(film_r, rel=1e-9, abs=1e-12)
+    if film_r > 1e-9:
+        # The azimuth on the film is the azimuth of the ray.
+        assert math.atan2(direction @ basis[1], direction @ basis[0]) == pytest.approx(math.atan2(fv, fu), abs=1e-9)
+
+
+def test_rectilinear_stays_on_its_plane_and_reaches_no_projection_code():
+    assert "if (uProjection != 0) {" in analytical_block()
+    assert 0 not in projection_laws()
+    renderer = renderer_tree()
+    codes = next(n.value for n in renderer.body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "STUDIO_PROJECTION_CODES" for t in n.targets))
+    assert ast.literal_eval(codes) == {"rectilinear": 0, "equidistant": 1, "equisolid": 2,
+                                       "stereographic": 3, "orthographic": 4}

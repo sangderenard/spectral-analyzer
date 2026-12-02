@@ -147,7 +147,8 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
                                          tilt_shift=camera.get("tilt_shift", (0.0, 0.0)),
                                          lens_tilt=camera.get("lens_tilt", (0.0, 0.0)),
                                          n_blades=camera.get("aperture_blades", 0),
-                                         aperture_rot=camera.get("aperture_rotation_radians", 0))
+                                         aperture_rot=camera.get("aperture_rotation_radians", 0),
+                                         projection=camera.get("lens_projection", "rectilinear"))
                     optical_mode = camera.get('optical_mode', 'analytical')
                     if optical_mode in ('compound-four-group', 'compound-manifest-four-group'):
                         if config.get('transport') != 'fixed:3':

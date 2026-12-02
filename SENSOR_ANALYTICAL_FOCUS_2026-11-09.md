@@ -103,3 +103,17 @@ Machine-readable receipt with composed shader SHA-256 values and every case:
 
 This is real shader compilation and camera-sampling validation, not a new
 photograph, full renderer regression, radiometric test, or physical lens proof.
+
+## Amendment 2026-12-02: projection families focus about the pupil
+
+The plane above belongs to the rectilinear family only. `uProjection` (codes in
+`STUDIO_PROJECTION_CODES`) selects equidistant, equisolid, stereographic or
+orthographic. For those, the film point (fu, fv) gives the field angle through
+`studio_projection_angle`, and focus lies on the sphere of radius
+`max(uFocusDist, 0.001)` about the pupil, as the owner directed: "so long as you
+focus on the pupil". A plane cannot hold a ray at 90 degrees or more from the
+axis. Film outside a family's image circle receives no ray. Lens tilt is refused
+for these families before a camera reaches the shader. The rectilinear
+statements and their test are unchanged; the new statements are tested in
+`tests/test_sensor_analytical_focus.py` against each family's forward law. No
+GPU run has been made of this change.

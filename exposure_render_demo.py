@@ -2029,9 +2029,15 @@ class CppExposureBackend(ExposureBackend):
         )
         if _ORDERED_TRANSPORT_LUT is not None:
             self.tracer.configure_spectral_luts(**_ORDERED_TRANSPORT_LUT)
-            # Continuous samples are seen by the CIE observer (colour audit step 6).
+            # Continuous samples are seen by the camera's sensor response (colour audit steps
+            # 6-7): the CIE observer by default; 'film_gaussians' keeps the legacy weights.
+            from camera_software.camera_manifest import resolve_camera_manifest
             from camera_designer.spectral_upsampling import configure_colorimetric_sensor
-            configure_colorimetric_sensor(self.tracer)
+            job = _ORDERED_SCENE_JOB or {}
+            colour = resolve_camera_manifest(job.get("camera", {}), job.get("image", {}),
+                                             job.get("flash", {})).mapping()["colour"]
+            if colour["sensor_response"] == "cie_1931_2deg_observer":
+                configure_colorimetric_sensor(self.tracer)
             print(
                 "[config] native per-ray spectral LUT resolver loaded "
                 f"lanes={self.freq_hz.size} profiles="

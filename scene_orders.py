@@ -162,7 +162,7 @@ def order_transport_frequencies(payload: dict[str, Any]) -> np.ndarray | None:
     """
 
     validate_order(payload)
-    transport = payload.get("transport")
+    transport = _transport(payload)
     if transport is None:
         return None
     if str(transport["domain"]) == "fixed_spectral":
@@ -176,10 +176,43 @@ def order_transport_frequencies(payload: dict[str, Any]) -> np.ndarray | None:
     return np.ascontiguousarray(np.asarray(values, np.float64).reshape(-1))
 
 
+def manifest_transport(camera: dict[str, Any] | None = None, image: dict[str, Any] | None = None,
+                       flash: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Scene-order transport the camera manifest asks for, or None for the default fixed lanes.
+
+    spectral.lane_semantics = continuous_spectral_lut gives one exact wavelength per path,
+    drawn from a flat 380-780 nm proposal (unbiased: each sample is divided by its pdf) on
+    spectral.active_band_count lanes. Colour audit 2026-12-02, step 7.
+    """
+    from camera_software.camera_manifest import resolve_camera_manifest
+    from camera_software.transport_contract import continuous_lut_lane_table
+    data = resolve_camera_manifest(camera or {}, image or {}, flash or {}).mapping()
+    spectral = dict(data["spectral"])
+    if spectral.get("lane_semantics") != "continuous_spectral_lut":
+        return None
+    c = 299_792_458.0
+    table = continuous_lut_lane_table(
+        "camera-manifest-continuous", (c / 780.0e-9, c / 380.0e-9), (1.0, 1.0),
+        int(spectral.get("active_band_count", 8)))
+    return {"domain": table.domain.value, "lane_table": table.mapping(),
+            "calibration_mode": "camera-manifest"}
+
+
+def _transport(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The order's authored transport, else the one its first job's camera manifest asks for."""
+    if payload.get("transport") is not None:
+        return payload["transport"]
+    jobs = payload.get("jobs") or []
+    if not jobs or not isinstance(jobs[0], dict):
+        return None
+    job = jobs[0]
+    return manifest_transport(job.get("camera", {}), job.get("image", {}), job.get("flash", {}))
+
+
 def order_transport_lut_config(payload: dict[str, Any]) -> dict[str, np.ndarray] | None:
     """Flatten the continuous lane→LUT contract for the native ABI."""
     validate_order(payload)
-    transport = payload.get("transport")
+    transport = _transport(payload)
     if not transport or str(transport["domain"]) != "continuous_spectral_lut":
         return None
     table = transport["lane_table"]
@@ -205,7 +238,7 @@ def order_transport_rgb_weights(payload: dict[str, Any]) -> np.ndarray | None:
     frequencies = order_transport_frequencies(payload)
     if frequencies is None:
         return None
-    transport = dict(payload["transport"])
+    transport = dict(_transport(payload))
     if str(transport["domain"]) == "continuous_spectral_lut":
         # Exact sensor response and 1/pdf correction happen after per-ray LUT
         # resolution in the native transport, not once per scene lane.

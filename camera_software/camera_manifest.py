@@ -122,6 +122,12 @@ def _merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, An
     return result
 
 
+# Camera colour options the camera objects own, so the exposure scheduler, scene coordinator,
+# timeline and trigger programs can sequence them with the rest of the camera.
+LANE_SEMANTICS = ("fixed_spectral", "continuous_spectral_lut")
+SENSOR_RESPONSES = ("cie_1931_2deg_observer", "film_gaussians")
+
+
 def default_camera_manifest() -> dict[str, Any]:
     """The physical camera currently used by the thick-lens UI renderer."""
 
@@ -197,6 +203,12 @@ def default_camera_manifest() -> dict[str, Any]:
             "active_band_count": 8,
             "material_band_capacity": 32,
             "lens_dispersion_model": "sampled_sellmeier",
+        },
+        # How the sensor turns light into colour (colour audit 2026-12-02, step 7). Kept out
+        # of every compatibility facet: it changes the camera's colour, not its optics, grid
+        # or geometry caches.
+        "colour": {
+            "sensor_response": "cie_1931_2deg_observer",
         },
         "flash": {
             "asset_key": "lighting/thick-lens/default-photographic-rig",
@@ -509,6 +521,12 @@ def resolve_camera_manifest(
     data["sensor"] = sensor
 
     spectral = dict(data["spectral"])
+    if spectral.get("lane_semantics", "fixed_spectral") not in LANE_SEMANTICS:
+        raise ValueError(f"camera spectral.lane_semantics must be one of {LANE_SEMANTICS}")
+    colour = dict(data.get("colour", {}))
+    if colour.get("sensor_response") not in SENSOR_RESPONSES:
+        raise ValueError(f"camera colour.sensor_response must be one of {SENSOR_RESPONSES}")
+    data["colour"] = colour
     if wavelengths_nm is not None:
         values = [float(item) for item in wavelengths_nm]
         spectral["active_wavelengths_nm"] = values

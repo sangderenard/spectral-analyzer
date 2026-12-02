@@ -59,8 +59,31 @@ def response_matrix(response=None):
     ])
 
 
-def build_output_profile(response=None):
+def _as_shot_line_to_xyz(white_lines):
+    """Line -> XYZ with Bradford adaptation from the scene's own white (650/550/450 nm line
+    powers) to D65, or None when that white is undefined (no light, or so narrow that a cone
+    response of its white is effectively zero)."""
+    w = np.asarray(white_lines, np.float64).reshape(-1)
+    if w.shape != (3,) or not np.all(np.isfinite(w)) or np.any(w < 0) or not w.sum() > 0:
+        return None
+    white_xyz = CIE_FIXED3_XYZ @ w
+    if not white_xyz[1] > 0:
+        return None
+    white_xyz = white_xyz / white_xyz[1]
+    cones = _BRADFORD @ white_xyz
+    if np.any(cones <= 1e-6 * np.max(np.abs(cones))):
+        return None
+    adaptation = np.linalg.solve(_BRADFORD, np.diag((_BRADFORD @ D65_XYZ) / cones) @ _BRADFORD)
+    return adaptation @ (CIE_FIXED3_XYZ / _REFERENCE_Y), white_xyz
+
+
+def build_output_profile(response=None, white_lines=None):
     """Return the existing ColorScienceProfile and serializable provenance.
+
+    white_lines (colour audit 2026-12-02, step 9): the scene light's power in the three
+    transport lines (650/550/450 nm). Given, the profile adapts from that white to D65 (as
+    shot), so the light the scene is lit by renders neutral; omitted, the fixed equal-power
+    reference white is used exactly as before.
 
     Rank-deficient/unstable sensitivities cannot reconstruct three colors.
     The explicit fallback estimates only neutral-white intensity, with no
@@ -72,13 +95,23 @@ def build_output_profile(response=None):
     singular = np.linalg.svd(sensor, compute_uv=False)
     condition = float(singular[0] / singular[-1]) if singular[-1] > 0 else float("inf")
     fallback = condition > MAX_RESPONSE_CONDITION or singular[-1] < MIN_RESPONSE_SINGULAR_VALUE
+    white_note = None
     if fallback:
         white_response = sensor @ np.ones(3)
         denominator = float(white_response @ white_response)
         neutral = white_response / denominator if denominator > 1e-12 else np.zeros(3)
         sensor_to_xyz = D65_XYZ[:, None] * neutral[None, :]
     else:
-        sensor_to_xyz = np.linalg.solve(sensor.T, _LINE_TO_XYZ.T).T
+        line_to_xyz = _LINE_TO_XYZ
+        if white_lines is not None:
+            adapted = _as_shot_line_to_xyz(white_lines)
+            if adapted is None:
+                white_note = "as-shot white undefined (no light or near-monochromatic); reference white used"
+            else:
+                line_to_xyz, white_xyz = adapted
+                white_note = {"lines_650_550_450": [float(v) for v in np.asarray(white_lines, float).reshape(-1)],
+                              "xy": [float(white_xyz[0] / white_xyz.sum()), float(white_xyz[1] / white_xyz.sum())]}
+        sensor_to_xyz = np.linalg.solve(sensor.T, line_to_xyz.T).T
     matrix = XYZ_TO_SRGB @ sensor_to_xyz
     profile = ColorScienceProfile.identity()
     profile.color_matrix = matrix
@@ -87,7 +120,10 @@ def build_output_profile(response=None):
         "observer": "CIE 1931 2 degree",
         "source": "https://doi.org/10.25039/CIE.DS.xvudnb9b",
         "transport_wavelengths_nm": [650.0, 550.0, 450.0],
-        "reference_white": "equal-power three-line reference, Bradford adapted to D65",
+        "reference_white": ("as shot: the scene's emitted line power, Bradford adapted to D65"
+                            if isinstance(white_note, dict)
+                            else "equal-power three-line reference, Bradford adapted to D65"),
+        "white_balance": white_note,
         "output_space": "linear sRGB D65",
         "condition_number": condition if np.isfinite(condition) else None,
         "condition_limit": MAX_RESPONSE_CONDITION,
@@ -106,11 +142,11 @@ def build_output_profile(response=None):
     return profile, metadata
 
 
-def sensor_to_linear_srgb(sensor, response=None):
+def sensor_to_linear_srgb(sensor, response=None, white_lines=None):
     raw = np.asarray(sensor)
     if raw.shape[-1] != 3 or not np.issubdtype(raw.dtype, np.floating):
         raise ValueError("sensor exposure must be a floating array with three channels")
-    profile, metadata = build_output_profile(response)
+    profile, metadata = build_output_profile(response, white_lines)
     return profile.apply_matrix(raw), metadata
 
 

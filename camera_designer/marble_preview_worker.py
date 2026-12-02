@@ -275,6 +275,28 @@ def _sparse_sensor_regions(linear, spec):
             'epoch': None, 'regions': result}
 
 
+# White balance (colour audit 2026-12-02, step 9): a camera's 'white_balance' is 'as_shot'
+# (default) or 'reference' (the fixed equal-power line white, the previous behaviour).
+# As shot means what a photographer sets: the white of the scene's LAMPS, their bare named
+# spectra (Studio fixtures and shop lights) weighted by gain, with filters/gels ignored, so gels
+# and glowing materials keep their colour. Adapting to all emitted light instead neutralised a
+# room lit by one cyan-gelled lamp to white (measured). No lamp lit: the reference white.
+WHITE_BALANCE_MODES = ('as_shot', 'reference')
+
+
+def scene_white_lines(fixtures):
+    """The bare white of the scene's lit lamps in the three transport lines (650/550/450 nm):
+    each named emitter record's unfiltered band power times its gain, summed. None when no
+    named lamp is lit."""
+    from camera_designer.studio_named_emitters import named_emitter, transport_band_power
+    white = np.zeros(3)
+    for record in ((fixtures or {}).get('emitter_profiles') or {}).get('records', []):
+        gain = float(record.get('gain', 0.0))
+        if gain > 0:
+            white += gain * np.asarray(transport_band_power(named_emitter(record['profile'])[0], [.650, .550, .450], None), float)
+    return white if white.sum() > 0 else None
+
+
 def _snapshot(accumulator, output: Path, digest: str, epoch: int,
               elapsed: float, preparation: float, rays: int, sensor_sites: int,
               finished: bool = False, transport: str = "fixed:1", *,
@@ -321,7 +343,10 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
             linear_output, color_profile = project_spectral_exposure(
                 spectral, (display_params or {}).get("spectral_look", "compressed"))
         else:
-            linear_output, color_profile = sensor_to_linear_srgb(linear, film_response)
+            camera_wb = (getattr(accumulator, '_frame_camera', None) or {}).get('white_balance', 'as_shot')
+            white = getattr(accumulator, '_scene_white_lines', None) if camera_wb == 'as_shot' else None
+            linear_output, color_profile = sensor_to_linear_srgb(linear, film_response, white)
+            color_profile = {**color_profile, 'camera_white_balance': camera_wb}
         display, white = render_linear_srgb(linear_output, {"gamma": gamma, **(display_params or {})})
         luma = np.maximum(linear_output @ SRGB_LUMA, 0.0)
         mode = "RGB"
@@ -763,6 +788,9 @@ def run(payload: Path, config_path: Path, output: Path, *,
                      'tone_curve':'linear','exposure':float(np.log2(exposure_iso/100)),
                      'exposure_iso':exposure_iso,'highlight_clip_percent':highlight_clip_percent}
                     if 'exposure_iso' in config or 'highlight_clip_percent' in config else None)
+    for _camera in [config.get('camera') or {}, *(config.get('camera_poses') or []), *(config.get('sensor_lanes') or [])]:
+        if _camera.get('white_balance', 'as_shot') not in WHITE_BALANCE_MODES:
+            raise ValueError(f"camera white_balance must be one of {WHITE_BALANCE_MODES}")
     wavelengths = ([.5875618] if transport == "fixed:1" else
                    [.650, .550, .450, .590, .365, .395, .850, .940] if transport == "fixed:8" else
                    [.650, .550, .450, .850] if transport == "fixed:4" else [.450, .550, .650])
@@ -840,6 +868,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
     response_lineage={} if response_requested else None
     scene, sphere_regions, geometry_stats, checker_pos = prepare_photo_geometry(initial_config, vertices, material_ids, pbr, **({"material_lineage_out": material_lineage} if material_lineage is not None else {}), **({"response_lineage_out":response_lineage} if response_requested else {}))
     geom, shade, mat_buf, triangles, contexts, _, bounds, sources = scene
+    white_lines = scene_white_lines(config.get('fixtures')) if transport in ('fixed:3', 'fixed:4') else None  # authored gains, not the timed-exposure probe gains
     if surface_transport is not None:geometry_stats['surface_transport']=surface_transport
     preparation_status["geometry_stats"] = geometry_stats
     effective_config["geometry_stats"] = geometry_stats
@@ -1123,6 +1152,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 accumulator.destroy()
                 raise
         accumulator._frame_camera = frame_camera
+        accumulator._scene_white_lines = white_lines
         accumulator._has_rod_bundle = authored_bundle is not None
         accumulator._geometry_stats = sensor_stats
         accumulator._bounce_diagnostic = bounce_diagnostic

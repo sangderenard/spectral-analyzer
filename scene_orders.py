@@ -180,9 +180,10 @@ def manifest_transport(camera: dict[str, Any] | None = None, image: dict[str, An
                        flash: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """Scene-order transport the camera manifest asks for, or None for the default fixed lanes.
 
-    spectral.lane_semantics = continuous_spectral_lut gives one exact wavelength per path,
-    drawn from a flat 380-780 nm proposal (unbiased: each sample is divided by its pdf) on
-    spectral.active_band_count lanes. Colour audit 2026-12-02, step 7.
+    spectral.lane_semantics = continuous_spectral_lut gives one exact frequency per path, drawn
+    from a proposal flat IN FREQUENCY between c/780 nm and c/380 nm (so it falls off as 1/lambda^2
+    in wavelength); it is unbiased because the native sampler divides each sample by its
+    frequency pdf. spectral.active_band_count lanes. Colour audit 2026-12-02, step 7.
     """
     from camera_software.camera_manifest import resolve_camera_manifest
     from camera_software.transport_contract import continuous_lut_lane_table
@@ -199,14 +200,30 @@ def manifest_transport(camera: dict[str, Any] | None = None, image: dict[str, An
 
 
 def _transport(payload: dict[str, Any]) -> dict[str, Any] | None:
-    """The order's authored transport, else the one its first job's camera manifest asks for."""
+    """The order's authored transport, else the one its jobs' camera manifests ask for.
+
+    Transport is order-wide (the native tracer is configured once, before --scene-job picks a
+    job), so every job must ask for the same one; an order whose jobs disagree must author its
+    transport or be split. (Review c073edc5: taking jobs[0] let --scene-job b render job a's
+    lanes.) A derived lane table is validated as an authored one is.
+    """
     if payload.get("transport") is not None:
         return payload["transport"]
-    jobs = payload.get("jobs") or []
-    if not jobs or not isinstance(jobs[0], dict):
+    derived = []
+    for job in payload.get("jobs") or []:
+        if isinstance(job, dict):
+            derived.append(manifest_transport(job.get("camera", {}), job.get("image", {}), job.get("flash", {})))
+    if not derived:
         return None
-    job = jobs[0]
-    return manifest_transport(job.get("camera", {}), job.get("image", {}), job.get("flash", {}))
+    if any(d != derived[0] for d in derived[1:]):
+        raise ValueError("scene order jobs ask for different camera transports; "
+                         "author an order-level transport or split the order")
+    transport = derived[0]
+    if transport is not None:
+        from camera_software.transport_contract import TransportLaneTable
+        if TransportLaneTable.from_mapping(dict(transport["lane_table"])).domain.value != transport["domain"]:
+            raise ValueError("derived transport lane-table domain mismatch")
+    return transport
 
 
 def order_transport_lut_config(payload: dict[str, Any]) -> dict[str, np.ndarray] | None:

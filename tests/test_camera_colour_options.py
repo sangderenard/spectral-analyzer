@@ -50,3 +50,14 @@ def test_continuous_manifest_derives_the_order_transport():
     assert scene_orders._transport(order)["domain"] == "continuous_spectral_lut"
     authored = copy.deepcopy(order); authored["transport"] = {"domain": "fixed_spectral", "frequencies_hz": [5e14]}
     assert scene_orders._transport(authored)["domain"] == "fixed_spectral"
+
+
+def test_jobs_that_disagree_on_transport_are_refused():
+    # Review c073edc5: transport is order-wide; --scene-job must not pick up another job's lanes.
+    order = {"jobs": [{"id": "a", "camera": _camera()},
+                      {"id": "b", "camera": _camera(lane_semantics="continuous_spectral_lut")}]}
+    with pytest.raises(ValueError, match="different camera transports"):
+        scene_orders._transport(order)
+    agreeing = {"jobs": [{"id": "a", "camera": _camera(lane_semantics="continuous_spectral_lut")},
+                         {"id": "b", "camera": _camera(lane_semantics="continuous_spectral_lut")}]}
+    assert scene_orders._transport(agreeing)["domain"] == "continuous_spectral_lut"

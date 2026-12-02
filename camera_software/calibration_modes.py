@@ -33,12 +33,17 @@ class CalibrationModeSpec:
     scene_manifest: Mapping[str, Any]
     validator_keys: tuple[str, ...]
     enabled_by_default: bool = False
+    # Which program runs the mode: the live spectral demo's work browser, or the Marble Studio
+    # page (calibration round-up, 2026-12-02). Each lists only its own surface.
+    surface: str = "spectral-live"
 
     def work_asset_manifest(self) -> dict[str, Any]:
         return {
             "object_kind": "calibration_scene",
             "calibration_mode": self.key,
             "display_name": self.label,
+            "description": self.description,
+            "surface": self.surface,
             "enabled_by_default": self.enabled_by_default,
             "transport": None if self.transport is None else self.transport.mapping(),
             "scene": dict(self.scene_manifest),
@@ -171,6 +176,44 @@ def mirror_box_scene_manifest() -> dict[str, Any]:
         "real_camera_exposure": True,
         "gpu_required": True,
     }
+
+
+def _validate_studio_as_shot_white() -> CalibrationValidationResult:
+    """Every built-in named lamp, white balanced as shot, renders its own light neutral."""
+    from camera_designer import marble_color_profile as profile
+    from camera_designer.studio_named_emitters import KEYS, named_emitter, transport_band_power
+
+    worst = 0.0
+    for key in KEYS:
+        lines = np.asarray(transport_band_power(named_emitter(key)[0], [.65, .55, .45], None), float)
+        out, meta = profile.sensor_to_linear_srgb((profile.response_matrix() @ lines)[None, None, :], None, lines)
+        if isinstance(meta["white_balance"], dict):
+            v = out[0, 0]
+            worst = max(worst, float(np.max(np.abs(v / v.max() - 1.0))))
+    return CalibrationValidationResult(
+        "studio-as-shot-white", worst < 1e-6, {"worst_channel_error": worst, "lamps": float(len(KEYS))},
+        "each named lamp's own light renders neutral under as-shot white balance",
+    )
+
+
+def _validate_studio_light_additivity() -> CalibrationValidationResult:
+    """The scene white of all lights on is the sum of each light alone (what one-light-at-a-time
+    frames are checked against)."""
+    from camera_designer.marble_preview_worker import scene_white_lines
+    from camera_designer.studio_named_emitters import KEYS, named_emitter
+
+    def record(material, key, gain):
+        return {"material": material, "profile": key, "revision": named_emitter(key)[0]["revision"],
+                "gain": gain, "filter": None}
+    lamps = [(i, key, 0.5 + i) for i, key in enumerate(KEYS[:3])]
+    every = scene_white_lines({"emitter_profiles": {"version": 1, "records": [record(*lamp) for lamp in lamps]}})
+    solos = [scene_white_lines({"emitter_profiles": {"version": 1, "records": [
+        record(m, k, g if m == lamp[0] else 0.0) for m, k, g in lamps]}}) for lamp in lamps]
+    error = float(np.max(np.abs(every - np.sum(solos, axis=0))) / np.max(every))
+    return CalibrationValidationResult(
+        "studio-light-additivity", error < 1e-12, {"relative_error": error, "lights": float(len(lamps))},
+        "the scene white of all lights equals the sum of the one-light whites",
+    )
 
 
 def _validate_color_science() -> CalibrationValidationResult:
@@ -308,6 +351,8 @@ VALIDATORS: dict[str, Callable[[], CalibrationValidationResult]] = {
     "single-lane-ui-contract": _validate_single_lane_ui,
     "prism-room-contract": _validate_prism_room,
     "mirror-box-capacity-contract": _validate_mirror_box,
+    "studio-as-shot-white": _validate_studio_as_shot_white,
+    "studio-light-additivity": _validate_studio_light_additivity,
 }
 
 
@@ -401,7 +446,53 @@ CALIBRATION_MODES: tuple[CalibrationModeSpec, ...] = (
         },
         ("single-lane-ui-contract",),
     ),
+) + tuple(
+    # Marble Studio (calibration round-up, 2026-12-02). Each mode names its reference card(s)
+    # (Studio gobo artwork ids, Turing web/marble_studio_grid.js), the renderers it exposes, the
+    # page routine that runs it and the gate a run must pass. Transport is the camera's own
+    # (scene_orders derives it from the camera manifest), so it is not fixed here.
+    CalibrationModeSpec(key, label, description, None,
+                        {"scene_type": "marble_studio", "cards": list(cards), "renderers": list(renderers),
+                         "routine": routine, "acceptance_gate": gate, "real_camera_exposure": True},
+                        validators, surface="marble-studio")
+    for key, label, description, cards, renderers, routine, gate, validators in (
+        ("studio-exposure", "Exposure response",
+         "The exposure target's gray18 patch across light strengths fits the Phong and ray film responses.",
+         ("exposure",), ("phong", "ray-photo", "ray-mono-lane"), "exposure-set",
+         "gray18 reads its reflectance; fits hold on held-out strengths", ()),
+        ("studio-colour", "Colour",
+         "Colour-chart and exposure-target patches under as-shot white balance against their spectral expectation.",
+         ("colour-chart-backdrop", "exposure"), ("ray-photo",), "colour-patches",
+         "per-patch CIEDE2000 within the pass limit", ("studio-as-shot-white",)),
+        ("studio-acuity", "Acuity",
+         "The tumbling-E eye chart read by ideal-observer probes: the smallest readable line and ink/paper tone.",
+         ("eye-chart",), ("phong", "ray-photo"), "vision-probes",
+         "the chart reads to its expected logMAR line", ()),
+        ("studio-lines", "Distortion and focus",
+         "The line chart's grid, gratings and spoke star: distortion in mm, focus and resolved radius.",
+         ("line-chart",), ("phong", "ray-photo"), "line-chart-probes",
+         "distortion rms within the limit; gratings sharp at focus", ()),
+        ("studio-focal-plane", "Focal plane (tilt)",
+         "The line chart yawed by an angle while lens tilt is swept: depth of field must spread across the chart.",
+         ("line-chart",), ("ray-photo",), "tilt-sweep",
+         "every grating column is sharpest at tilt equal to the chart angle", ()),
+        ("studio-scale", "Scale",
+         "The graph-paper reference's 2 mm pitch measured through the camera.",
+         ("graph-paper",), ("phong", "ray-photo"), "scale-probe",
+         "2 mm pitch within tolerance", ()),
+        ("studio-per-light", "Present scene, one light at a time",
+         "The present scene rendered once per light that is on, all other lights off, plus all lights on.",
+         (), ("ray-photo",), "per-light",
+         "solo frames sum to the all-on frame; each light's grey surfaces carry that lamp's colour",
+         ("studio-light-additivity", "studio-as-shot-white")),
+    )
 )
+
+
+def calibration_modes_manifest(surface: str | None = None) -> list[dict[str, Any]]:
+    """The serialisable registry a page builds its calibration controls from."""
+    return [mode.work_asset_manifest() for mode in CALIBRATION_MODES
+            if mode.key != "off" and (surface is None or mode.surface == surface)]
 
 
 def calibration_bootstrap_plan() -> tuple[CalibrationBootstrapStage, ...]:
@@ -457,5 +548,5 @@ __all__ = [
     "VALIDATORS", "calibration_mode", "run_calibration_validators",
     "focus_hall_scene_manifest", "CalibrationBootstrapStage",
     "prism_room_scene_manifest", "mirror_box_scene_manifest",
-    "calibration_bootstrap_plan",
+    "calibration_bootstrap_plan", "calibration_modes_manifest",
 ]

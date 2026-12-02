@@ -54,7 +54,7 @@ class RenderWorkBrowser:
         # policy is configured independently from these physical scenes.
         self._calibration_modes = tuple(
             mode for mode in CALIBRATION_MODES
-            if mode.key != "camera-bootstrap"
+            if mode.key != "camera-bootstrap" and mode.surface == "spectral-live"
         )
         self._calibration_index = next(
             i for i, mode in enumerate(self._calibration_modes)

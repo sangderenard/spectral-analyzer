@@ -127,3 +127,27 @@ def test_camera_bootstrap_orders_validation_before_ui_harvest() -> None:
     manifest = calibration_mode("camera-bootstrap").work_asset_manifest()
     assert manifest["transport"] is None
     assert len(manifest["scene"]["stages"]) == len(plan)
+
+
+def test_marble_studio_modes_round_up_cards_routines_and_gates() -> None:
+    # Calibration round-up (2026-12-02): every Studio card and routine is a registered mode the
+    # page lists; the live spectral demo keeps only its own modes.
+    from camera_software.calibration_modes import calibration_modes_manifest
+
+    studio = calibration_modes_manifest("marble-studio")
+    keys = [entry["calibration_mode"] for entry in studio]
+    assert keys == ["studio-exposure", "studio-colour", "studio-acuity", "studio-lines",
+                    "studio-focal-plane", "studio-scale", "studio-per-light"]
+    for entry in studio:
+        assert entry["surface"] == "marble-studio" and entry["description"]
+        scene = entry["scene"]
+        assert scene["scene_type"] == "marble_studio" and scene["routine"] and scene["acceptance_gate"]
+        assert scene["renderers"]
+    cards = {card for entry in studio for card in entry["scene"]["cards"]}
+    assert cards == {"exposure", "colour-chart-backdrop", "eye-chart", "line-chart", "graph-paper"}
+    assert calibration_mode("studio-per-light").scene_manifest["cards"] == []
+    for key in ("studio-colour", "studio-per-light"):
+        results = run_calibration_validators(key)
+        assert results and all(result.passed for result in results), (key, results)
+    live = {mode.key for mode in CALIBRATION_MODES if mode.surface == "spectral-live"}
+    assert not live & set(keys) and "color-science" in live

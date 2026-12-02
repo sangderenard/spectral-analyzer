@@ -885,6 +885,18 @@ struct PyRayTracer
         ray_tracer_destroy(handle); handle = nullptr;
     }
 
+    void configure_sensor_observer(
+        py::array_t<double, py::array::c_style | py::array::forcecast> wavelength_nm,
+        py::array_t<double, py::array::c_style | py::array::forcecast> rgb)
+    {
+        auto w = wavelength_nm.request(); auto c = rgb.request();
+        if (w.ndim != 1 || c.ndim != 2 || c.shape[1] != 3 || c.shape[0] != w.size)
+            throw std::invalid_argument("sensor observer needs n wavelengths and an (n,3) weight array");
+        if (!ray_tracer_set_sensor_observer(handle, static_cast<const double*>(w.ptr),
+                static_cast<const double*>(c.ptr), static_cast<int>(w.size)))
+            throw std::invalid_argument("invalid sensor observer: wavelengths must increase and weights be finite");
+    }
+
     void configure_spectral_luts(
         py::array_t<int, py::array::c_style | py::array::forcecast> lane_lut_index,
         py::array_t<int, py::array::c_style | py::array::forcecast> profile_offsets,
@@ -6804,6 +6816,9 @@ atmo_abs : float64 array (n_bands,)
              py::arg("freq_hz"),
              py::arg("speed_m_s") = 343.0,
              py::arg("atmo_abs"))
+        .def("configure_sensor_observer", &PyRayTracer::configure_sensor_observer,
+             py::arg("wavelength_nm"), py::arg("rgb"),
+             "Colorimetric sensor for continuous samples: CIE observer x XYZ->linear sRGB weights.")
         .def("configure_spectral_luts", &PyRayTracer::configure_spectral_luts,
              py::arg("lane_lut_index"), py::arg("profile_offsets"),
              py::arg("frequency_knots_hz"), py::arg("density"),

@@ -591,6 +591,15 @@ struct MatSpectralCache {
 /* Continuous spectral lookup cache.  Lanes contain profile indices; the
  * profile CDF is built once here and reused by every launch.  The resolved
  * frequency is stored on RayIntent and is never looked up again on a child. */
+/* Colorimetric sensor for continuous samples (colour audit 2026-12-02, step 6).  Weights are
+ * the CIE 1931 2-degree observer times XYZ->linear-sRGB, supplied by Python from the hashed
+ * CIE table (configs/colorimetry) so there is one authority.  Empty = not configured: the
+ * legacy band_to_display_rgb approximation is kept. */
+struct SensorObserver {
+    std::vector<double> wavelength_nm;   /* strictly increasing */
+    std::vector<double> rgb;             /* 3 per wavelength */
+};
+
 struct SpectralLutCache {
     bool enabled = false;
     std::vector<int> lane_lut_index;
@@ -671,6 +680,7 @@ struct RayTracerState {
     int                         mat_n_mats = 0;
     MatSpectralCache            mat_cache;     /* precomputed spectral lookups */
     SpectralLutCache            spectral_lut_cache;
+    SensorObserver              sensor_observer;
     /* ── PBR / enamel / texture-stack chunks (set via ray_tracer_set_surface_chunks) ─ */
     std::vector<float>          pbr_chunk;       /* (mat_n_mats, 16) PBRBaseRecord   */
     std::vector<float>          enamel_chunk;    /* (mat_n_mats,  8) EnamelRecord    */
@@ -2848,6 +2858,22 @@ static inline uint32_t rt_spectral_mix32(uint32_t x);
 static bool rt_resolve_lut_quantile(
     const SpectralLutCache& cache, int profile, double u,
     double& frequency_hz, float& pdf);
+
+int ray_tracer_set_sensor_observer(
+    RayTracerState* st, const double* wavelength_nm, const double* rgb, int n)
+{
+    if (!st || n < 0) return 0;
+    if (n == 0) { st->sensor_observer = SensorObserver{}; return 1; }
+    if (n < 2 || !wavelength_nm || !rgb) return 0;
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(wavelength_nm[i]) || (i && !(wavelength_nm[i] > wavelength_nm[i - 1])))
+            return 0;
+        for (int c = 0; c < 3; ++c) if (!std::isfinite(rgb[3 * i + c])) return 0;
+    }
+    st->sensor_observer.wavelength_nm.assign(wavelength_nm, wavelength_nm + n);
+    st->sensor_observer.rgb.assign(rgb, rgb + 3 * n);
+    return 1;
+}
 
 int ray_tracer_set_spectral_luts(
     RayTracerState* st,
@@ -8821,6 +8847,30 @@ static void band_to_display_rgb(int b, int n_bands,
                                  const Eigen::VectorXd& freq_hz_vec,
                                  double& wr, double& wg, double& wb);
 
+/* Linear sRGB weight of one continuous sample at its exact frequency: the configured CIE
+ * observer (zero outside its table), else the legacy approximation. */
+static void continuous_sample_rgb(const RayTracerState& st, double frequency_hz,
+                                  double& wr, double& wg, double& wb)
+{
+    const auto& obs = st.sensor_observer;
+    if (obs.wavelength_nm.empty()) {
+        Eigen::VectorXd exact(1); exact[0] = frequency_hz;
+        band_to_display_rgb(0, 1, exact, wr, wg, wb);
+        return;
+    }
+    wr = wg = wb = 0.0;
+    const double nm = 299792458.0 / std::max(frequency_hz, 1.0e-30) * 1.0e9;
+    const auto& w = obs.wavelength_nm;
+    if (!(nm >= w.front() && nm <= w.back())) return;
+    size_t hi = static_cast<size_t>(std::upper_bound(w.begin(), w.end(), nm) - w.begin());
+    if (hi >= w.size()) hi = w.size() - 1;
+    const size_t lo = hi - 1;
+    const double t = (nm - w[lo]) / (w[hi] - w[lo]);
+    wr = obs.rgb[3 * lo]     + t * (obs.rgb[3 * hi]     - obs.rgb[3 * lo]);
+    wg = obs.rgb[3 * lo + 1] + t * (obs.rgb[3 * hi + 1] - obs.rgb[3 * lo + 1]);
+    wb = obs.rgb[3 * lo + 2] + t * (obs.rgb[3 * hi + 2] - obs.rgb[3 * lo + 2]);
+}
+
 /* T4 lifecycle is shared by the CPU worker and the GL dispatch thread.  Keep
  * these declarations at the backend boundary so both implementations perform
  * the same seed -> complete march -> extract -> requeue contract. */
@@ -14556,8 +14606,7 @@ public:
                     const double amp = std::sqrt(re*re + im*im);
                     double wr, wg, wb;
                     if (spectral_frequency_hz > 0.0) {
-                        Eigen::VectorXd exact(1); exact[0] = spectral_frequency_hz;
-                        band_to_display_rgb(0, 1, exact, wr, wg, wb);
+                        continuous_sample_rgb(st, spectral_frequency_hz, wr, wg, wb);
                         wr /= spectral_pdf; wg /= spectral_pdf; wb /= spectral_pdf;
                     } else {
                         band_to_display_rgb(b, nb, st.freq_hz_vec, wr, wg, wb);
@@ -18078,9 +18127,7 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                         const double a  = std::sqrt(re*re + im*im);
                         double wr, wg, wb;
                         if (hr.ray.spectral_resolved) {
-                            Eigen::VectorXd exact(1);
-                            exact[0] = hr.ray.spectral_frequency_hz;
-                            band_to_display_rgb(0, 1, exact, wr, wg, wb);
+                            continuous_sample_rgb(st, hr.ray.spectral_frequency_hz, wr, wg, wb);
                             const double inv_pdf = 1.0 / std::max(1.0e-30,
                                 static_cast<double>(hr.ray.spectral_pdf));
                             wr *= inv_pdf; wg *= inv_pdf; wb *= inv_pdf;

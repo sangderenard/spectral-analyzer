@@ -256,6 +256,12 @@ SK_API RayTracerState* ray_tracer_create(
  * and density arrays.  Frequencies are sampled once per root ray and retained
  * through all descendants.  Passing n_profiles=0 disables continuous mode.
  */
+/** Colorimetric sensor for continuous-frequency samples: n wavelengths (nm, increasing) and
+ * n*3 linear-sRGB weights (CIE 1931 2-degree observer times XYZ->sRGB). n=0 clears it and
+ * restores the legacy display approximation. */
+SK_API int ray_tracer_set_sensor_observer(
+    RayTracerState* st, const double* wavelength_nm, const double* rgb, int n);
+
 SK_API int ray_tracer_set_spectral_luts(
     RayTracerState* st,
     const int* lane_lut_index,

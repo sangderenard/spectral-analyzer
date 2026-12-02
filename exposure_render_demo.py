@@ -2029,6 +2029,9 @@ class CppExposureBackend(ExposureBackend):
         )
         if _ORDERED_TRANSPORT_LUT is not None:
             self.tracer.configure_spectral_luts(**_ORDERED_TRANSPORT_LUT)
+            # Continuous samples are seen by the CIE observer (colour audit step 6).
+            from camera_designer.spectral_upsampling import configure_colorimetric_sensor
+            configure_colorimetric_sensor(self.tracer)
             print(
                 "[config] native per-ray spectral LUT resolver loaded "
                 f"lanes={self.freq_hz.size} profiles="

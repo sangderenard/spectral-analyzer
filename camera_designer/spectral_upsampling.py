@@ -138,6 +138,24 @@ float studio_surface_spectrum(Tri t,float frequency){
 '''
 
 
+XYZ_TO_SRGB = np.linalg.inv(SRGB_TO_XYZ)
+
+
+def cie_linear_srgb_observer():
+    """(wavelength_nm[471], weights[471,3]): the CIE 1931 2° observer from the hashed table,
+    expressed as linear-sRGB (D65) weights. The native sensor uses this for continuous samples
+    (RayTracer.configure_sensor_observer) so it has the same colour authority as everything else.
+    """
+    wavelengths, cmf = _md.cie_1931_2deg()
+    return np.ascontiguousarray(wavelengths, np.float64), np.ascontiguousarray(cmf @ XYZ_TO_SRGB.T, np.float64)
+
+
+def configure_colorimetric_sensor(tracer):
+    """Install the CIE observer on a native RayTracer (continuous-frequency samples)."""
+    tracer.configure_sensor_observer(*cie_linear_srgb_observer())
+    return tracer
+
+
 def reflectance_at(linear_srgb, wavelength_nm):
     """The upsampled reflectance of an authored colour at wavelength(s) in nm."""
     coefficients, _ = fit_reflectance(linear_srgb)

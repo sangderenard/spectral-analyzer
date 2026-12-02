@@ -91,17 +91,23 @@ class GlassSpec:
             C=tuple(d.get("C", [0., 0., 0.])),
         )
 
-# Common presets
+# Common presets. Every glass is a view of camera_designer/glass_catalog.py:
+# n_d and V_d are computed from its Sellmeier law, never typed beside it.
+def _catalog_spec(label: str, catalog_name: str) -> GlassSpec:
+    from camera_designer.glass_catalog import glass
+    value = glass(catalog_name)
+    return GlassSpec(label, value.n_d, value.abbe_d, B=value.B, C=value.C)
+
+
 _AIR       = GlassSpec("air",  1.0,    0.)
-_BK7       = GlassSpec("BK7",  1.5168, 64.17,
-                        B=(1.03961212, 0.23179234, 1.01046945),
-                        C=(0.00600069867, 0.0200179144, 103.560653))
-_SF5       = GlassSpec("SF5",  1.6727, 32.21,
-                        B=(1.46141885, 0.247713019, 0.949995832),
-                        C=(0.0111826126, 0.0508191367, 112.041888))
-_SILICA    = GlassSpec("SiO2", 1.4585, 67.8,
-                        B=(0.6961663, 0.4079426, 0.8974794),
-                        C=(0.0684043**2, 0.1162414**2, 9.896161**2))
+_BK7       = _catalog_spec("BK7", "N-BK7")
+_SF5       = _catalog_spec("SF5", "SF5")
+_SILICA    = _catalog_spec("SiO2", "FUSED-SILICA")
+
+
+def _all_catalog_specs() -> dict:
+    from camera_designer.glass_catalog import glass_names
+    return {name: _catalog_spec(name, name) for name in glass_names()}
 
 
 GLASS_CATALOG: dict[str, GlassSpec] = {
@@ -109,6 +115,7 @@ GLASS_CATALOG: dict[str, GlassSpec] = {
     "BK7":    _BK7,
     "SF5":    _SF5,
     "SiO2":   _SILICA,
+    **_all_catalog_specs(),
 }
 
 

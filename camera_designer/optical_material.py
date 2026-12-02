@@ -153,6 +153,9 @@ class OpticalMaterial:
 # Built-in material catalog
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Glass rows read their dispersion from the one glass catalog.
+from camera_designer.glass_catalog import glass as _catalog
+
 MATERIAL_CATALOG: dict[str, OpticalMaterial] = {
 
     "air": OpticalMaterial(
@@ -164,27 +167,27 @@ MATERIAL_CATALOG: dict[str, OpticalMaterial] = {
         tint=(0.5, 0.5, 0.8, 0.0)),
 
     "BK7": OpticalMaterial(
-        name="BK7", n_d=1.5168,
-        B=(1.03961212, 0.23179234, 1.01046945),
-        C=(0.00600069867, 0.0200179144, 103.560653),
+        name="BK7", n_d=_catalog("N-BK7").n_d,
+        B=_catalog("N-BK7").B,
+        C=_catalog("N-BK7").C,
         tint=(0.4, 0.75, 1.0, 0.25)),
 
     "SF5": OpticalMaterial(
-        name="SF5", n_d=1.6727,
-        B=(1.46141885, 0.247713019, 0.949995832),
-        C=(0.0111826126, 0.0508191367, 112.041888),
+        name="SF5", n_d=_catalog("SF5").n_d,
+        B=_catalog("SF5").B,
+        C=_catalog("SF5").C,
         tint=(0.5, 0.6, 1.0, 0.30)),
 
     "SiO2": OpticalMaterial(
-        name="SiO2", n_d=1.4585,
-        B=(0.6961663, 0.4079426, 0.8974794),
-        C=(0.0684043**2, 0.1162414**2, 9.896161**2),
+        name="SiO2", n_d=_catalog("FUSED-SILICA").n_d,
+        B=_catalog("FUSED-SILICA").B,
+        C=_catalog("FUSED-SILICA").C,
         tint=(0.6, 0.9, 1.0, 0.20)),
 
     "N-LAK22": OpticalMaterial(
-        name="N-LAK22", n_d=1.6510,
-        B=(1.14229781, 0.535138441, 1.04088385),
-        C=(0.00585778594, 0.0198546147, 100.834017),
+        name="N-LAK22", n_d=_catalog("N-LAK22").n_d,
+        B=_catalog("N-LAK22").B,
+        C=_catalog("N-LAK22").C,
         tint=(0.55, 0.7, 1.0, 0.28)),
 
     "water": OpticalMaterial(

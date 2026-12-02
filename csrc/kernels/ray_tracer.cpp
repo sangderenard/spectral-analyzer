@@ -15735,10 +15735,22 @@ static bool wave_arena_build(
      * Python memory or allocates an operator. */
     constexpr double aperture_payload_magic = 41505434.0; /* "APTR" */
     constexpr int aperture_payload_values = 19;
+    /* Version 2 appends the aperture's own centre in world coordinates
+     * (values 19:22); it is projected into the arena frame below, once the
+     * arena's transverse axes exist. Version 1 is unchanged. */
+    constexpr int aperture_payload_values_v2 = 22;
+    bool aperture_center_world = false;
+    V3d aperture_center(0.0, 0.0, 0.0);
     if (ctx.payload
         && ctx.payload_size_bytes >= aperture_payload_values*(int)sizeof(double)) {
         const double* p = static_cast<const double*>(ctx.payload);
-        if (p[6] == aperture_payload_magic && p[7] == 1.0) {
+        const bool v2 = p[7] == 2.0
+            && ctx.payload_size_bytes >= aperture_payload_values_v2*(int)sizeof(double);
+        if (p[6] == aperture_payload_magic && (p[7] == 1.0 || v2)) {
+            if (v2) {
+                aperture_center_world = true;
+                aperture_center = V3d(p[19], p[20], p[21]);
+            }
             const int pattern = static_cast<int>(p[8]);
             if (pattern >= static_cast<int>(wave_t4::AperturePattern::IrisPolygon)
                 && pattern <= static_cast<int>(
@@ -15766,6 +15778,12 @@ static bool wave_arena_build(
            ? V3d(0,1,0) : V3d(1,0,0);
     arena.axis_x = arena.axis_z.cross(up).normalized();
     arena.axis_y = arena.axis_z.cross(arena.axis_x).normalized();
+    if (aperture_center_world && arena.has_aperture_material) {
+        const V3d offset = aperture_center - arena.center;
+        arena.aperture_material.center_x_m = offset.dot(arena.axis_x);
+        arena.aperture_material.center_y_m = offset.dot(arena.axis_y);
+        arena.aperture_center_z_m = offset.dot(arena.axis_z);
+    }
 
     arena.n_bands = std::min(st.n_bands, 32);
     arena.band_specialization = wave_t4::specialization_index(arena.n_bands);
@@ -15780,10 +15798,13 @@ static bool wave_arena_build(
         /* APTR keeps its original 19-value material ABI; an optional
          * [lane_count, lane_indices...] tail describes the surrounding
          * medium when the aperture lies inside a dispersive lens element. */
+        const bool aperture_v2 = p[6] == aperture_payload_magic && p[7] == 2.0;
+        const int aperture_values = aperture_v2
+            ? aperture_payload_values_v2 : aperture_payload_values;
         const bool aperture_lanes = p[6] == aperture_payload_magic
-            && p[7] == 1.0
-            && ctx.payload_size_bytes >= (int)(20*sizeof(double));
-        const int count_offset = aperture_lanes ? aperture_payload_values : 8;
+            && (p[7] == 1.0 || aperture_v2)
+            && ctx.payload_size_bytes >= (int)((aperture_values+1)*sizeof(double));
+        const int count_offset = aperture_lanes ? aperture_values : 8;
         const int indices_offset = count_offset + 1;
         const int payload_bands = static_cast<int>(p[count_offset]);
         if ((aperture_lanes || (p[6] == medium_lane_magic && p[7] == 1.0))

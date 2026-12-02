@@ -134,6 +134,12 @@ struct ApertureMaterial {
     double background_n_real = 1.0;
     double material_n_real = 1.0;
     double material_n_imag = 0.0;
+    /* Centre of the pattern and its assembly in the arena's transverse frame
+     * (axis_x, axis_y). Zero for an aperture centred in its arena; non-zero
+     * for a patch painted on the edge of a larger aperture, e.g. a lens stop's
+     * rim, so the patch holds the true edge of an aperture it does not contain. */
+    double center_x_m = 0.0;
+    double center_y_m = 0.0;
 };
 
 struct AngularSpectrumPlan {

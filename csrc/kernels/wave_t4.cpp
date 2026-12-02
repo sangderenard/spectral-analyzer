@@ -672,9 +672,9 @@ bool aperture_material_exact(int nx,
     const AperturePixelTest pixel_test = build_aperture_pixel_test(material);
     double removed = 0.0;
     for (int y = 0; y < ny; ++y) {
-        const double ym = y*dx - origin_y;
+        const double ym = y*dx - origin_y - material.center_y_m;
         for (int x = 0; x < nx; ++x) {
-            const double xm = x*dx - origin_x;
+            const double xm = x*dx - origin_x - material.center_x_m;
             if (xm*xm + ym*ym > assembly_r2
                 || aperture_open_fast(pixel_test, xm, ym))
                 continue;

@@ -19,6 +19,10 @@ import numpy as np
 APERTURE_PAYLOAD_MAGIC = 41_505_434.0  # "APTR"
 APERTURE_PAYLOAD_VERSION = 1.0
 APERTURE_PAYLOAD_VALUES = 19
+# Version 2 appends the aperture's own centre in world coordinates (3 values),
+# for a wave patch painted on part of an aperture larger than the patch.
+APERTURE_PAYLOAD_VERSION_CENTRED = 2.0
+APERTURE_PAYLOAD_VALUES_CENTRED = 22
 
 
 class AperturePattern(IntEnum):
@@ -334,11 +338,16 @@ class LivePhysicalAperture:
 
     def wave_payload(
         self, axis: Sequence[float] = (0.0, 0.0, 1.0),
+        center_m: Sequence[float] | None = None,
     ) -> np.ndarray:
         """Return the fixed 19-double live T4 payload.
 
         Values 0:3 remain reserved for scale-context transforms and 3:6 carry
         the established propagation axis.  The aperture extension begins at 6.
+
+        With ``center_m`` (the aperture's own centre, world coordinates) the
+        payload is version 2, 22 doubles: the arena holding it may be a patch
+        painted on the aperture's edge, away from its centre.
         """
 
         self.validate()
@@ -366,6 +375,12 @@ class LivePhysicalAperture:
             self.material_n_real,
             self.material_n_imag,
         )
+        if center_m is not None:
+            centre = np.asarray(center_m, np.float64).reshape(-1)
+            if centre.size != 3 or not np.all(np.isfinite(centre)):
+                raise ValueError("aperture centre must contain three finite values")
+            payload = np.concatenate([payload, centre])
+            payload[7] = APERTURE_PAYLOAD_VERSION_CENTRED
         return np.ascontiguousarray(payload)
 
     def graph_parameters(self) -> dict[str, object]:

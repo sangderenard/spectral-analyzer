@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Mapping, Sequence
 
+import math
+
 import numpy as np
 
 from .complex_optical_operators import (
@@ -436,6 +438,7 @@ def wave_context_nodes(
     medium_n_by_lane: Sequence[float] | None = None,
     medium_n_imag_by_lane: Sequence[float] | None = None,
     aperture_material: Any | None = None,
+    aperture_center_m: Sequence[float] | None = None,
     parametric_lens_element: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[OpticalNodeSpec, ...], tuple[OpticalLinkSpec, ...]]:
     """Return explicit complex-ray→field→complex-ray T4 boundary modules."""
@@ -511,7 +514,27 @@ def wave_context_nodes(
                 "aperture_material must implement the live physical-aperture contract"
             )
         aperture_contract = dict(graph_parameters())
-        if radius_m is not None and (
+        painted = None
+        if aperture_center_m is not None and center_m is not None:
+            offset = (np.asarray(aperture_center_m, np.float64).reshape(-1)
+                      - np.asarray(center_m, np.float64).reshape(-1))
+            if offset.size != 3 or not np.all(np.isfinite(offset)):
+                raise ValueError("aperture centre must contain three finite values")
+            # Same 1 um tolerance that matches a region to its stop plane: below it the
+            # aperture is centred in its region, and the payload stays version 1.
+            if float(np.linalg.norm(offset)) > 1e-6:
+                painted = np.asarray(aperture_center_m, np.float64).reshape(-1)
+        if painted is not None:
+            # A patch painted on the edge of a larger aperture: the patch must lie
+            # inside the aperture's material assembly, which it does not contain.
+            transverse = offset - np.dot(offset, direction / norm) * (direction / norm)
+            if radius_m is not None and (
+                float(np.linalg.norm(transverse)) + float(radius_m)
+                > float(aperture_contract["assembly_radius_m"])
+            ):
+                raise ValueError("painted wave patch reaches outside the aperture assembly")
+            aperture_contract["painted_center_m"] = tuple(float(v) for v in painted)
+        elif radius_m is not None and (
             float(aperture_contract["assembly_radius_m"]) > float(radius_m)
         ):
             raise ValueError("physical aperture assembly does not fit in wave arena")
@@ -526,7 +549,9 @@ def wave_context_nodes(
             )
         physical["aperture_material"] = aperture_contract
         physical["aperture_payload"] = tuple(
-            float(value) for value in wave_payload(direction / norm)
+            float(value) for value in (
+                wave_payload(direction / norm) if painted is None
+                else wave_payload(direction / norm, center_m=painted))
         )
     if parametric_lens_element is not None:
         physical["parametric_lens_element"] = dict(parametric_lens_element)
@@ -1107,6 +1132,46 @@ def compile_optical_graph(
     )
 
 
+def stop_rim_wave_regions(
+    key: str,
+    stop_x_m: float,
+    stop_radius_m: float,
+    aperture_material: Any,
+    *,
+    patch_radius_m: float,
+    longitudinal_step_m: float,
+    longitudinal_steps: int,
+    count: int | None = None,
+) -> tuple[tuple[str, dict[str, Any]], ...]:
+    """Wave regions painted on a lens stop's rim, for ``compile_compound_lens_graph``.
+
+    The wave sim works on small regions at the edge where light interacts.
+    A camera stop is millimetres across, far beyond one wave grid, but its
+    diffraction happens at its edge: this paints that edge with ``count``
+    patches of radius ``patch_radius_m``, centred on the rim and touching
+    (by default), each holding the stop's own aperture about the lens axis.
+    Rays through the interior of the pupil stay geometric.
+    """
+    r, a = float(stop_radius_m), float(patch_radius_m)
+    if not (r > 0 and a > 0 and a < r):
+        raise ValueError("rim patches must be smaller than the stop")
+    if count is None:
+        count = max(3, int(math.ceil(2.0 * math.pi * r / (2.0 * a))))
+    regions = []
+    for i in range(int(count)):
+        phi = 2.0 * math.pi * i / count
+        regions.append((f"{key}.rim{i:04d}", {
+            "center_m": (float(stop_x_m), r * math.cos(phi), r * math.sin(phi)),
+            "axis": (1.0, 0.0, 0.0),
+            "radius_m": a,
+            "longitudinal_step_m": float(longitudinal_step_m),
+            "longitudinal_steps": int(longitudinal_steps),
+            "aperture_material": aperture_material,
+            "aperture_center_m": (float(stop_x_m), 0.0, 0.0),
+        }))
+    return tuple(regions)
+
+
 def compile_compound_lens_graph(
     lens: Any,
     *,
@@ -1262,6 +1327,9 @@ def compile_compound_lens_graph(
                     )
             parameters["medium_n_by_lane"] = stop_medium
             parameters["medium_n_real"] = stop_medium[0]
+            # The stop's aperture is centred on the lens axis at the stop plane; a
+            # region away from the axis is a patch painted on its rim.
+            parameters.setdefault("aperture_center_m", (float(element["vertex_x_m"]), 0.0, 0.0))
             parameters["parametric_lens_element"] = {
                 "node_key": fused.key,
                 "element_index": element["element_index"],

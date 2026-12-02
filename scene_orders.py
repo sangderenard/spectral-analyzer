@@ -210,9 +210,10 @@ def _transport(payload: dict[str, Any]) -> dict[str, Any] | None:
     if payload.get("transport") is not None:
         return payload["transport"]
     derived = []
-    for job in payload.get("jobs") or []:
-        if isinstance(job, dict):
-            derived.append(manifest_transport(job.get("camera", {}), job.get("image", {}), job.get("flash", {})))
+    for i, job in enumerate(payload.get("jobs") or []):
+        if not isinstance(job, dict):   # every job votes; a malformed one is an error, not skipped
+            raise ValueError(f"jobs[{i}] must be an object")
+        derived.append(manifest_transport(job.get("camera", {}), job.get("image", {}), job.get("flash", {})))
     if not derived:
         return None
     if any(d != derived[0] for d in derived[1:]):

@@ -61,3 +61,19 @@ def test_jobs_that_disagree_on_transport_are_refused():
     agreeing = {"jobs": [{"id": "a", "camera": _camera(lane_semantics="continuous_spectral_lut")},
                          {"id": "b", "camera": _camera(lane_semantics="continuous_spectral_lut")}]}
     assert scene_orders._transport(agreeing)["domain"] == "continuous_spectral_lut"
+
+
+def test_render_facing_readers_use_the_camera_transport():
+    # Review ccc69853: pin the paths exposure_render_demo uses, on a valid order with no
+    # top-level transport, not just _transport.
+    import json
+    order = json.load(open("configs/scene_orders/glyph_a_red_gloss.json", encoding="utf-8"))
+    assert "transport" not in order
+    order["jobs"][0]["camera"] = _camera(lane_semantics="continuous_spectral_lut")
+    assert scene_orders.order_transport_rgb_weights(order) is None   # native per-ray sensor weighting
+    lanes = default_camera_manifest()["spectral"]["active_band_count"]
+    assert len(scene_orders.order_transport_frequencies(order)) == lanes
+    lut = scene_orders.order_transport_lut_config(order)
+    assert lut is not None and len(lut["lane_lut_index"]) == lanes
+    with pytest.raises(ValueError, match=r"jobs\[1\] must be an object"):
+        scene_orders._transport({"jobs": [order["jobs"][0], "not a job"]})

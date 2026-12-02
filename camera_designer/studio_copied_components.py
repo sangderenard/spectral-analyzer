@@ -37,11 +37,12 @@ class CopiedComponentConsumer:
     direct_weight/sum_sq are deliberately not camera weights or variance.
     """
     def __init__(self, *, state_provider, film_response, compile_program, publish,
-                 memory_budget_bytes, reserved_bytes, accumulator=None):
+                 memory_budget_bytes, reserved_bytes, accumulator=None, white_lines=None):
         if not callable(state_provider) or not callable(publish):
             raise TypeError('explicit state and publication callbacks required')
         self.state_provider=state_provider
         self.film_response=film_response
+        self.white_lines=white_lines  # as-shot white (colour audit 2026-12-02, step 9); None = reference
         self.compile_program=compile_program
         self.publish=publish
         self.memory_budget_bytes=int(memory_budget_bytes)
@@ -203,7 +204,7 @@ class CopiedComponentConsumer:
             valid=self.available_weights[key]
             if valid>denominator:raise ValueError('available camera weight exceeds original weight')
             sensor=self.sums[key]/valid if valid else np.zeros(3,np.float32)
-            rgb,profile=sensor_to_linear_srgb(sensor[None,:],self.film_response)
+            rgb,profile=sensor_to_linear_srgb(sensor[None,:],self.film_response,self.white_lines)
             records.append(dict(pixel=list(key[:2]),recipient_namespace=key[2],recipient_id=key[3],
                 component=key[4],linear_rgb=rgb[0].tolist(),availability=valid/denominator if denominator else 0.,
                 available_camera_weight=valid,original_camera_weight=denominator,

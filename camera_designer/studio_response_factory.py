@@ -144,7 +144,7 @@ class ResponseConsumerBridge:
         return self.target.preflight_capacity(*args,**kwargs)
 
 
-def attach_component_consumer(owner,bridge,accumulator,state,*,film_response,compile_program,publish,extra_arrays=()):
+def attach_component_consumer(owner,bridge,accumulator,state,*,film_response,compile_program,publish,extra_arrays=(),white_lines=None):
     from camera_designer.studio_copied_components import CopiedComponentConsumer
     reserved=field_reserved_bytes(state,extra_arrays)+sensor_reserved_bytes(accumulator,state)
     if reserved>=MEMORY_BUDGET_BYTES:raise MemoryError('existing allocations exhaust copied component memory budget')
@@ -152,7 +152,7 @@ def attach_component_consumer(owner,bridge,accumulator,state,*,film_response,com
     def current_state():
         return dict(scene_revision=owner.identity['scene_revision'],camera_revision=owner.identity['camera_revision'],lineage=state['response_lineage'])
     bridge.target=CopiedComponentConsumer(state_provider=current_state,film_response=film_response,compile_program=compile_program,
-        publish=publish,memory_budget_bytes=MEMORY_BUDGET_BYTES,reserved_bytes=reserved)
+        publish=publish,memory_budget_bytes=MEMORY_BUDGET_BYTES,reserved_bytes=reserved,white_lines=white_lines)
     owner._response_extra_arrays=extra_arrays
     return bridge.target
 

@@ -35,7 +35,9 @@ def authored_volume_disabled(dispatch):
 
 
 def build_scene_application(store, *, film_response, compile_program, memory_budget_bytes,
-                            accumulator=native_response_sums, current_metadata=None):
+                            accumulator=native_response_sums, current_metadata=None, white_lines=None):
+    # white_lines: the scene's white for as-shot white balance (colour audit 2026-12-02, step 9),
+    # as in the photo snapshot; None keeps the reference white.
     slots=np.flatnonzero(store.used & (store.index[:,0]==4))
     # Conservative bounded staging+native accumulator+readback reservation,
     # checked before per-sample contexts/keys/arrays are allocated.
@@ -115,7 +117,7 @@ def build_scene_application(store, *, film_response, compile_program, memory_bud
     for key,(node,denominator,available) in keys.items():
         if node in suppressed:available=0
         conditional=sums[node]/available if available else np.zeros(3,np.float32)
-        rgb,profile=sensor_to_linear_srgb(conditional[None,:],film_response)
+        rgb,profile=sensor_to_linear_srgb(conditional[None,:],film_response,white_lines)
         rows[node,:7]=key;rows[node,7:9]=[available,denominator]
         rows[node,9:12]=np.asarray(rgb[0],np.float32).view(np.uint32)
     metadata=dict(version=VERSION,ready=False,section='application_rows',query_contexts=queries,

@@ -964,7 +964,9 @@ def run(payload: Path, config_path: Path, output: Path, *,
             from camera_designer.studio_scene_application import build_scene_application
             from camera_designer.studio_response_factory import current_scene_query_metadata
             current=current_scene_query_metadata(state,response_consumer,state.get('response_live_revision',0))
-            try:return build_scene_application(store,film_response=film_response,compile_program=renderer._prog,memory_budget_bytes=application_bytes,current_metadata=current)
+            camera_wb=(config.get('camera') or {}).get('white_balance','as_shot')
+            try:return build_scene_application(store,film_response=film_response,compile_program=renderer._prog,memory_budget_bytes=application_bytes,current_metadata=current,
+                                               white_lines=white_lines if camera_wb=='as_shot' else None)
             finally:renderer._restore_prebuilt_bindings(state)
         if not camera_pairs:response_consumer.application_builder=build_recorded_application
         state["_response_extra_arrays"]=(scene,nodes,ids,vertices,material_ids,pbr)

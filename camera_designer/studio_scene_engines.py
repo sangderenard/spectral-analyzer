@@ -3,7 +3,12 @@ import copy
 import numpy as np
 
 # Release switch: worker processes import source anew; enable only after review.
-ADVANCED_CONDUCTOR_RUNTIME_ENABLED = False
+# Enabled 2026-12-02 on the owner's review ("flip the switch only"): full metals in a group sent
+# as Dielectric (Studio's default 'Dielectric where relevant') take the single-scatter GGX
+# conductor with spectral F0. Measured on a gold room before enabling: consistently gold at
+# every brightness (0.67:1:0.48 .. 0.79:1:0.49 raw 650:550:450 under a 0.50:1:0.80 lamp),
+# where the legacy law left dim reflections untinted and mid tones at an impossible 0.001 red.
+ADVANCED_CONDUCTOR_RUNTIME_ENABLED = True
 
 
 def project_scene_engines(fixtures):

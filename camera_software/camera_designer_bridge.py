@@ -219,11 +219,11 @@ def camera_manifest_to_designer_preset(
     )
 
     glass_name = str(lens.get("glass", "N-BK7"))
-    glass_catalog_key = {
-        "N-BK7": "BK7",
-        "NBK7": "BK7",
-        "BK-7": "BK7",
-    }.get(glass_name.upper(), glass_name)
+    from camera_designer.glass_catalog import glass as catalog_glass_named
+    try:
+        glass_catalog_key = catalog_glass_named(glass_name).name
+    except KeyError:
+        glass_catalog_key = glass_name
     catalog_glass = GLASS_CATALOG.get(glass_catalog_key)
     elements: list[LensElement] = []
     for group in solved.groups:

@@ -562,41 +562,20 @@ def _make_red_only_spectral_bands(
     return bands
 
 
-# Measured optical-glass dispersion as Sellmeier coefficients (Schott / Ohara
-# catalog data).  n²(λ) = 1 + Σ Bᵢ·λ²/(λ² − Cᵢ), with λ in µm and Cᵢ in µm².
-# These reproduce the manufacturer index tables to ~1e-5 across the visible, so a
-# named glass gives true measured chromatic dispersion instead of a single
-# hand-tuned Cauchy coefficient (audit B.3b).
+# Measured optical-glass dispersion comes from the one glass catalog,
+# camera_designer/glass_catalog.py (Sellmeier, lambda in um, C in um^2). This
+# table keeps its old shape for readers of it; aliases such as "BK7" and "SiO2"
+# resolve to the glasses they always meant instead of a Cauchy guess.
+from camera_designer.glass_catalog import GLASSES as _GLASSES, ALIASES as _GLASS_ALIASES, glass as _catalog_glass
 _GLASS_SELLMEIER_CATALOG: Dict[str, Tuple[float, float, float, float, float, float]] = {
-    # key: (B1, B2, B3, C1, C2, C3)
-    "N-BK7":        (1.03961212, 0.231792344, 1.01046945,
-                     6.00069867e-3, 2.00179144e-2, 1.03560653e2),
-    "N-SF11":       (1.73759695, 0.313747346, 1.89878101,
-                     1.3188707e-2, 6.23068142e-2, 1.5523629e2),
-    "N-SF2":        (1.40301821, 0.231767504, 0.939056586,
-                     1.05795466e-2, 4.93226978e-2, 1.12405955e2),
-    "N-F2":         (1.39757037, 0.159201403, 1.26865430,
-                     9.95906143e-3, 5.46931752e-2, 1.19248346e2),
-    "N-SF6":        (1.77931763, 0.338149866, 2.08734474,
-                     1.33714182e-2, 6.17533621e-2, 1.74017590e2),
-    "FUSED-SILICA": (0.6961663, 0.4079426, 0.8974794,
-                     4.679148e-3, 1.351206e-2, 9.7934003e1),
-    "N-LASF9":      (2.00029547, 0.298926886, 1.80691843,
-                     1.21426017e-2, 5.38736236e-2, 1.56530829e2),
+    **{name.upper(): value.coefficients for name, value in _GLASSES.items()},
+    **{alias: _catalog_glass(alias).coefficients for alias in _GLASS_ALIASES},
 }
 
 
 def _sellmeier_n(glass: str, wl_um: np.ndarray) -> np.ndarray:
-    """Measured refractive index n(λ) from Sellmeier coefficients (λ in µm)."""
-    key = glass.strip().upper()
-    if key not in _GLASS_SELLMEIER_CATALOG:
-        raise KeyError(
-            f"unknown glass {glass!r}; known: {sorted(_GLASS_SELLMEIER_CATALOG)}"
-        )
-    b1, b2, b3, c1, c2, c3 = _GLASS_SELLMEIER_CATALOG[key]
-    l2 = np.asarray(wl_um, dtype=np.float64) ** 2
-    n2 = 1.0 + b1 * l2 / (l2 - c1) + b2 * l2 / (l2 - c2) + b3 * l2 / (l2 - c3)
-    return np.sqrt(np.maximum(n2, 1.0))
+    """Measured refractive index n(lambda) from the glass catalog (lambda in um)."""
+    return np.asarray(_catalog_glass(glass).n(np.asarray(wl_um, dtype=np.float64)), dtype=np.float64)
 
 
 def _make_dispersive_lens_bands(

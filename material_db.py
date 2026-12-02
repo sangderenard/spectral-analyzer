@@ -1122,23 +1122,40 @@ def _pack_spread_profile(spread: "SpreadProfile", dst: np.ndarray) -> None:
 # Wavelength grid 380–780 nm, 5 nm steps (81 samples).
 _WL_NM: np.ndarray = np.arange(380.0, 785.0, 5.0, dtype=np.float64)
 
-def _cie_cmf() -> "tuple[np.ndarray, np.ndarray, np.ndarray]":
-    """CIE 1931 2° colour-matching functions via Wyman et al. (2013) Gaussians.
+CIE_1931_2DEG_SHA256 = "fa663e3535a7e0763a745993a1f0a192eb0275ac46ad2d1befd7626841e713c1"
+_CIE_1931_2DEG_PATH = __import__("pathlib").Path(__file__).resolve().parent / "configs" / "colorimetry" / "CIE_xyz_1931_2deg.csv"
 
-    Returns (x̄, ȳ, z̄) each of length 81, sampled on _WL_NM (380..780 nm).
-    Negative lobes in x̄ are retained so the chromaticity is physically correct;
-    they are clipped only when computing SPD integrals (where a negative CMF
-    contribution from the x̄ sub-lobe can produce out-of-gamut values for
-    monochromatic primaries near 500 nm, which is physical — sRGB is not convex).
+
+def cie_1931_2deg() -> "tuple[np.ndarray, np.ndarray]":
+    """The tabulated CIE 1931 2° observer: (wavelength_nm[471], xyz[471,3]), 360-830 nm, 1 nm.
+
+    The colour-matching authority for every spectrum-to-colour conversion. The file is the
+    unmodified CIE 018:2019 dataset (configs/colorimetry/README.md); its hash is checked.
     """
-    l = _WL_NM
-    def _g(mu: float, sigma: float, amp: float = 1.0) -> np.ndarray:
-        return amp * np.exp(-0.5 * ((l - mu) / sigma) ** 2)
+    raw = _CIE_1931_2DEG_PATH.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != CIE_1931_2DEG_SHA256:
+        raise RuntimeError("CIE 1931 2 degree table does not match its recorded SHA-256")
+    table = np.loadtxt(raw.decode("ascii").splitlines(), delimiter=",", dtype=np.float64)
+    return table[:, 0], table[:, 1:4]
 
-    xbar = _g(599.8, 37.9, 1.056) + _g(442.0, 16.0, 0.362) + _g(501.1, 20.4, -0.065)
-    ybar = _g(568.8, 46.9, 0.821) + _g(530.9, 16.3, 0.286)
-    zbar = _g(437.0, 20.0, 1.217) + _g(459.0, 11.18, 0.681)
-    return xbar, ybar, zbar
+
+def _cie_cmf() -> "tuple[np.ndarray, np.ndarray, np.ndarray]":
+    """CIE 1931 2° colour-matching functions sampled on _WL_NM (380..780 nm, 5 nm).
+
+    Exact table values at each grid wavelength, not a fitted approximation.
+
+    2026-12-02: this was the Wyman-Sloan-Shirley 2013 multi-lobe fit with ONE width per lobe.
+    The published fit is asymmetric (a different width either side of each peak), so x̄(650)
+    came out 0.439 against CIE 0.2835, ȳ(650) 0.183 against 0.107 and z̄(450) 1.478 against
+    1.772. Every profile_to_rgb result (lamp preview colours, filter matrices, emissive RGB)
+    was shifted toward red/yellow; led_cool_white read (0.75, 1, 0.33) instead of
+    (0.60, 1, 0.55).
+    """
+    wavelengths, xyz = cie_1931_2deg()
+    index = np.searchsorted(wavelengths, _WL_NM)
+    if not np.array_equal(wavelengths[index], _WL_NM):
+        raise RuntimeError("CIE table does not cover the 5 nm profile grid")
+    return xyz[index, 0].copy(), xyz[index, 1].copy(), xyz[index, 2].copy()
 
 
 # Pre-compute once at import time.

@@ -1730,6 +1730,7 @@ class MaterialDatabase:
                 'enamel':         np.zeros((0, ENAMEL_FLOATS), np.float32),
                 'texture_stack':  np.zeros((0, TEXSTACK_FLOATS), np.float32),
                 'n_bands':        np.zeros(0, np.int32),
+                'authored_emission': np.zeros((0, 3), np.float32),
                 'index':          {},
             }
             self._dirty = False
@@ -1788,6 +1789,9 @@ class MaterialDatabase:
         # ── Resolve emit_profile_idx → PBR emission RGB (vectorized) ──────────
         # Build an integer index vector — one entry per material row — then
         # apply ep_rgb via fancy indexing.  No string operations at runtime.
+        # The authored emission before profile resolution: per-band transport reads it
+        # through the same emission lines as the camera (build_mat_buf).
+        authored_emission = pbr_np[:, 8:11].copy()
         ep_db = EmissionProfileDatabase.instance()
         if len(ep_db) > 0:
             ep_rgb = ep_db.build_rgb_tensor()   # (M, 3) float32
@@ -1851,6 +1855,7 @@ class MaterialDatabase:
             'enamel':         enam_np,
             'texture_stack':  tex_np,    # optional cold UV/depth/remit metadata
             'n_bands':        n_bands_np,
+            'authored_emission': authored_emission,
             'index':          {name: i for i, name in enumerate(self._order)},
         }
         self._dirty = False
@@ -1896,6 +1901,9 @@ class MaterialDatabase:
 
             resolved = np.zeros_like(spec)
             pbr = tensors['pbr']
+            from camera_designer.spectral_sensor_basis import (
+                studio_emission_weight, studio_material_weight)
+            authored_emission = tensors['authored_emission']
             for i in range(spec.shape[0]):
                 n_lobes = int(tensors['n_bands'][i])
                 lobes = spec[i, :n_lobes].astype(np.float64, copy=False)
@@ -1944,18 +1952,26 @@ class MaterialDatabase:
                         # Legacy/PBR-only material: make its scalar properties
                         # explicit at every active transport band instead of
                         # leaving an all-zero material row.
+                        # Colour per band by the camera's own rules, so forward rays and
+                        # the camera agree. 2026-12-02: this was luminance(albedo) and
+                        # luminance(emission) copied into every band: a red (1,0,0) wall
+                        # reflected 0.2126 at 450, 550 and 650 nm (bounce light lost every
+                        # surface colour) and calibration_cyan (0,30,30) emitted 11.94 in
+                        # all three bands (white light into the room, cyan to the camera).
+                        # Conductors (k = 3*metallic > 0.1, the native tracer's own test in
+                        # mat_refl_complex) never read this amplitude; they keep the
+                        # existing law until metal colour has its own step.
+                        wavelength_nm = 299792458.0 / float(frequency) * 1e9
                         albedo = pbr[i, 0:3].astype(np.float64, copy=False)
-                        row[2] = np.clip(
-                            0.2126 * albedo[0] + 0.7152 * albedo[1] + 0.0722 * albedo[2],
-                            0.0, 1.0,
-                        )
+                        row[2] = (studio_material_weight(albedo, wavelength_nm)
+                                  if float(pbr[i, 4]) * 3.0 <= 0.1 else
+                                  np.clip(0.2126 * albedo[0] + 0.7152 * albedo[1]
+                                          + 0.0722 * albedo[2], 0.0, 1.0))
                         row[3] = np.clip(pbr[i, 5], 0.0, 1.0 - row[2])
                         row[4] = np.clip(pbr[i, 3], 0.0, 1.0)
-                        emission = pbr[i, 8:11].astype(np.float64, copy=False)
-                        row[5] = max(
-                            0.0,
-                            float(0.2126 * emission[0] + 0.7152 * emission[1] + 0.0722 * emission[2]),
-                        )
+                        # Authored emission (the camera reads the same values), not the
+                        # profile_to_rgb-resolved pbr columns.
+                        row[5] = studio_emission_weight(authored_emission[i], wavelength_nm)
                         row[7] = max(1.0e-6, float(pbr[i, 6]))
                         row[8] = max(0.0, float(pbr[i, 4]) * 3.0)
             spec = resolved

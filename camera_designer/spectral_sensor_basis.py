@@ -26,6 +26,25 @@ def fixed3_response_matrix(layer_specs):
     ], dtype=np.float64)
 
 
+def studio_material_weight(albedo, wavelength_nm):
+    """Python twin of GLSL studio_material_weight: authored RGB reflectance at one wavelength.
+
+    Gaussian weights (0.12 octave) at 650/550/450 nm, normalised, clipped to [0,1]. Forward
+    material bands, authored reflectors and the camera all use this one rule.
+    """
+    weights = np.exp(-.5 * (np.log2(np.asarray(FIXED3_WAVELENGTHS_NM) / float(wavelength_nm)) / .12) ** 2)
+    return float(np.clip(weights @ np.asarray(albedo, np.float64)[:3] / weights.sum(), 0.0, 1.0))
+
+
+def studio_emission_weight(amplitudes, wavelength_nm):
+    """Python twin of GLSL studio_emission_weight: the q=12 Gaussian emission lines at
+    650/550/450 nm (RayOrder.from_lights_list, the saved Studio EmissionProfile)."""
+    centres = np.asarray(FIXED3_WAVELENGTHS_NM)
+    sigma = centres / (12.0 * 2.3548)
+    z = (float(wavelength_nm) - centres) / sigma
+    return float(np.maximum(np.asarray(amplitudes, np.float64)[:3], 0.0) @ np.exp(-.5 * z * z))
+
+
 def fixed3_nee_records(source_records):
     """Condition the existing camera NEE packet estimator on exact position.
 

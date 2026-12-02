@@ -10,6 +10,8 @@ Lengths are in millimetres here and converted to metres by ``form()``.
 """
 from __future__ import annotations
 
+import math
+
 from .lens_prescription import Prescription, Surface
 
 mm = 1e-3
@@ -58,3 +60,53 @@ def form(key: str, name: str, family_form: str, f_number: float, field_half_angl
          projection: str = "rectilinear", notes: str = "") -> Prescription:
     return Prescription(key, name, family_form, tuple(FORMS[family_form]()), f_number, field_half_angle_rad,
                         projection, notes)
+
+
+def cassegrain(key: str, name: str, focal_length_m: float, f_number: float, field_half_angle_rad: float,
+               primary_f_ratio: float = 2.5, back_focus_m: float = .04, notes: str = "",
+               ritchey_chretien: bool = True) -> Prescription:
+    """A two-mirror Cassegrain mirror lens, in closed form.
+
+    A concave primary of focal length f1 = primary_f_ratio * D (D the aperture) sends light to its
+    focus; a convex secondary at distance d in front of it magnifies that image by m = f / f1 and
+    relays it through the primary's central hole to the film, ``back_focus_m`` behind the primary:
+
+        d = (m f1 - e) / (m + 1),   s = f1 - d,   s' = d + e,   R1 = -2 f1,   R2 = -2 s s' / (s' - s)
+
+    With a paraboloid primary (k1 = -1) and a hyperboloid secondary k2 = -((m + 1) / (m - 1))^2
+    the axial image is free of spherical aberration (the classical Cassegrain). The
+    Ritchey-Chretien conics also remove third-order coma (B = s', the secondary-to-focus distance):
+
+        k1 = -1 - 2 B / (d m^3),   k2 = -1 - 2 / (m - 1)^3 * (m (2 m - 1) + B / d)
+ The secondary's
+    shadow is the central obscuration; its size is the converging beam's width at the secondary
+    plus the field. The stop is the front aperture, one secondary spacing ahead of the secondary.
+    """
+    f, e = float(focal_length_m), float(back_focus_m)
+    D = f / f_number
+    f1 = primary_f_ratio * D
+    m = f / f1
+    if m <= 1:
+        raise ValueError("a Cassegrain secondary magnifies: the system focal length must exceed the primary's")
+    d = (m * f1 - e) / (m + 1)
+    s, s_prime = f1 - d, d + e
+    R1, R2 = -2 * f1, -2 * s * s_prime / (s_prime - s)
+    if ritchey_chretien:
+        k1 = -1 - 2 * s_prime / (d * m ** 3)
+        k2 = -1 - 2 / (m - 1) ** 3 * (m * (2 * m - 1) + s_prime / d)
+    else:
+        k1, k2 = -1.0, -((m + 1) / (m - 1)) ** 2
+    # Beam radius at the secondary on axis, plus the chief ray's height there at the field edge.
+    r_secondary = (D / 2) * s / f1 + d * math.tan(field_half_angle_rad)
+    front = d   # the front aperture sits in the secondary's plane offset by d
+    surfaces = (
+        Surface(0.0, front + d, None, D / 2, 0.0, True, False, r_secondary),
+        Surface(R1, -d, None, 0.0, k1, False, True),
+        Surface(R2, s_prime, None, r_secondary, k2, False, True),
+    )
+    return Prescription(key, name, "ritchey_chretien" if ritchey_chretien else "cassegrain", surfaces, f_number, field_half_angle_rad, "rectilinear", notes,
+                        {"closed_form": {"primary_focal_length_m": f1, "secondary_magnification": m,
+                                         "mirror_separation_m": d, "back_focus_m": e,
+                                         "primary_radius_m": R1, "secondary_radius_m": R2,
+                                         "primary_conic": k1, "secondary_conic": k2,
+                                         "obscuration_radius_m": r_secondary}})

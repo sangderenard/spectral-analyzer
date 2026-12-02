@@ -62,3 +62,35 @@ def test_staged_design_keeps_every_ray_at_full_field():
     out = design(start, t, Variables(curvatures=(1,)), iterations=30)
     _, report = evaluate(out, t, collect=True)
     assert report["failed_rays"] == 0 and report["focal_length_m"] == pytest.approx(.05, rel=1e-9)
+
+
+def test_mirror_lens_closed_form_is_exact_on_axis_and_the_secondary_casts_its_shadow():
+    from camera_designer.lens_forms import cassegrain
+    half = math.atan(21.63e-3 / .5)
+    for rc in (False, True):
+        p = set_aperture(cassegrain("m", "Mirror 500 mm f/8", .5, 8, half, ritchey_chretien=rc), 8)
+        f, image_x = paraxial(p)
+        assert f == pytest.approx(.5, rel=1e-12)
+        assert image_x == pytest.approx(p.film_x, abs=1e-9)          # the closed form puts focus on the film
+        _, report = evaluate(p, DesignTargets(.5, 8, half), collect=True)
+        # Classical: exact on axis. Ritchey-Chretien trades a trace of higher-order spherical for coma.
+        assert report["fields"][0]["rms_spot_m"] < (1e-7 if rc else 1e-9)
+        cf = p.design["closed_form"]
+        assert cf["secondary_magnification"] == pytest.approx(3.2)
+        if rc:
+            assert cf["primary_conic"] < -1 and cf["secondary_conic"] < cf["primary_conic"]
+    lens = p.compound_lens()
+    blocked = lens.trace(np.array([-1, .001, 0]), np.array([1, 0, 0]))
+    passed = lens.trace(np.array([-1, .028, 0]), np.array([1, 0, 0]))
+    assert blocked.reason is TerminationReason.VIGNETTED and passed.reason is TerminationReason.PASSED
+    # The reflected ray ends travelling toward the film after two reflections.
+    assert passed.direction[0] > 0
+
+
+def test_mirror_reflects_by_the_law_of_reflection():
+    from camera_designer.compound_optics import CompoundLens, ConicMirror
+    lens = CompoundLens().add(ConicMirror(x_pos=0.0, R_curvature=0.0, aperture_r=1.0))
+    d = np.array([1.0, .3, 0.0]); d /= np.linalg.norm(d)
+    r = lens.trace(np.array([-1.0, 0.0, 0.0]), d)
+    assert r.reason is TerminationReason.PASSED
+    np.testing.assert_allclose(r.direction, [-d[0], d[1], 0.0], atol=1e-12)

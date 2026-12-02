@@ -563,6 +563,61 @@ class ApertureStop:
 
 
 @dataclass
+class ConicMirror:
+    """Exact reflecting conic surface (a mirror), traced in path order.
+
+    The surface law is the same as ``ConicSurface`` (R > 0: centre of curvature
+    toward +X). A ray that meets it within ``aperture_r`` and outside
+    ``inner_r`` (a central hole, as in a Cassegrain primary) is reflected
+    about the exact surface normal; one inside the hole passes on to the next
+    element in the path. Elements of a folded system are added in the order
+    light meets them, so the element after a mirror lies behind the ray.
+
+    n_medium : index of the medium the mirror sits in (OPL only).
+    """
+    x_pos:       float
+    R_curvature: float
+    aperture_r:  float
+    conic_k:     float = 0.0
+    inner_r:     float = 0.0
+    n_medium:    float = 1.0
+
+    def refract(self, origin, direction, opl):
+        t = _conic_intersect(origin, direction, self.x_pos, self.R_curvature, self.conic_k)
+        if t is None:
+            return None, None, opl, TerminationReason.MISSED_SURFACE
+        hit = origin + t * direction
+        r_tr = math.hypot(hit[1], hit[2])
+        if self.aperture_r > 0.0 and r_tr > self.aperture_r:
+            return None, None, opl, TerminationReason.VIGNETTED
+        if r_tr < self.inner_r:
+            return None, None, opl, TerminationReason.VIGNETTED
+        opl += self.n_medium * t
+        normal = _conic_normal(hit, self.x_pos, self.R_curvature, self.conic_k)
+        reflected = direction - 2.0 * float(np.dot(direction, normal)) * normal
+        return hit, reflected / np.linalg.norm(reflected), opl, TerminationReason.PASSED
+
+
+@dataclass
+class CentralObscuration:
+    """A plane at ``x_pos`` whose central disc of radius ``r_block`` absorbs (a secondary's shadow)."""
+    x_pos:   float
+    r_block: float
+    n_medium: float = 1.0
+
+    def refract(self, origin, direction, opl):
+        if abs(direction[0]) < _EPS:
+            return None, None, opl, TerminationReason.MISSED_SURFACE
+        t = (self.x_pos - origin[0]) / direction[0]
+        if t <= _EPS:
+            return None, None, opl, TerminationReason.MISSED_SURFACE
+        hit = origin + t * direction
+        if math.hypot(hit[1], hit[2]) < self.r_block:
+            return None, None, opl, TerminationReason.VIGNETTED
+        return hit, direction.copy(), opl + self.n_medium * t, TerminationReason.PASSED
+
+
+@dataclass
 class LensHood:
     """Conical or cylindrical lens hood (entrance shade).
 
@@ -609,7 +664,7 @@ class LensHood:
 # ── Compound system ───────────────────────────────────────────────────────────
 
 # Type alias for the heterogeneous element list
-_Element = ConicSurface | FlatSurface | ApertureStop
+_Element = ConicSurface | FlatSurface | ApertureStop | ConicMirror | CentralObscuration
 
 
 class CompoundLens:
@@ -1580,9 +1635,10 @@ class CompoundLens:
         M = np.eye(2)
         prev_x = None
         prev_n = 1.0   # assume air before the first surface
+        sign = 1.0     # -1 after an odd number of reflections (unfolded convention)
 
         for el in self._elements:
-            if isinstance(el, ApertureStop):
+            if isinstance(el, (ApertureStop, CentralObscuration)):
                 # Pure propagation to the stop, no power
                 if prev_x is not None:
                     d = el.x_pos - prev_x
@@ -1590,9 +1646,19 @@ class CompoundLens:
                 prev_x = el.x_pos
                 continue
 
+            if isinstance(el, ConicMirror):
+                n1 = sign * el.n_medium
+                if prev_x is not None:
+                    M = np.array([[1.0, (el.x_pos - prev_x) / n1], [0.0, 1.0]]) @ M
+                P = (-2.0 * n1) / el.R_curvature if abs(el.R_curvature) > _EPS else 0.0
+                M = np.array([[1.0, 0.0], [-P, 1.0]]) @ M
+                sign = -sign
+                prev_x, prev_n = el.x_pos, -n1
+                continue
+
             if isinstance(el, (ConicSurface, FlatSurface)):
-                n1 = el.n_before
-                n2 = el.n_after
+                n1 = sign * el.n_before
+                n2 = sign * el.n_after
                 x  = el.x_pos
                 R  = el.R_curvature if isinstance(el, ConicSurface) else 0.0
 
@@ -1943,6 +2009,8 @@ class CompoundLens:
         for el in reversed(self._elements):
             if isinstance(el, ApertureStop):
                 rev.append(ApertureStop(el.x_pos, el.r_clear, el.n_medium))
+            elif isinstance(el, (ConicMirror, CentralObscuration)):
+                rev.append(el)
             elif isinstance(el, FlatSurface):
                 rev.append(FlatSurface(
                     el.x_pos, el.n_after, el.n_before, el.aperture_r,
@@ -1971,6 +2039,8 @@ class CompoundLens:
         for idx, el in reversed(list(enumerate(self._elements))):
             if isinstance(el, ApertureStop):
                 rev.append((idx, ApertureStop(el.x_pos, el.r_clear, el.n_medium)))
+            elif isinstance(el, (ConicMirror, CentralObscuration)):
+                rev.append((idx, el))
             elif isinstance(el, FlatSurface):
                 rev.append((idx, FlatSurface(
                     el.x_pos, el.n_after, el.n_before, el.aperture_r,

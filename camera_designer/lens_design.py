@@ -61,11 +61,12 @@ class Variables:
     curvatures: tuple = ()       # surface indices whose 1/R varies
     thicknesses: tuple = ()      # surface indices whose following thickness varies (glass or air)
     focus: bool = True           # the back focal distance varies (best focus)
+    conics: tuple = ()           # surface indices whose conic constant varies
 
 
 def paraxial(p: Prescription, wavelength_um: float = D_LINE_UM, object_distance_m: float = math.inf):
     """(focal length, x of the image plane) from near-axis real rays."""
-    lens = p.compound_lens(wavelength_um)
+    lens = p.compound_lens(wavelength_um, obscured=False)
     f = float(lens.f_eff)
     h = 1e-5 * max(abs(f), 1e-3)
     if math.isinf(object_distance_m):
@@ -109,7 +110,7 @@ class _Aim:
         self.stop_r = p.surfaces[self.stop_index].semi_diameter
         open_stop = p.with_surfaces([replace(s, semi_diameter=1e3) if s.stop else replace(s, semi_diameter=0.0)
                                      for s in p.surfaces])
-        self.lens = open_stop.compound_lens(D_LINE_UM)
+        self.lens = open_stop.compound_lens(D_LINE_UM, obscured=False)
         self.scale = max(abs(p.film_x), 1e-3)
         self.x0 = -0.2 * self.scale
         self.cache = {}
@@ -189,7 +190,7 @@ def evaluate(p: Prescription, t: DesignTargets, *, collect: bool = False):
     """Residual vector (and, with ``collect``, the traced performance) of a prescription."""
     film_x = p.film_x
     residuals, report = [], {"fields": []}
-    lenses = {w: p.compound_lens(w) for w in WAVELENGTHS_UM}
+    lenses = {w: p.compound_lens(w, obscured=False) for w in WAVELENGTHS_UM}
     aim = _Aim(p, t)
     f = t.focal_length_m
     wl_scale = 1e-3 * f   # transverse errors in units of 0.1 % of f
@@ -233,8 +234,10 @@ def evaluate(p: Prescription, t: DesignTargets, *, collect: bool = False):
             continue
         nxt = p.surfaces[k + 1]
         limit = t_glass if s.glass else t_air
-        if s.thickness < limit:
-            residuals.append((limit - s.thickness) / f * 1e3)
+        # After a mirror light runs backward: the gap is a distance whatever its sign.
+        gap = abs(s.thickness) if s.mirror or any(q.mirror for q in p.surfaces[:k]) else s.thickness
+        if gap < limit:
+            residuals.append((limit - gap) / f * 1e3)
         if s.glass and not nxt.stop and s.semi_diameter > 0:
             edge = s.thickness - _sag(s, s.semi_diameter) + _sag(nxt, s.semi_diameter)
             if edge < t_edge:
@@ -260,7 +263,7 @@ def _sag(s: Surface, h: float) -> float:
 def fit_semi_diameters(p: Prescription, t: DesignTargets, margin: float = 1.03) -> Prescription:
     """Clear apertures from the traced rays: each surface just passes the full field at full aperture."""
     heights = np.zeros(len(p.surfaces))
-    lens = p.compound_lens()
+    lens = p.compound_lens(obscured=False)
     aim = _Aim(p, t)
     stop_index = next(k for k, s in enumerate(p.surfaces) if s.stop)
     # The lens's element order matches the prescription's surfaces (stop included).
@@ -284,6 +287,8 @@ def _apply(p: Prescription, v: Variables, x: np.ndarray) -> Prescription:
         surfaces[k] = replace(surfaces[k], thickness=float(x[i])); i += 1
     if v.focus:
         surfaces[-1] = replace(surfaces[-1], thickness=float(x[i])); i += 1
+    for k in v.conics:
+        surfaces[k] = replace(surfaces[k], conic=float(x[i])); i += 1
     return p.with_surfaces(surfaces)
 
 
@@ -292,6 +297,7 @@ def _vector(p: Prescription, v: Variables) -> np.ndarray:
     x += [p.surfaces[k].thickness for k in v.thicknesses]
     if v.focus:
         x.append(p.surfaces[-1].thickness)
+    x += [p.surfaces[k].conic for k in v.conics]
     return np.asarray(x, np.float64)
 
 

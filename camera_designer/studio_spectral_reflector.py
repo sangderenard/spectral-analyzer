@@ -4,13 +4,13 @@ Normal reflectance is authored RGB interpreted in the existing fixed spectral
 basis, not measured conductor n/k. Ideal specular directions remain unchanged.
 """
 import numpy as np
-from .spectral_sensor_basis import studio_material_weight
+from .spectral_upsampling import reflectance_at
 
 
 def authored_reflector_bands(row,wavelengths_um):
     bands=[]
     for wl in wavelengths_um:
-        rho=studio_material_weight(row[:3],wl*1000.)
+        rho=float(reflectance_at(row[:3],wl*1000.))
         f=299792458./(wl*1e-6)
         bands.append(dict(center_hz=f,bandwidth_hz=f*.01,reflectance=rho,transmittance=0.,diffuse_frac=0.,emission=0.,reemission=0.,ior_real=float(row[6]),ior_imag=0.))
     return bands

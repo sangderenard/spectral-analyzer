@@ -75,10 +75,11 @@ def test_arrival_observer_glsl_compiles_without_gpu(tmp_path,regions):
     from camera_designer.studio_diffuse_surface import STUDIO_DIFFUSE_GLSL
     from camera_designer.studio_spectral_reflector import STUDIO_REFLECTOR_GLSL
     from camera_designer.studio_boundary_media import STUDIO_BOUNDARY_GLSL
+    from camera_designer.spectral_upsampling import SURFACE_SPECTRUM_GLSL
     import mat_flags as flags
     prefix=''.join('#define '+key+' '+str(getattr(flags,key))+('u' if key.startswith('MAT_FLAG') else '')+'\n' for key in ('MAT_FLAG_SPECTRAL_REFLECTOR','MAT_FLAG_ROUGH_CONDUCTOR','MAT_FLAG_NATIVE_CONDUCTOR_NK'))
     prefix+='#define STUDIO_NATIVE_PBR_BINDING '+str(flags.BINDING_STUDIO_NATIVE_PBR)+'\n'
-    source=source.replace('__FIXED3_SPECTRAL_HELPERS__',FIXED3_SPECTRAL_GLSL).replace(STUDIO_BOUNDARY_GLSL,STUDIO_DIFFUSE_GLSL+prefix+STUDIO_REFLECTOR_GLSL+STUDIO_BOUNDARY_GLSL)
+    source=source.replace('__FIXED3_SPECTRAL_HELPERS__',FIXED3_SPECTRAL_GLSL).replace(STUDIO_BOUNDARY_GLSL,STUDIO_DIFFUSE_GLSL+prefix+STUDIO_REFLECTOR_GLSL+SURFACE_SPECTRUM_GLSL+STUDIO_BOUNDARY_GLSL)
     if regions:source=with_region_media(source)
     source=observation_shader(with_internal_medium_recording(recording_shader(source,grid_size=64,estimator=ROOT_ESTIMATOR,independent_bounds=True,quantization_divisor=16777216)),64,12)
     compiler=shutil.which('glslangValidator');assert compiler

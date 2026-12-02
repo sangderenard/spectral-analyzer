@@ -33,11 +33,12 @@ def test_copied_response_compiles_offline_without_gpu(tmp_path,region,terminal_o
     from camera_designer.studio_diffuse_surface import STUDIO_DIFFUSE_GLSL
     from camera_designer.studio_spectral_reflector import STUDIO_REFLECTOR_GLSL
     from camera_designer.studio_boundary_media import STUDIO_BOUNDARY_GLSL
+    from camera_designer.spectral_upsampling import SURFACE_SPECTRUM_GLSL
     import mat_flags as flags
     source=runpy.run_path(str(Path(__file__).with_name('test_studio_directional_media.py')))['canonical_source']()
     prefix=''.join('#define '+key+' '+str(getattr(flags,key))+'u\n' for key in ('MAT_FLAG_SPECTRAL_REFLECTOR','MAT_FLAG_ROUGH_CONDUCTOR','MAT_FLAG_NATIVE_CONDUCTOR_NK'))
     prefix+='#define STUDIO_NATIVE_PBR_BINDING '+str(flags.BINDING_STUDIO_NATIVE_PBR)+'\n'
-    source=source.replace('__FIXED3_SPECTRAL_HELPERS__',FIXED3_SPECTRAL_GLSL).replace(STUDIO_BOUNDARY_GLSL,STUDIO_DIFFUSE_GLSL+prefix+STUDIO_REFLECTOR_GLSL+STUDIO_BOUNDARY_GLSL)
+    source=source.replace('__FIXED3_SPECTRAL_HELPERS__',FIXED3_SPECTRAL_GLSL).replace(STUDIO_BOUNDARY_GLSL,STUDIO_DIFFUSE_GLSL+prefix+STUDIO_REFLECTOR_GLSL+SURFACE_SPECTRUM_GLSL+STUDIO_BOUNDARY_GLSL)
     if region:source=with_region_media(source)
     if spheres:
         from camera_designer.studio_sphere_regions import with_sphere_regions

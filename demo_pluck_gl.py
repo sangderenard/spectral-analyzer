@@ -4514,7 +4514,7 @@ void main() {
                     // transmittance (1-fr) applied here -- a material's
                     // authored colour never tinted the light that actually
                     // passed through it, only light it diffusely reflected.
-                    float chroma = spectral_transmit_weight(tri.albedo.rgb, packet.x);
+                    float chroma = studio_surface_spectrum(tri, packet.x);
                     float medium_decay = exp(-absorption * best * (1.0 - chroma));
                     packet.z *= (1.0 - fr) * medium_decay;
                 }
@@ -4683,7 +4683,7 @@ void reactive_main(uint gid, inout uint rng) {
                     if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
                 } else {
                     rd = normalize(refract(rd, n, eta));
-                    float chroma = spectral_transmit_weight(tri.albedo.rgb, packet.x);
+                    float chroma = studio_surface_spectrum(tri, packet.x);
                     float medium_decay = exp(-absorption * best * (1.0 - chroma));
                     packet.z *= (1.0 - fr) * medium_decay;
                 }
@@ -4737,8 +4737,9 @@ from camera_designer.studio_spectral_reflector import STUDIO_REFLECTOR_GLSL
 from mat_flags import MAT_FLAG_SPECTRAL_REFLECTOR, MAT_FLAG_ROUGH_CONDUCTOR, MAT_FLAG_NATIVE_CONDUCTOR_NK, BINDING_STUDIO_NATIVE_PBR
 STUDIO_REFLECTOR_GLSL = f"#define MAT_FLAG_SPECTRAL_REFLECTOR {MAT_FLAG_SPECTRAL_REFLECTOR}u\n#define MAT_FLAG_ROUGH_CONDUCTOR {MAT_FLAG_ROUGH_CONDUCTOR}u\n#define MAT_FLAG_NATIVE_CONDUCTOR_NK {MAT_FLAG_NATIVE_CONDUCTOR_NK}u\n#define STUDIO_NATIVE_PBR_BINDING {BINDING_STUDIO_NATIVE_PBR}\n" + STUDIO_REFLECTOR_GLSL
 from camera_designer.studio_boundary_media import STUDIO_BOUNDARY_GLSL
+from camera_designer.spectral_upsampling import SURFACE_SPECTRUM_GLSL
 
-_GPU_RAY_FIELD_CS = _GPU_RAY_FIELD_CS.replace("__STUDIO_BOUNDARY_HELPERS__", STUDIO_DIFFUSE_GLSL + STUDIO_REFLECTOR_GLSL + STUDIO_BOUNDARY_GLSL)
+_GPU_RAY_FIELD_CS = _GPU_RAY_FIELD_CS.replace("__STUDIO_BOUNDARY_HELPERS__", STUDIO_DIFFUSE_GLSL + STUDIO_REFLECTOR_GLSL + SURFACE_SPECTRUM_GLSL + STUDIO_BOUNDARY_GLSL)
 
 _GPU_SENSOR_CS = """
 #version 430 core
@@ -4919,6 +4920,13 @@ float layer_transmit_weight(vec3 albedo, int i) {
         return studio_material_weight(albedo, studio_band_frequency(i));
     vec3 lc = get_layer_light(i);
     return clamp(dot(albedo, lc) / max(dot(lc, lc), 1e-6), 0.0, 1.0);
+}
+// The material's own spectrum at this layer's band (colour audit step 5); the RGB layer
+// projection is kept for non-fixed3 film stacks.
+float layer_transmit_spectrum(Tri t, int i) {
+    if (uFixed3Transport != 0)
+        return clamp(studio_surface_spectrum(t, studio_band_frequency(i)), 0.0, 1.0);
+    return layer_transmit_weight(t.albedo.rgb, i);
 }
 
 const float EPS = 1e-7;
@@ -5436,7 +5444,7 @@ void main() {
                     vec3  lc = get_layer_light(i);
                     float aw = dot(surf_albedo, lc) / max(dot(lc, lc), 1e-6);
                     if (uFixed3Transport != 0)
-                        aw = studio_material_weight(surf_albedo, studio_band_frequency(i));
+                        aw = studio_surface_spectrum(tri, studio_band_frequency(i));
                     lum[i] += throughput[i] * sample_layer_energy(hp, i) * refl * cos_in
                               * clamp(aw, 0.0, 1.0) * opacity;
                     // Direct next-event sample: the resolution-independent
@@ -5500,7 +5508,7 @@ void main() {
                     // material's albedo never showed up in anything seen
                     // THROUGH it, only in what it diffusely reflected.
                     for (int i = 0; i < nl; i++) {
-                        float chan = layer_transmit_weight(surf_albedo, i);
+                        float chan = layer_transmit_spectrum(tri, i);
                         throughput[i] *= exp(-abso * surf_t * (1.0 - chan));
                     }
                 }
@@ -5518,7 +5526,7 @@ void main() {
                 }
                 for (int i = 0; i < nl; i++) {
                     float rho = spectral_reflector ? studio_reflector_rho(tri,uFixed3Transport != 0 ? studio_band_frequency(i) : uLayerCentersHz[i],conductor_vh)*conductor_weight
-                        : diffuse_surface ? layer_transmit_weight(surf_albedo, i) : refl;
+                        : diffuse_surface ? layer_transmit_spectrum(tri, i) : refl;
                     throughput[i] *= rho / survival;
                 }
                 float tp_after = 0.0;
@@ -5568,7 +5576,7 @@ void main() {
 _GPU_SENSOR_CS = _GPU_SENSOR_CS.replace("__FIXED3_SPECTRAL_HELPERS__", FIXED3_SPECTRAL_GLSL)
 from camera_designer.studio_compound_sensor import with_compound_sensor
 _GPU_SENSOR_CS = with_compound_sensor(_GPU_SENSOR_CS)
-_GPU_SENSOR_CS = _GPU_SENSOR_CS.replace("__STUDIO_BOUNDARY_HELPERS__", STUDIO_DIFFUSE_GLSL + STUDIO_REFLECTOR_GLSL + STUDIO_BOUNDARY_GLSL)
+_GPU_SENSOR_CS = _GPU_SENSOR_CS.replace("__STUDIO_BOUNDARY_HELPERS__", STUDIO_DIFFUSE_GLSL + STUDIO_REFLECTOR_GLSL + SURFACE_SPECTRUM_GLSL + STUDIO_BOUNDARY_GLSL)
 from camera_designer.studio_sphere_regions import with_sphere_regions
 from camera_designer.studio_region_gpu import with_region_media, with_region_spheres, validate_region_records, region_records_from_geometry
 from camera_designer.studio_rod_bundle_gpu import region_record_count

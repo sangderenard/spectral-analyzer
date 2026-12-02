@@ -110,12 +110,11 @@ def studio_medium_extinction(pbr_row, wavelength_um):
     MatBuf Beer propagation applies tint to the segment's actual medium.
     """
     from material_db import PBRBaseRecord, _pbr_to_ray_record
-    from camera_designer.spectral_sensor_basis import FIXED3_WAVELENGTHS_NM
     pbr=np.asarray(pbr_row,np.float32)
     ray=_pbr_to_ray_record(PBRBaseRecord.from_buffer_copy(pbr.tobytes()))
     absorption=float(ray.refl_in[2])
-    centers=np.asarray(FIXED3_WAVELENGTHS_NM,np.float64)
-    weights=np.exp(-.5*(np.log2(centers/(float(wavelength_um)*1000.))/.12)**2)
-    chroma=float(np.clip(weights @ pbr[:3]/weights.sum(),0.,1.)) if weights.sum()>1e-6 else 1.
+    # The material's one spectrum (spectral_upsampling, colour audit step 5).
+    from camera_designer.spectral_upsampling import reflectance_at
+    chroma=float(np.clip(reflectance_at(pbr[:3],float(wavelength_um)*1000.),0.,1.))
     return absorption*(1.-chroma)*(float(wavelength_um)*1e-6)/(4.*np.pi)
 

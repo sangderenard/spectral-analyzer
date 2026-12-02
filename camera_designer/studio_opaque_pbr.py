@@ -22,13 +22,9 @@ bool studio_pbr_opaque(Tri t) {
         && studio_native_pbr[m+4]==0.0 && studio_native_pbr[m+5]==0.0
         && (flags & (MAT_FLAG_EMISSIVE|MAT_FLAG_REACTIVE|4u))==0u;
 }
-// Same existing fixed3 Gaussian RGB spectral approximation, with defined
-// signed squaring: GLSL pow(negative,2) is undefined on real drivers.
+// The material's own reflectance spectrum (spectral_upsampling, colour audit step 5).
 float studio_pbr_rho(Tri t,float frequency){
-    vec3 centres=vec3(299792458.0/650e-9,299792458.0/550e-9,299792458.0/450e-9);
-    vec3 x=log(vec3(max(frequency,1.0))/centres)/(log(2.0)*.12);
-    vec3 w=exp(-.5*x*x);float den=w.x+w.y+w.z;
-    return den>1e-6?clamp(dot(w,t.albedo.rgb)/den,0.0,1.0):1.0;
+    return clamp(studio_surface_spectrum(t,frequency),0.0,1.0);
 }
 float studio_pbr_diffusion(Tri t){return clamp(t.mat_out.y,0.0,1.0);}
 float studio_pbr_roughness(Tri t){return clamp(studio_native_pbr[int(floatBitsToUint(t.emissive.z))*16+3],0.0,1.0);}

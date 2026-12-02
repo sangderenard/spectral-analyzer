@@ -116,6 +116,28 @@ def fit_reflectance(linear_srgb):
     return _fit_cached(*(round(float(v), 6) for v in rgb))
 
 
+# Shared GLSL: the per-material spectrum packed by MaterialDatabase.build_tensors into the
+# PBR record's reserved vec4 ([12:15] coefficients, [15] mode: 1 sigmoid, 2 constant).
+# Installed by demo_pluck_gl after STUDIO_REFLECTOR_GLSL (which declares the StudioNativePbr
+# buffer); STUDIO_DIFFUSE_GLSL forward-declares it. Mode 0 or a material outside the buffer falls
+# back to the authored-RGB Gaussian rule.
+SURFACE_SPECTRUM_GLSL = r'''
+float studio_surface_spectrum(Tri t,float frequency){
+    int m=int(floatBitsToUint(t.emissive.z))*16;
+    if(m+15<studio_native_pbr.length()){
+        float mode=studio_native_pbr[m+15];
+        if(mode==2.0)return clamp(studio_native_pbr[m+14],0.0,1.0);
+        if(mode==1.0){
+            float x=(2.99792458e17/max(frequency,1.0)-555.0)/100.0;
+            float z=studio_native_pbr[m+12]*x*x+studio_native_pbr[m+13]*x+studio_native_pbr[m+14];
+            return 0.5+z/(2.0*sqrt(1.0+z*z));
+        }
+    }
+    return studio_material_weight(t.albedo.rgb,frequency);
+}
+'''
+
+
 def reflectance_at(linear_srgb, wavelength_nm):
     """The upsampled reflectance of an authored colour at wavelength(s) in nm."""
     coefficients, _ = fit_reflectance(linear_srgb)

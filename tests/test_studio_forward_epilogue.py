@@ -12,6 +12,7 @@ def canonical_candidate():
     from camera_designer.studio_diffuse_surface import STUDIO_DIFFUSE_GLSL
     from camera_designer.studio_spectral_reflector import STUDIO_REFLECTOR_GLSL
     from camera_designer.studio_boundary_media import STUDIO_BOUNDARY_GLSL
+    from camera_designer.spectral_upsampling import SURFACE_SPECTRUM_GLSL
     from camera_designer.studio_region_gpu import with_region_media,with_region_spheres
     from camera_designer.studio_sphere_regions import with_sphere_regions
     from camera_designer.studio_opaque_pbr import with_opaque_pbr

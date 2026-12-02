@@ -6,7 +6,8 @@ every band, so forward light lost surface colour and glowing materials emitted w
 import numpy as np
 
 from material_db import MaterialDatabase
-from camera_designer.spectral_sensor_basis import studio_emission_weight, studio_material_weight
+from camera_designer.spectral_sensor_basis import studio_emission_weight
+from camera_designer.spectral_upsampling import reflectance_at
 from camera_designer.studio_spectral_reflector import authored_reflector_bands
 
 BANDS_NM = np.array([450., 550., 650.])
@@ -22,8 +23,8 @@ def _bands(albedo, emission):
 
 def test_red_surface_reflects_red_in_forward_bands():
     rows = _bands([1, 0, 0], [0, 0, 0])
-    assert rows[2, 2] > .85 and rows[0, 2] < 1e-3
-    assert np.allclose(rows[:, 2], [studio_material_weight([1, 0, 0], nm) for nm in BANDS_NM], atol=1e-6)
+    assert rows[2, 2] > .9 and rows[0, 2] < .05 and rows[1, 2] < .05
+    assert np.allclose(rows[:, 2], reflectance_at([1, 0, 0], BANDS_NM), atol=1e-6)
 
 
 def test_forward_and_authored_reflector_use_one_rule():

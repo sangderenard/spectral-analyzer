@@ -10,6 +10,7 @@ def test_completed_original_sensor_compiles_offline(tmp_path, regions, opaque_pb
     from camera_designer.studio_diffuse_surface import STUDIO_DIFFUSE_GLSL
     from camera_designer.studio_spectral_reflector import STUDIO_REFLECTOR_GLSL
     from camera_designer.studio_boundary_media import STUDIO_BOUNDARY_GLSL
+    from camera_designer.spectral_upsampling import SURFACE_SPECTRUM_GLSL
     from camera_designer.studio_sphere_regions import with_sphere_regions
     from camera_designer.studio_region_gpu import with_region_media, with_region_spheres
     from camera_designer.sensor_history import SENSOR_HISTORY_GLSL
@@ -19,7 +20,7 @@ def test_completed_original_sensor_compiles_offline(tmp_path, regions, opaque_pb
     flags = ''.join(f'#define {name} {getattr(mat_flags,name)}u\n' for name in names)
     flags += f'#define STUDIO_NATIVE_PBR_BINDING {mat_flags.BINDING_STUDIO_NATIVE_PBR}\n'
     source = canonical().replace('__FIXED3_SPECTRAL_HELPERS__', FIXED3_SPECTRAL_GLSL)
-    source = source.replace('__STUDIO_BOUNDARY_HELPERS__', STUDIO_DIFFUSE_GLSL + flags + STUDIO_REFLECTOR_GLSL + STUDIO_BOUNDARY_GLSL)
+    source = source.replace('__STUDIO_BOUNDARY_HELPERS__', STUDIO_DIFFUSE_GLSL + flags + STUDIO_REFLECTOR_GLSL + SURFACE_SPECTRUM_GLSL + STUDIO_BOUNDARY_GLSL)
     source = with_region_spheres(with_sphere_regions(with_region_media(source))) if regions else with_sphere_regions(source)
     source = source.replace('__SENSOR_HISTORY_HELPERS__', SENSOR_HISTORY_GLSL).replace('__SENSOR_EVIDENCE_HELPERS__', SENSOR_EVIDENCE_GLSL)
     if opaque_pbr:

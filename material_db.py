@@ -1847,6 +1847,19 @@ class MaterialDatabase:
             spec_np[i] = spec_raw[base : base + _SPECTRAL_BAND_FLOATS].reshape(MAX_SPECTRAL_BANDS, 12)
             n_bands_np[i] = spec_arr[i].n_bands
 
+        # Each material's reflectance spectrum (colour audit 2026-12-02, step 5): the
+        # sigmoid-polynomial upsampling of its final albedo, packed in the reserved vec4 so
+        # every shader evaluates the same spectrum at any wavelength
+        # (studio_surface_spectrum): [12:15] coefficients, [15] mode 1 = sigmoid,
+        # 2 = constant (value in [14]).
+        from camera_designer.spectral_upsampling import fit_reflectance
+        for i in range(N):
+            coefficients, _ = fit_reflectance(pbr_np[i, 0:3])
+            if np.isnan(coefficients[0]):
+                pbr_np[i, 12:16] = (0.0, 0.0, coefficients[2], 2.0)
+            else:
+                pbr_np[i, 12:16] = (*coefficients, 1.0)
+
         self._tensors = {
             'pbr':            pbr_np,
             'phong_compat':   phon_np,   # downstream-only Phong sink
@@ -1901,8 +1914,8 @@ class MaterialDatabase:
 
             resolved = np.zeros_like(spec)
             pbr = tensors['pbr']
-            from camera_designer.spectral_sensor_basis import (
-                studio_emission_weight, studio_material_weight)
+            from camera_designer.spectral_sensor_basis import studio_emission_weight
+            from camera_designer.spectral_upsampling import reflectance_at
             authored_emission = tensors['authored_emission']
             for i in range(spec.shape[0]):
                 n_lobes = int(tensors['n_bands'][i])
@@ -1963,7 +1976,7 @@ class MaterialDatabase:
                         # existing law until metal colour has its own step.
                         wavelength_nm = 299792458.0 / float(frequency) * 1e9
                         albedo = pbr[i, 0:3].astype(np.float64, copy=False)
-                        row[2] = (studio_material_weight(albedo, wavelength_nm)
+                        row[2] = (float(reflectance_at(albedo, wavelength_nm))
                                   if float(pbr[i, 4]) * 3.0 <= 0.1 else
                                   np.clip(0.2126 * albedo[0] + 0.7152 * albedo[1]
                                           + 0.0722 * albedo[2], 0.0, 1.0))

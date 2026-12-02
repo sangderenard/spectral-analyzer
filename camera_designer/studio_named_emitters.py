@@ -12,6 +12,15 @@ KEYS=('fluorescent_cool_white','fluorescent_warm_white','led_cool_white','led_wa
       'studio_calibration_nir850')
 
 
+def filter_transmission(filter_rgb,wavelengths_nm):
+    """A lamp filter's transmission spectrum: the 0.12-octave Gaussian rule, which is LINEAR in
+    the filter RGB. Linearity is what makes filter_rgb_matrix (Phong's shop-light colour) exact,
+    so filters keep this rule until Phong reads colours from the shared spectra (colour audit
+    2026-12-02, step 10); surfaces, reflectors and glass use spectral_upsampling."""
+    from .spectral_sensor_basis import studio_material_weight
+    return np.array([studio_material_weight(filter_rgb,nm) for nm in np.asarray(wavelengths_nm,float)])
+
+
 def named_emitter(key):
     if key not in KEYS:raise ValueError('unknown named Studio emitter profile')
     wavelengths=np.arange(380.,901. if key=='studio_calibration_nir850' else 751.,1.)
@@ -40,11 +49,10 @@ def named_emitter(key):
     native=EmissionProfile(spd=HistogramSpread(wavelengths,density*(750.-380.)),total_power_W=1.)
     rgb=np.asarray(profile_to_rgb(native),float)
     preview=np.maximum(rgb,0);preview/=max(float(preview.max()),1e-30)
-    from .studio_spectral_reflector import authored_reflector_bands
     columns=[]
     for channel in range(3):
         row=np.zeros(16);row[channel]=1
-        response=np.array([b['reflectance'] for b in authored_reflector_bands(row,wavelengths/1000.)])
+        response=filter_transmission(row[:3],wavelengths)
         filtered=EmissionProfile(spd=HistogramSpread(wavelengths,density*370.*response),total_power_W=1.)
         columns.append(profile_to_rgb(filtered,clamp_negative=False))
     matrix=np.column_stack(columns)
@@ -70,9 +78,7 @@ def transport_band_power(record,wavelengths_um,filter_rgb=None):
     order=np.argsort(grid);ordered=grid[order];edges=np.r_[350. if len(grid)==8 else 380.,(ordered[:-1]+ordered[1:])*.5,1000. if len(grid)==8 else 900. if len(grid)==4 else 750.]
     w=np.asarray(record['wavelengths_nm']);d=np.asarray(record['spectral_power']);energy=[]
     if filter_rgb is not None:
-        from .studio_spectral_reflector import authored_reflector_bands
-        row=np.zeros(16);row[:3]=filter_rgb
-        d=d*np.array([b['reflectance'] for b in authored_reflector_bands(row,w/1000.)])
+        d=d*filter_transmission(filter_rgb,w)
     for lo,hi in zip(edges[:-1],edges[1:]):
         x=np.r_[lo,w[(w>lo)&(w<hi)],hi]
         energy.append(np.trapezoid(np.interp(x,w,d,left=0.,right=0.),x))
@@ -101,7 +107,6 @@ def validate_named_emitter_refs(value,material_count):
 
 def named_source_material(reference,wavelengths_um,profile_database,surface=None):
     """Resolve original named source into shared profile/material native buffers."""
-    from .studio_spectral_reflector import authored_reflector_bands
     definition,native=named_emitter(reference['profile'])
     if reference['revision']!=definition['revision']:raise ValueError('named emitter source revision mismatch')
     gain=float(reference['gain']);filter_rgb=None if reference['filter'] is None else np.asarray(reference['filter'],float)
@@ -113,8 +118,7 @@ def named_source_material(reference,wavelengths_um,profile_database,surface=None
     if filter_rgb is None:
         full_filter=np.ones(len(definition['wavelengths_nm']))
     else:
-        filter_row=np.zeros(16);filter_row[:3]=filter_rgb
-        full_filter=np.array([b['reflectance'] for b in authored_reflector_bands(filter_row,np.asarray(definition['wavelengths_nm'])/1000.)])
+        full_filter=filter_transmission(filter_rgb,np.asarray(definition['wavelengths_nm']))
     native.spd=HistogramSpread(np.asarray(definition['wavelengths_nm']),np.asarray(definition['spectral_power'])*(750.-380.)*full_filter)
     native.total_power_W=gain
     preview=np.asarray(profile_to_rgb(native),float)

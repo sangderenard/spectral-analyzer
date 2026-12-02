@@ -139,7 +139,9 @@ class TileAssembly:
         self.completed += 1
         self.samples.append(samples)
 
-    def finish(self, response, gamma, geometry_stats=None):
+    def finish(self, response, gamma, geometry_stats=None, white_lines=None, white_balance='as_shot'):
+        # White balance as in untiled photos (colour audit 2026-12-02, step 9): tiled stills
+        # (every large render) used to skip it, measured on a 1536 px job.
         import json
         import numpy as np
         from camera_designer.marble_color_profile import sensor_to_linear_srgb, render_linear_srgb, SRGB_LUMA, display_transform_metadata
@@ -162,7 +164,9 @@ class TileAssembly:
         n = 0
         profile = None
         for y in range(0, height, 32):
-            rgb[y:y+32], profile = sensor_to_linear_srgb(final_raw[y:y+32], response)
+            rgb[y:y+32], profile = sensor_to_linear_srgb(final_raw[y:y+32], response,
+                                                         white_lines if white_balance == 'as_shot' else None)
+            profile = {**profile, 'camera_white_balance': white_balance}
             lum = np.maximum(rgb[y:y+32] @ SRGB_LUMA, 0.0)
             positive = lum[lum > 0]
             luminance[n:n+len(positive)] = positive

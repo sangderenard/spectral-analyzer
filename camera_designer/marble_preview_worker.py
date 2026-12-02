@@ -1505,7 +1505,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
         if tiles:
             status = {**status, "state": "assembling", "tiled": tiles}
             _atomic_json(output / "status.json", status)
-            artifacts = assembly.finish(film_response, gamma, geometry_stats)
+            artifacts = assembly.finish(film_response, gamma, geometry_stats, white_lines,
+                                        (config.get('camera') or {}).get('white_balance', 'as_shot'))
             status = {**status, **artifacts, "state": "complete", "frame_index": 0,
                       "total_frames": 1, "tiled": tiles,
                       "elapsed_seconds": round(time.monotonic() - job_start, 3),

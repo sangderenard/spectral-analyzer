@@ -24,6 +24,30 @@ def test_equal_energy_white_is_neutral_in_xyz():
     assert abs(x / (x + y + z) - 1 / 3) < 2e-3 and abs(y / (x + y + z) - 1 / 3) < 2e-3
 
 
-def test_led_cool_white_preview_is_its_spectrum_through_the_cie_observer():
-    definition, _ = named_emitter("led_cool_white")
-    assert np.allclose(definition["preview_chromaticity"], (0.59, 1.0, 0.553), atol=0.01)
+def _xyz(wavelengths_nm, spd):
+    w, cmf = md.cie_1931_2deg()
+    s = np.interp(w, wavelengths_nm, spd, left=0, right=0)
+    return np.trapezoid(cmf * s[:, None], w, axis=0)
+
+
+def test_lamp_preview_is_its_spectrum_through_the_cie_observer():
+    for key in ("led_cool_white", "led_warm_white", "fluorescent_cool_white", "fluorescent_warm_white"):
+        definition, _ = named_emitter(key)
+        rgb = mcp.XYZ_TO_SRGB @ _xyz(np.asarray(definition["wavelengths_nm"]), np.asarray(definition["spectral_power"]))
+        assert np.allclose(definition["preview_chromaticity"], rgb / rgb.max(), atol=0.01), key
+
+
+def _uv(xyz):
+    d = xyz[0] + 15 * xyz[1] + 3 * xyz[2]
+    return np.array([4 * xyz[0] / d, 6 * xyz[1] / d])
+
+
+def test_named_lamps_are_white_at_their_labelled_temperature():
+    # ANSI C78.377 allows |Duv| <= 0.006; the authored spectra are solved to Duv 0.
+    w, _ = md.cie_1931_2deg()
+    for key, kelvin in (("led_cool_white", 6000.), ("led_warm_white", 3000.),
+                        ("fluorescent_cool_white", 4100.), ("fluorescent_warm_white", 2900.)):
+        definition, _ = named_emitter(key)
+        lamp = _uv(_xyz(np.asarray(definition["wavelengths_nm"]), np.asarray(definition["spectral_power"])))
+        planck = _uv(_xyz(w, 1 / (w ** 5 * (np.exp(1.4388e7 / (w * kelvin)) - 1))))
+        assert np.linalg.norm(lamp - planck) < 0.002, key

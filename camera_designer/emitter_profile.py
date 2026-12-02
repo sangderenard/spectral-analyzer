@@ -1030,7 +1030,7 @@ EMITTER_CATALOG: Dict[str, EmitterProfile] = {
         ),
         components=[
             # --- Sub-source A: GaN direct blue emission ---
-            (0.20, EmitterProfile(
+            (0.2217, EmitterProfile(
                 name="led_warm_white.gan_die",
                 label="GaN die direct (warm white)",
                 spectral=SpectralDistribution(
@@ -1058,12 +1058,12 @@ EMITTER_CATALOG: Dict[str, EmitterProfile] = {
                 ),
             )),
             # --- Sub-source B: YAG:Ce phosphor re-emission ---
-            (0.80, EmitterProfile(
+            (0.7783, EmitterProfile(
                 name="led_warm_white.phosphor",
                 label="YAG:Ce phosphor (warm white)",
                 spectral=SpectralDistribution(
                     model=SpectralModel.GAUSSIAN,
-                    center_um=0.575,      # 575 nm — warm/amber-biased YAG:Ce
+                    center_um=0.6068,     # 606.8 nm; solved with the die weight for 3000 K, Duv 0 (2026-12-02; was 575 nm, 0.20/0.80)
                     sigma_um=0.070,       # 70 nm σ — broad phosphor hump
                 ),
                 phase=PhaseState(
@@ -1099,7 +1099,7 @@ EMITTER_CATALOG: Dict[str, EmitterProfile] = {
         ),
         components=[
             # --- Sub-source A: GaN direct blue emission ---
-            (0.30, EmitterProfile(
+            (0.5228, EmitterProfile(
                 name="led_cool_white.gan_die",
                 label="GaN die direct (cool white)",
                 spectral=SpectralDistribution(
@@ -1124,12 +1124,12 @@ EMITTER_CATALOG: Dict[str, EmitterProfile] = {
                 ),
             )),
             # --- Sub-source B: YAG:Ce phosphor re-emission (cooler) ---
-            (0.70, EmitterProfile(
+            (0.4772, EmitterProfile(
                 name="led_cool_white.phosphor",
                 label="YAG:Ce phosphor (cool white)",
                 spectral=SpectralDistribution(
                     model=SpectralModel.GAUSSIAN,
-                    center_um=0.545,      # 545 nm — cooler/greener YAG:Ce
+                    center_um=0.5669,     # 566.9 nm; solved with the die weight for 6000 K, Duv 0 (2026-12-02; was 545 nm, 0.30/0.70)
                     sigma_um=0.060,       # 60 nm σ
                 ),
                 phase=PhaseState(

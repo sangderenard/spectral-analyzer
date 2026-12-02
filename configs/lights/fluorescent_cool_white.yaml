@@ -8,11 +8,13 @@ description: "Cool-white triphosphor fluorescent tube (4 100 K)"
 spectrum:
   type: gaussian_peaks
   peaks:
-    - {nm: 435.8, fwhm_nm: 8,  weight: 0.18}  # blue mercury line
+    - {nm: 435.8, fwhm_nm: 8,  weight: 0.2008}  # blue mercury line
     - {nm: 546.1, fwhm_nm: 8,  weight: 0.38}  # green mercury line
-    - {nm: 611.0, fwhm_nm: 30, weight: 0.28}  # red phosphor band
+    - {nm: 611.0, fwhm_nm: 30, weight: 0.4524}  # red phosphor band
     - {nm: 488.0, fwhm_nm: 20, weight: 0.16}  # cyan phosphor band
 
+# 2026-12-02: blue and red weights solved so the SPD sits on the Planckian locus at
+# 4100 K (CIE 1931 2° table, Duv 0); was 0.18/0.28, 5455 K at Duv +0.022.
 color_temperature_k: 4100.0
 beam_angle_deg: 180.0   # bare tube — omnidirectional
 n_emitters: 12

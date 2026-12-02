@@ -40,11 +40,13 @@ display_tint:
 - 0.9
 - 0.7
 label: LED warm white (~3000 K phosphor-converted)
-notes: 'Composite: GaN die direct (20 %) + YAG:Ce phosphor (80 %). Die: Gaussian 450
-  nm σ=18 nm, L_c=5 µm partial coherence. Phosphor: Gaussian 575 nm σ=70 nm, fully
-  incoherent L_c=0.05 µm.'
+notes: 'Composite: GaN die direct (22.17 %) + phosphor (77.83 %). Die: Gaussian 450 nm
+  σ=18 nm, L_c=5 µm partial coherence. Phosphor: Gaussian 606.8 nm σ=70 nm, fully
+  incoherent L_c=0.05 µm. 2026-12-02: die weight and phosphor centre solved so the SPD sits
+  on the Planckian locus at 3000 K (CIE 1931 2° table, Duv 0); was 20 %/575 nm, 4109 K at
+  Duv +0.016.'
 components:
-- - 0.2
+- - 0.2217
   - name: led_warm_white.gan_die
     spectral:
       model: gaussian
@@ -89,12 +91,12 @@ components:
     label: GaN die direct (warm white)
     notes: Blue InGaN QW die. In-plane mixed electric dipole emission I(θ)∝(1+cos²θ)/2.
       Partial coherence L_c=5µm.
-- - 0.8
+- - 0.7783
   - name: led_warm_white.phosphor
     spectral:
       model: gaussian
       temperature_K: 6500.0
-      center_um: 0.575
+      center_um: 0.6068
       sigma_um: 0.07
       fwhm_um: 0.002
       wavelengths_um: []

@@ -189,12 +189,17 @@ static inline V3d rt_cosine_dir_from_disk(const V3d& n_in, double dx, double dy)
     return (dx * t + dy * b + z * n).normalized();
 }
 
+/* shift_r / shift_theta: optional Cranley-Patterson rotation in [0,1) of the
+ * radial and angular coordinates (zero keeps the historical sequence). */
 static inline void rt_progressive_disk(uint64_t idx, double seed_phase,
                                        double& x, double& y,
-                                       double& au, double& av) {
+                                       double& au, double& av,
+                                       double shift_r = 0.0, double shift_theta = 0.0) {
     const double golden = M_PI * (3.0 - std::sqrt(5.0));
-    const double r = std::sqrt(rt_radical_inverse(static_cast<uint32_t>(idx + 1u), 2u));
-    const double theta = static_cast<double>(idx) * golden + seed_phase;
+    const double r = std::sqrt(std::fmod(
+        rt_radical_inverse(static_cast<uint32_t>(idx + 1u), 2u) + shift_r, 1.0));
+    const double theta = static_cast<double>(idx) * golden + seed_phase
+                       + 2.0 * M_PI * shift_theta;
     x = r * std::cos(theta);
     y = r * std::sin(theta);
     au = std::max(0.0, std::min(1.0, 0.5 + 0.5 * x));
@@ -19427,6 +19432,22 @@ int ray_pipeline_submit_emissive_triangles(
     std::mt19937_64 rng(static_cast<uint64_t>(seed) * 6364136223846793005ULL
                         + 1442695040888963407ULL);
     std::uniform_real_distribution<double> U(0.0, 1.0);
+    /* Seed-driven Cranley-Patterson rotation of the emitter point set.  The
+     * sample index does not depend on the seed, so without it every seed
+     * re-emits (almost) the same roots and a progressive estimator that
+     * refreshes the population per pass (re-baked caustic photons, refreshed
+     * NEE roots) never converges.  Each other seed is an independent
+     * randomized-QMC population; the default seed 42 keeps the historical
+     * unrotated set (existing renders unchanged). */
+    auto seed_rotation = [&](uint64_t salt) -> double {
+        if (seed == 42u) return 0.0;
+        const uint64_t bits = rt_splitmix64((static_cast<uint64_t>(seed) << 8) ^ salt);
+        return static_cast<double>(bits >> 11) * (1.0 / 9007199254740992.0);
+    };
+    const double rotate_b1 = seed_rotation(0x9E3779B97F4A7C15ULL);
+    const double rotate_b2 = seed_rotation(0xD1B54A32D192ED03ULL);
+    const double rotate_r  = seed_rotation(0x94D049BB133111EBULL);
+    const double rotate_th = seed_rotation(0xBF58476D1CE4E5B9ULL);
     /* ── Flash modifier ────────────────────────────────────────────────────
      * Selects which cosine-hemisphere rays are submitted.  All modes use
      * the interaction target as the reference exit geometry.
@@ -19660,8 +19681,8 @@ int ray_pipeline_submit_emissive_triangles(
                     (static_cast<uint64_t>(di + 1u) * 0x9E3779B9u)
                     ^ (static_cast<uint64_t>(ti + 1u) * 0x85EBCA6Bu)
                     ^ static_cast<uint64_t>(j + 1u));
-                double b1 = rt_radical_inverse(sample_idx, 2u);
-                double b2 = rt_radical_inverse(sample_idx, 3u);
+                double b1 = std::fmod(rt_radical_inverse(sample_idx, 2u) + rotate_b1, 1.0);
+                double b2 = std::fmod(rt_radical_inverse(sample_idx, 3u) + rotate_b2, 1.0);
                 if (b1 + b2 > 1.0) { b1 = 1.0 - b1; b2 = 1.0 - b2; }
                 const double b0 = 1.0 - b1 - b2;
                 const double eu = std::max(0.0, std::min(1.0,
@@ -19685,7 +19706,7 @@ int ray_pipeline_submit_emissive_triangles(
             double dx = 0.0, dy = 0.0, au = 0.5, av = 0.5;
             rt_progressive_disk(static_cast<uint64_t>(sample_idx - 1u),
                                 static_cast<double>(seed) * 0.013,
-                                dx, dy, au, av);
+                                dx, dy, au, av, rotate_r, rotate_th);
             V3d dir;
             if (launch_mode == 1) {
                 V3d axis(launch_dir_x, launch_dir_y, launch_dir_z);

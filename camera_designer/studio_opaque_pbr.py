@@ -6,8 +6,15 @@ compatibility diffusion lobe weight. No new emitter, geometry or medium law.
 VERSION='studio-pbr-mixture-v1'
 
 def validate_surface_transport(config):
+    """The corrected shared PBR lane is the Studio default for RGB fixtures.
+
+    'legacy' keeps the old hand-written opaque lobes for bit-parity checks.
+    """
     value=config.get('surface_transport')
-    if value is None:return None
+    if value=='legacy':return None
+    if value is None:
+        eligible=config.get('transport') in ('fixed:3','fixed:4','fixed:8') and 'fixtures' in config
+        return VERSION if eligible else None
     if value!=VERSION:raise ValueError('unsupported surface_transport')
     if config.get('transport') not in ('fixed:3','fixed:4','fixed:8') or 'fixtures' not in config:raise ValueError('corrected opaque PBR transport requires RGB Studio fixtures')
     return value
@@ -79,8 +86,10 @@ float studio_pbr_weight(Tri t,vec3 wi,vec3 wo,vec3 n,float frequency,float pdf,b
 
 FORWARD=r'''
         if(studio_pbr_opaque(tri)) {
+            studio_path_vertex(hp,n,rd,packet,tri);
             vec3 incoming=-rd,outgoing;float pdf;bool delta;
             if(!studio_pbr_sample(tri,incoming,n,vec3(rand01(rng),rand01(rng),rand01(rng)),outgoing,pdf,delta))break;
+            if(delta)studio_path_event_specular();else studio_path_event_diffuse();
             packet.z*=studio_pbr_weight(tri,incoming,outgoing,n,packet.x,pdf,delta);
             if(!(packet.z>0.0)||isnan(packet.z)||isinf(packet.z))break;
             rd=outgoing;ro=hp+rd*(studio_media_enabled()?1e-6:1e-5);
@@ -93,14 +102,22 @@ CAMERA=r'''
             if(studio_pbr_opaque(tri)) {
                 // Disjoint estimators: NEE owns direct continuous-lobe emitter
                 // connections; sampled BSDF owns indirect paths and delta hits.
-                float source_frequency;vec3 direct_bands,light_direction;
-                float direct=sample_direct_light(hp,n,rng,source_frequency,direct_bands,light_direction);
+                float source_frequency,area_factor;int area_tri;vec3 direct_bands,light_direction;
+                float direct=sample_direct_light(hp,n,rng,source_frequency,direct_bands,area_factor,area_tri,light_direction);
                 if(uNEEAreaSources!=0){
                     for(int i=0;i<nl;++i){
                         float pdf;float f=studio_pbr_eval(tri,-rd,light_direction,n,studio_band_frequency(i),pdf);
                         lum[i]+=throughput[i]*direct_bands[i]*STUDIO_PBR_PI*f;
                     }
                 }
+#if STUDIO_CAUSTICS
+                {
+                    // Caustic photons (L S+ D) with the same BSDF as NEE.
+                    float caustic_l[8];
+                    studio_caustic_pbr(hp,n,-rd,tri,caustic_l);
+                    for(int i=0;i<nl;++i)lum[i]+=throughput[i]*caustic_l[i];
+                }
+#endif
                 vec3 incoming=-rd,outgoing;float pdf;bool delta;
                 if(!studio_pbr_sample(tri,incoming,n,vec3(rand01(rng),rand01(rng),rand01(rng)),outgoing,pdf,delta))break;
                 float largest=0.0;
@@ -109,7 +126,9 @@ CAMERA=r'''
                     largest=max(largest,throughput[i]);
                 }
                 if(!(largest>0.0)||isinf(largest)||isnan(largest))break;
-                emission_via_bsdf=delta||uNEEAreaSources==0;
+                // NEE owns the lamp after a non-delta lobe; caustic photons own
+                // it after a non-delta lobe followed by specular events.
+                emission_via_bsdf=uNEEAreaSources==0||(delta&&(emission_via_bsdf||STUDIO_CAUSTICS==0));
                 rd=outgoing;ro=hp+rd*(studio_media_enabled()?1e-6:1e-5);
                 continue;
             }
@@ -156,12 +175,12 @@ def with_opaque_pbr(source,*,camera=False):
     if 'bool studio_pbr_opaque(' in source:raise ValueError('opaque PBR helper already installed')
     source=_once(source,'void main() {',GLSL+'\nvoid main() {')
     if camera:
-        old='out float src_freq_hz, out vec3 direct_bands) {'
-        source=_once(source,old,'out float src_freq_hz, out vec3 direct_bands, out vec3 light_direction) {')
+        old='out float src_freq_hz, out vec3 direct_bands, out float area_factor, out int area_tri) {'
+        source=_once(source,old,'out float src_freq_hz, out vec3 direct_bands, out float area_factor, out int area_tri, out vec3 light_direction) {')
         source=_once(source,'    src_freq_hz = 0.0;','    light_direction=vec3(0.0);\n    src_freq_hz = 0.0;')
         source=_once(source,'    vec3  wi     = to_src / dist;','    vec3  wi     = to_src / dist;\n    light_direction=wi;')
         source=_once(source,'                vec3 direct_bands = vec3(0.0);','                vec3 direct_bands = vec3(0.0),direct_direction;')
-        source=_once(source,'sample_direct_light(hp, n, rng, direct_freq, direct_bands)','sample_direct_light(hp, n, rng, direct_freq, direct_bands,direct_direction)')
+        source=_once(source,'sample_direct_light(hp, n, rng, direct_freq, direct_bands, area_factor, area_tri)','sample_direct_light(hp, n, rng, direct_freq, direct_bands, area_factor, area_tri,direct_direction)')
         source=_once(source,'            vec3  surf_albedo = tri.albedo.rgb;','            vec3  surf_albedo = tri.albedo.rgb;\n'+CAMERA)
     else:
         anchor='        if(spectral_reflector)reflectivity=studio_reflector_rho(tri,packet.x,cos_i);'

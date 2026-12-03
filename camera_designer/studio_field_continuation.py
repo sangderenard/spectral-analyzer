@@ -17,7 +17,9 @@ def separate_field_continuation(source, *, enabled=False):
         raise ValueError('canonical sensor continuation extent changed')
     start, end = source.index(first), source.index(last)
     body = source[start:end]
-    boundary = 'uFixed3Transport!=0?studio_band_frequency(0):uLayerCentersHz[0]'
+    # Each band is its own path here, so the hero-band split at a dispersive
+    # crossing finds one carried band and keeps it (weight 1).
+    boundary = 'uFixed3Transport!=0?studio_band_frequency(law_band):uLayerCentersHz[law_band]'
     if body.count(boundary) != 1:
         raise ValueError('canonical boundary frequency selection changed')
     body = body.replace(boundary, 'uFixed3Transport!=0?studio_band_frequency(studio_field_band):uLayerCentersHz[studio_field_band]')

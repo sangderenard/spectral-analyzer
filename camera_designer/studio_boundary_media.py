@@ -7,8 +7,9 @@ legacy meshes/shaders retain their old path; this module has no side effects.
 from __future__ import annotations
 import numpy as np
 from mat_flags import MAX_SPECTRAL_BANDS
+from .studio_specular_laws import SPECULAR_LAWS_GLSL
 
-STUDIO_BOUNDARY_GLSL = r'''
+STUDIO_BOUNDARY_GLSL = SPECULAR_LAWS_GLSL + r'''
 // TriGeom.v0.w / e1.w encode (positive / negative MatBuf ID + 2).
 // Zero means a legacy untagged face, one means air (-1). The scene marker
 // e2.w=4097 on its first triangle enables origin classification only.
@@ -40,9 +41,9 @@ float studio_medium_transmittance(int medium,float frequency,float distance) {
     float k=studio_medium_optics(medium,frequency).y;
     return exp(-4.0*3.14159265358979323846*k*frequency*max(distance,0.0)/299792458.0);
 }
-// Exact unpolarized dielectric Fresnel. The oriented normal faces the
-// incident ray. Reflection/TIR keep medium; only successful transmission
-// changes it. eta^2 is returned for camera-radiance transport (not photons).
+// The shared smooth-dielectric law (studio_specular_laws). The oriented
+// normal faces the incident ray. Reflection/TIR keep medium; only successful
+// transmission changes it. eta^2 is returned for camera-radiance transport.
 bool studio_boundary_step(Tri t,inout vec3 rd,float frequency,float xi,
                           inout int medium,out float camera_factor) {
     bool front=dot(rd,t.normal.xyz)<0.0;
@@ -53,17 +54,27 @@ bool studio_boundary_step(Tri t,inout vec3 rd,float frequency,float xi,
     vec3 n=normalize(front?t.normal.xyz:-t.normal.xyz);
     float ni=studio_medium_optics(from,frequency).x;
     float nt=studio_medium_optics(to,frequency).x;
-    if(ni==nt) {medium=to;return true;} // no optical interface at equal index
-    float eta=ni/nt,ci=clamp(dot(-rd,n),0.0,1.0);
-    float sin2=eta*eta*max(0.0,1.0-ci*ci);
-    if(sin2>=1.0) {rd=normalize(reflect(rd,n));return true;}
-    float ct=sqrt(max(0.0,1.0-sin2));
-    float rs=(ni*ci-nt*ct)/max(ni*ci+nt*ct,1e-20);
-    float rp=(nt*ci-ni*ct)/max(nt*ci+ni*ct,1e-20);
-    float F=clamp(0.5*(rs*rs+rp*rp),0.0,1.0);
-    if(xi<F) rd=normalize(reflect(rd,n));
-    else {rd=normalize(refract(rd,n,eta));medium=to;camera_factor=eta*eta;}
+    bool transmitted;
+    camera_factor=studio_smooth_dielectric(rd,n,ni,nt,xi,transmitted);
+    if(transmitted) medium=to;
     return true;
+}
+// A medium whose index differs between transport bands refracts each band
+// along its own direction; one camera path can then carry only one band.
+bool studio_medium_dispersive(int medium,int bands){
+    if(medium<0||bands<2) return false;
+    float n0=studio_medium_optics(medium,studio_band_frequency(0)).x;
+    for(int i=1;i<bands;++i) if(studio_medium_optics(medium,studio_band_frequency(i)).x!=n0) return true;
+    return false;
+}
+// Either side of this crossing disperses. A dynamically resolved (region)
+// far side is not known before classification: treat it as dispersive.
+bool studio_boundary_dispersive(Tri t,vec3 rd,int medium,int bands){
+    if(bands<2) return false;
+    if(studio_medium_dispersive(medium,bands)) return true;
+    float far_side=dot(rd,t.normal.xyz)<0.0?t.e1.w:t.v0.w;
+    if(far_side<1.0) return true;
+    return studio_medium_dispersive(int(far_side)-2,bands);
 }
 '''.replace('__STUDIO_MAX_BANDS__',str(MAX_SPECTRAL_BANDS))
 

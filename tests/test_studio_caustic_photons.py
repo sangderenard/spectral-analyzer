@@ -48,3 +48,25 @@ def test_shader_composition_requires_laws_and_pbr_and_is_single():
     assert camera.index('bool studio_pbr_opaque(') < camera.index('void studio_caustic_visit(') < camera.index('void main() {')
     # The grid read and the air glow are compiled out, not weighted to zero.
     assert '#if STUDIO_CAUSTICS' in camera and 'STUDIO_CAUSTICS == 0 && in_box' in camera
+
+
+def test_photon_and_gather_vertices_see_exact_spheres():
+    # Exact (parametric) spheres are patched in at the geometry seam before the
+    # photon layers are composed. Every hit the photon pass tags, and every
+    # camera vertex that gathers, must take the analytic normal; a raw
+    # load_tri read at a hit would put photons on the degenerate owner record.
+    from tests.test_studio_specular_laws import raw_source
+    from camera_designer.studio_opaque_pbr import with_opaque_pbr
+    from camera_designer.studio_sphere_regions import with_sphere_regions
+    forward = cp.with_caustic_photons(with_opaque_pbr(with_sphere_regions(raw_source('_GPU_RAY_FIELD_CS'))), camera=False)
+    camera = cp.with_caustic_photons(with_opaque_pbr(with_sphere_regions(raw_source('_GPU_SENSOR_CS')), camera=True), camera=True)
+    for source in (forward, camera):
+        assert source.count('if(studio_sphere_hit(si,ro,rd,ht) && ht<best)') == 1
+        helper = source.index('Tri studio_hit_tri(')
+        reads = [i for i in range(len(source)) if source.startswith('load_tri(', i)
+                 and not source.startswith('Tri load_tri(', i - 4)]
+        stray = [source[source.rfind('\n', 0, i) + 1:source.find('\n', i)].strip() for i in reads
+                 if not helper < i < source.index('\n}\n', helper)]
+        # The only other read is the area emitter's radiance; emitters are never exact spheres.
+        assert all('studio_emitter_radiance(load_tri(area_tri)' in s or s.startswith('//') for s in stray), stray
+    assert 'studio_path_vertex(hp, n, rd, packet, tri);' in forward

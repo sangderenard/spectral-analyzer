@@ -106,6 +106,61 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42):
         tracer.stop_pipeline()
 
 
+def emitter_spectrum(material_id):
+    """(wavelengths_nm, relative spectral power) of a MatBuf material's registered
+    emission profile when it is a sampled spectrum (named sources: the 1 nm
+    profile times its filter), else None (authored RGB lines stay lines)."""
+    from material_db import MaterialDatabase, EmissionProfileDatabase, HistogramSpread
+    db=MaterialDatabase.instance();names=db.names()
+    if not 0<=int(material_id)<len(names):return None
+    material=db._materials[names[int(material_id)]]
+    index=material.get('emit_profile_idx',-1) if isinstance(material,dict) else getattr(material,'emit_profile_idx',-1)
+    if index is None or float(index)<0:return None
+    profile=EmissionProfileDatabase.instance().get(int(index))
+    spd=getattr(profile,'spd',None)
+    if not isinstance(spd,HistogramSpread):return None
+    x=np.asarray(spd.edges,np.float64);y=np.asarray(spd.values,np.float64)
+    if len(x)==len(y)+1:x=.5*(x[:-1]+x[1:])
+    if len(x)!=len(y) or len(x)<8 or not np.isfinite(y).all() or np.any(y<0):return None
+    return x,y
+
+
+CONTINUOUS_ROOT_STEP_NM = 0.05
+
+
+def continuous_root_frequencies(rows, scene, wavelengths_um, *, seed):
+    """Give each root its own wavelength, drawn from its source's spectrum inside
+    the transport bin its band integrates (studio_named_emitters
+    .transport_band_edges).  The root's beta is that bin's power, so band
+    energies are unchanged in expectation; only frequency-dependent events
+    (dispersion, spectral surfaces) now see the photon's true wavelength.
+    Strata of the bin's CDF are shuffled over the roots so the wavelength is
+    independent of the (low-discrepancy) position/direction index.  Roots
+    whose source has no sampled spectrum keep their band-centre line."""
+    from .studio_named_emitters import transport_band_edges
+    rows=np.array(rows,np.float32,copy=True)
+    if not len(rows):return rows
+    c=299792458.;grid=c/(np.asarray(wavelengths_um,np.float64)*1e-6)
+    order,edges=transport_band_edges(wavelengths_um)
+    band=np.argmin(np.abs(np.log(rows[:,8,None].astype(np.float64)/grid)),axis=1)
+    lo_hi={int(order[k]):(edges[k],edges[k+1]) for k in range(len(order))}
+    mat=np.ascontiguousarray(scene[1][:,14]).view(np.uint32)[rows[:,7].astype(np.int64)-1]
+    rng=np.random.default_rng(int(seed))
+    for m in np.unique(mat):
+        spectrum=emitter_spectrum(int(m))
+        if spectrum is None:continue
+        x,y=spectrum
+        for b in np.unique(band[mat==m]):
+            pick=np.flatnonzero((mat==m)&(band==b));lo,hi=lo_hi[int(b)]
+            fine=np.linspace(lo,hi,int(round((hi-lo)/CONTINUOUS_ROOT_STEP_NM))+1)
+            density=np.interp(fine,x,y,left=0.,right=0.)
+            cdf=np.r_[0.,np.cumsum(.5*(density[1:]+density[:-1])*np.diff(fine))]
+            if not cdf[-1]>0:continue
+            u=(rng.permutation(len(pick))+rng.random(len(pick)))/len(pick)*cdf[-1]
+            rows[pick,8]=c/(np.interp(u,cdf,fine)*1e-9)
+    return rows
+
+
 def reweight_native_sources(roots, shade, baseline_materials, current_materials):
     """Retain native root identity while applying a slice's actual light state.
 

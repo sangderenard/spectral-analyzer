@@ -986,6 +986,9 @@ def run(payload: Path, config_path: Path, output: Path, *,
         from camera_designer.studio_native_emitters import native_emissive_sources
         photon_seed=(photon_root_settings['seed']+0x40000000+index)%2147483648
         roots=native_emissive_sources(scene,wavelengths,ray_budget=rays,seed=photon_seed)
+        if photon_map.options['spectrum']=='continuous':
+            from camera_designer.studio_native_emitters import continuous_root_frequencies
+            roots=continuous_root_frequencies(roots,scene,wavelengths,seed=photon_seed)
         def pump(n):
             renderer._clear_prebuilt(state)
             state['_pump_seed']=(7919*index+101)&0x7FFFFFFF

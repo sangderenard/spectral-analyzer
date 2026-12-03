@@ -536,6 +536,15 @@ CALIBRATION_MODES: tuple[CalibrationModeSpec, ...] = (
              "The same prism as a tagged boundary whose index is N-BK7 per transport band (canonical volume "
              "optics): each line refracts at its band's index; the line's own index is the continuous target.",
              "spots at BK7's band-centre Snell positions within 3 mm; 405-633 nm separation likewise"),
+            ("prism-line", "Prism dispersion, continuous photons",
+             "The N-BK7 prism with each photon at its own wavelength (drawn from its source's spectrum inside "
+             "its band's bin): every line refracts at its own index.",
+             "spots at BK7's Snell positions for each line within 3 mm; 405-633 nm separation likewise"),
+            ("newton", "White-light spectrum through an SF5 prism",
+             "Newton's experiment: a cool-white line lamp behind a black-felt slit, an SF5 flint prism at "
+             "minimum deviation, the dispersed spectrum on a white card, continuous photons.",
+             "each band's centroid across the card at SF5's Snell position weighted by the lamp's spectrum in "
+             "that band's bin, within 3 mm; band widths reported against the in-bin spread plus the slit image"),
             ("convergence", "Convergence and error bars",
              "The mirror calibration at 16 to 1024 samples per pixel with block standard errors.",
              "error falls with sample count and stays inside 3 standard errors of the reflectance"),

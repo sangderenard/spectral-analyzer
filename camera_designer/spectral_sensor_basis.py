@@ -85,14 +85,13 @@ float studio_band_frequency(int i) {
     return 2.998e17 / ((i == 0) ? 650.0 : ((i == 1) ? 550.0 : 450.0));
 }
 
+// The fixed:3 band whose bin holds a frequency: the bins named sources integrate
+// their power over (studio_named_emitters.transport_band_power: 380-500, 500-600,
+// 600-750 nm, edges at the band-centre midpoints). Band centres map to their own
+// band; a continuous photon sampled inside a bin is counted in that bin.
 int studio_band_index(float frequency) {
-    int result = 0;
-    float distance = abs(log(frequency / studio_band_frequency(0)));
-    for (int i = 1; i < 3; ++i) {
-        float candidate = abs(log(frequency / studio_band_frequency(i)));
-        if (candidate < distance) { distance = candidate; result = i; }
-    }
-    return result;
+    float nm = 2.99792458e17 / max(frequency, 1.0);
+    return nm >= 600.0 ? 0 : (nm >= 500.0 ? 1 : 2);
 }
 
 // The existing forward-material RGB spectral approximation, shared verbatim

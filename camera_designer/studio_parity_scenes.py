@@ -22,7 +22,7 @@ import numpy as np
 SCENES = ("mirror", "virtual", "direct", "glass_facet", "glass_exact", "glass_open",
           "furnace", "recip_a", "recip_b", "superpose_both", "superpose_led", "superpose_laser",
           "prism_633", "prism_532", "prism_405", "prism_bk7_633", "prism_bk7_532", "prism_bk7_405",
-          "prism_line_633", "prism_line_532", "prism_line_405", "newton_sf5", "newton_sf5_card")
+          "prism_line_633", "prism_line_532", "prism_line_405", "newton_sf5", "newton_sf5_card", "newton_sf5_vector")
 
 # Prism scenes: one laser line each, named emitter profiles (studio_named_emitters).
 PRISM_LASERS = {"prism_633": "laser_633nm_HeNe", "prism_532": "laser_532nm_green", "prism_405": "laser_405nm_violet"}
@@ -337,13 +337,19 @@ def build(name, *, samples_per_output_pixel=256):
                                             normal=[float(-u[0]), 0.0, float(-u[1])], half_width=N["card"]["half_width"]),
                         beam_y=S["y"])
         eye, target, fov = N["eye"], N["target"], N["fov"]
-        if name == "newton_sf5_card":
+        if name in ("newton_sf5_card", "newton_sf5_vector"):
             o = N["card_view"]["offset"]; nrm = np.array([-u[0], 0.0, -u[1]])
             eye = tuple(card_c + o[0] * nrm + o[1] * tangent + np.array([0, o[2], 0]))
             target, fov = tuple(card_c), N["card_view"]["fov"]
         cfg["max_bounces"] = 8
         cfg["caustic_photons"] = {"spectrum": "continuous", "rays": 262144, "radius_fraction": 0.0015}
         cfg["camera"]["resolution"] = 384
+        if name == "newton_sf5_vector":
+            # The card is a vector back's sensor (camera_software.sensor_back.VectorBack):
+            # every photon arriving on its front face, with position, direction and wavelength.
+            from camera_software.sensor_back import VectorBack
+            cfg["vector_back"] = VectorBack(card_c, [-u[0], 0.0, -u[1]], tangent,
+                                            (N["card"]["half_width"], N["card"]["height"] / 2)).mapping()
     records = []
     for m, profile, gain in emitters:
         r = copy.deepcopy(LED_COOL_WHITE); r.update(material=m, profile=profile, gain=gain)
@@ -361,18 +367,22 @@ def build(name, *, samples_per_output_pixel=256):
     return cfg, payload, geometry
 
 
-def newton_spectrum_reference(N=NEWTON, wavelengths_nm=None):
-    """In-plane (x, z) trace of the beam's central ray through the Newton prism: exit point and
-    direction for the 550 nm ray ('central_exit'), and exit points/directions per wavelength.
-    The beam enters along +x at z = 0."""
+def newton_spectrum_reference(N=NEWTON, wavelengths_nm=None, elevation_rad=0.0):
+    """Trace of a beam ray through the Newton prism: exit point (x, z) and direction for the
+    550 nm ray ('central_exit'), and exit points / directions per wavelength.  The ray enters
+    along +x at z = 0, raised by ``elevation_rad`` out of the x-z plane (0: the central ray).
+    The prism is an upright extrusion, so a skew ray keeps its elevation on leaving, but its
+    in-plane deviation grows (the curvature of a prism spectrograph's slit image).
+    'direction' is the unit in-plane (x, z) direction; 'direction_3d' the full (x, y, z) one."""
     from .optical_material import MATERIAL_CATALOG
     glass = MATERIAL_CATALOG[N["glass"]]
     P = newton_prism_xz(N["prism_turn_deg"], N["prism_side"])
 
     def trace(nm):
-        n = float(glass.n_at(nm / 1000)); o = np.array([-0.5, 0.0]); d = np.array([1.0, 0.0]); inside = False
+        n = float(glass.n_at(nm / 1000)); o = np.array([-0.5, 0.0])
+        d3 = np.array([np.cos(elevation_rad), np.sin(elevation_rad), 0.0]); inside = False
         for _ in range(2):
-            best = None
+            d = d3[[0, 2]]; best = None
             for k in range(3):
                 a, b = P[k], P[(k + 1) % 3]; e = b - a
                 m = np.array([[d[0], -e[0]], [d[1], -e[1]]])
@@ -381,13 +391,19 @@ def newton_spectrum_reference(N=NEWTON, wavelengths_nm=None):
                 if t > 1e-9 and 0 <= w <= 1 and (best is None or t < best[0]): best = (t, a, b)
             t, a, b = best; p = o + t * d; e = b - a; nn = np.array([e[1], -e[0]]) / np.linalg.norm(e)
             if nn @ (p - P.mean(0)) < 0: nn = -nn
-            nf, eta = (-nn, n) if inside else (nn, 1 / n)
-            ci = -d @ nf; s2 = eta * eta * (1 - ci * ci)
+            nf2, eta = (-nn, n) if inside else (nn, 1 / n)
+            nf = np.array([nf2[0], 0.0, nf2[1]])
+            ci = -d3 @ nf; s2 = eta * eta * (1 - ci * ci)
             if s2 > 1: raise ValueError("total internal reflection in the Newton prism")
-            d = eta * d + (eta * ci - np.sqrt(1 - s2)) * nf; d /= np.linalg.norm(d); o = p; inside = not inside
-        return o, d
+            d3 = eta * d3 + (eta * ci - np.sqrt(1 - s2)) * nf; d3 /= np.linalg.norm(d3); o = p; inside = not inside
+        return o, d3
+
+    def planar(e):
+        d = e[1][[0, 2]]
+        return e[0], d / np.linalg.norm(d)
 
     grid = np.arange(380.0, 751.0, 1.0) if wavelengths_nm is None else np.asarray(wavelengths_nm, float)
     exits = [trace(nm) for nm in grid]
-    return {"central_exit": trace(550.0), "wavelengths_nm": grid,
-            "exit": np.array([e[0] for e in exits]), "direction": np.array([e[1] for e in exits])}
+    return {"central_exit": planar(trace(550.0)), "wavelengths_nm": grid,
+            "exit": np.array([e[0] for e in exits]), "direction": np.array([planar(e)[1] for e in exits]),
+            "direction_3d": np.array([e[1] for e in exits])}

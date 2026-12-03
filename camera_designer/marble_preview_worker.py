@@ -882,6 +882,16 @@ def run(payload: Path, config_path: Path, output: Path, *,
         geometry_stats['caustic_photons']=dict(caustic_options,module=CAUSTIC_VERSION)
         geometry_stats['emissive_sampling']=dict(geometry_stats['emissive_sampling'],
             camera_estimator='area NEE (L D), caustic photons (L S+ D), camera paths (E S* L and indirect)',voxel_field_in_image=False)
+    # Vector back (camera_software.sensor_back.VectorBack): every caustic photon arrival on its
+    # sensor plane, one independent population per photon pass.
+    vector_back=None
+    if config.get('vector_back') is not None:
+        from camera_software.sensor_back import VectorBack
+        if caustic_options is None or not tiles or tiles.get('target_samples_per_pixel') is None:
+            raise ValueError('a vector back records the caustic photon arrivals of a sample-target Studio photograph')
+        vector_back=VectorBack.from_mapping(config['vector_back'])
+        geometry_stats['vector_back']=vector_back.mapping()
+    vector_events={}
     preparation_status["geometry_stats"] = geometry_stats
     effective_config["geometry_stats"] = geometry_stats
     effective_config["camera_geometry_version"] = CAMERA_GEOMETRY_VERSION
@@ -994,7 +1004,11 @@ def run(payload: Path, config_path: Path, output: Path, *,
             state['_pump_seed']=(7919*index+101)&0x7FFFFFFF
             renderer._gpu_pump_prebuilt(state,n_rays=n)
         with photon_map.emit_from(state,roots) as n_roots:
-            return photon_map.rebake(state,pump,n_sources=n_roots)
+            photon_pass=photon_map.rebake(state,pump,n_sources=n_roots)
+        # Tiles retrace the same populations (passes restart per tile): record each once.
+        if vector_back is not None and index not in vector_events:
+            vector_events[index]=vector_back.accept(photon_map.photons(),index)
+        return photon_pass
     if response_requested:
         state["response_lineage"]=response_lineage
         response_holder['state']=state
@@ -1559,6 +1573,10 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     accumulator.destroy()
                     accumulator = None
                     break
+        if vector_back is not None:
+            events=np.concatenate([vector_events[k] for k in sorted(vector_events)]) if vector_events else np.zeros((0,len(VectorBack.EVENT_FIELDS)))
+            np.savez(output / "vector_events.npz", events=events, fields=np.array(VectorBack.EVENT_FIELDS),
+                     sensor=np.array(json.dumps(vector_back.mapping())), populations=np.int64(len(vector_events)))
         if tiles:
             status = {**status, "state": "assembling", "tiled": tiles}
             _atomic_json(output / "status.json", status)

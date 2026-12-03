@@ -142,7 +142,7 @@ def test_marble_studio_modes_round_up_cards_routines_and_gates() -> None:
                     "studio-transport-furnace", "studio-transport-reciprocity", "studio-transport-superposition",
                     "studio-transport-mirror", "studio-transport-glass", "studio-transport-prism",
                     "studio-transport-prism-bk7", "studio-transport-prism-line", "studio-transport-newton",
-                    "studio-transport-convergence"]
+                    "studio-transport-newton-vector", "studio-transport-convergence"]
     for entry in studio:
         assert entry["surface"] == "marble-studio" and entry["description"]
         scene = entry["scene"]

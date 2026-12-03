@@ -153,8 +153,12 @@ def run_order(order, context=None):
 
 def read_product(desc):
     with np.load(io.BytesIO(descriptor_bytes(desc)), allow_pickle=False) as z:
-        return {"image": z["image"].astype(np.float64), "weight": float(z["weight"]),
-                "meta": json.loads(str(z["meta"]))}
+        product = {"image": z["image"].astype(np.float64), "weight": float(z["weight"]),
+                   "meta": json.loads(str(z["meta"]))}
+        if "vector_events" in z.files:
+            product["vector"] = {"events": z["vector_events"], "fields": tuple(str(f) for f in z["vector_fields"]),
+                                 "sensor": json.loads(str(z["vector_sensor"]))}
+        return product
 
 
 def merge(products):
@@ -167,7 +171,14 @@ def merge(products):
     w = sum(i["weight"] for i in items)
     image = sum(i["image"] * i["weight"] for i in items) / w
     meta = {**items[0]["meta"], "seeds": sorted(seeds), "seconds": sum(i["meta"]["seconds"] for i in items)}
-    return descriptor(_npz_bytes(image=image, weight=np.float64(w), meta=np.array(json.dumps(meta))))
+    arrays = {}
+    if len(items) == 1 and "vector" in items[0]:
+        v = items[0]["vector"]
+        arrays = {"vector_events": v["events"], "vector_fields": np.array(v["fields"]),
+                  "vector_sensor": np.array(json.dumps(v["sensor"]))}
+    elif any("vector" in i for i in items):
+        raise ValueError("vector back products merge one order at a time")
+    return descriptor(_npz_bytes(image=image, weight=np.float64(w), meta=np.array(json.dumps(meta)), **arrays))
 
 
 # --------------------------------------------------------------------------- engines (child process)
@@ -188,7 +199,14 @@ def _studio(order, work):
     with np.load(exposures[-1], allow_pickle=False) as z:
         image = z["linear_rgb_exposure"].astype(np.float64)
         normalization = str(z["exposure_normalization"]) if "exposure_normalization" in z.files else "unknown"
-    return image, {"normalization": normalization, "status": status.get("state", status.get("status"))}
+    extra = {"normalization": normalization, "status": status.get("state", status.get("status"))}
+    events = work / "out" / "vector_events.npz"
+    if events.exists():
+        # VectorBack arrivals (camera_software.sensor_back): carried as product arrays.
+        with np.load(events, allow_pickle=False) as z:
+            extra["_arrays"] = {"vector_events": z["events"].astype(np.float64),
+                                "vector_fields": z["fields"], "vector_sensor": z["sensor"]}
+    return image, extra
 
 
 def native_camera_frame(camera):
@@ -271,10 +289,11 @@ def _child(order_path, out_path):
     t0 = time.time()
     with tempfile.TemporaryDirectory(prefix="parity-job-") as work:
         image, extra = (_studio if order["engine"] == "studio-glsl" else _native)(order, Path(work))
+    arrays = extra.pop("_arrays", {})
     meta = {"version": VERSION, "scene": order["scene"]["sha256"], "scene_name": order["scene"]["geometry"].get("name"),
             "engine": order["engine"], "budget": order["budget"], "seeds": [order["seed"]],
             "order": order_sha256(order), "seconds": round(time.time() - t0, 2), **extra}
-    np.savez(out_path, image=image, weight=np.float64(1.0), meta=np.array(json.dumps(meta)))
+    np.savez(out_path, image=image, weight=np.float64(1.0), meta=np.array(json.dumps(meta)), **arrays)
 
 
 # --------------------------------------------------------------------------- checks

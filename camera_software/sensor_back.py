@@ -110,6 +110,7 @@ __all__ = [
     # Main class
     "SensorBack",
     "DichroicPrismBack",
+    "VectorBack",
 ]
 
 
@@ -1409,3 +1410,145 @@ float studio_band_photon_weight(float frequency) {{
     def __repr__(self) -> str:
         return (f"DichroicPrismBack(res={self.res_w}x{self.res_h}, "
                 f"profile={self._profile!r}, hooks={len(self._hooks)})")
+
+
+# ---------------------------------------------------------------------------
+# VectorBack — energy-resolving photon-counting event back
+# ---------------------------------------------------------------------------
+
+class VectorBack(SensorBack):
+    """Event back: every photon arrival with its position, direction and wavelength.
+
+    The device is an energy-resolving photon-counting imager (a microwave
+    kinetic inductance detector array, as in ARCONS and MEC, or a transition-edge
+    sensor array) behind a lenslet array (a plenoptic sensor).  The array
+    records each photon's arrival position, energy and time; the lenslet
+    sub-aperture it lands in gives its direction.  No colour filter and no
+    band: a photon's wavelength is its own energy, lambda = h c / E.
+
+    This back is the ideal limit of that device.  It records every transport
+    arrival on its sensor plane exactly: the point, the propagation direction,
+    the wavelength and the power, tagged with the photon population that
+    carried it (the time tag).  Each population is an independent estimate of
+    the same light, so any quantity computed per population has a replicate
+    standard error (``population_mean``).  Arrivals come from Studio's caustic
+    photon passes (camera_designer.studio_caustic_photons: light that reached a
+    non-delta surface through one or more specular events).
+
+    Geometry: a rectangle with ``center``, front ``normal`` (toward the light),
+    ``tangent`` (the s axis) and ``half_extent`` (s, t); t runs along
+    normal x tangent.
+    """
+
+    EVENT_FIELDS: Tuple[str, ...] = ("s_m", "t_m", "x_m", "y_m", "z_m", "dx", "dy", "dz",
+                                     "wavelength_nm", "power", "photons_per_power_s", "population")
+    MAPPING_VERSION = 1
+
+    def __init__(self,
+                 center, normal, tangent, half_extent,
+                 profile: Optional[SensorBackProfile] = None,
+                 res_w: int = 64,
+                 res_h: int = 64) -> None:
+        super().__init__(profile, res_w=res_w, res_h=res_h, n_channels=1)
+        self.center = np.asarray(center, np.float64).reshape(3)
+        n = np.asarray(normal, np.float64).reshape(3)
+        tg = np.asarray(tangent, np.float64).reshape(3)
+        self.half_extent = np.asarray(half_extent, np.float64).reshape(2)
+        if not (np.all(np.isfinite(self.center)) and np.all(self.half_extent > 0)
+                and np.linalg.norm(n) > 0 and np.linalg.norm(tg) > 0):
+            raise ValueError("vector back needs a finite centre, normal, tangent and positive extent")
+        self.normal = n / np.linalg.norm(n)
+        tg = tg - self.normal * (tg @ self.normal)
+        if not np.linalg.norm(tg) > 1e-9:
+            raise ValueError("vector back tangent lies along its normal")
+        self.tangent = tg / np.linalg.norm(tg)
+        self.bitangent = np.cross(self.normal, self.tangent)
+
+    # ── Declaration (scene config) ───────────────────────────────────────────
+
+    def mapping(self) -> dict:
+        return {"version": self.MAPPING_VERSION, "center": self.center.tolist(),
+                "normal": self.normal.tolist(), "tangent": self.tangent.tolist(),
+                "half_extent": self.half_extent.tolist()}
+
+    @classmethod
+    def from_mapping(cls, value) -> "VectorBack":
+        if (not isinstance(value, dict)
+                or set(value) != {"version", "center", "normal", "tangent", "half_extent"}
+                or value["version"] != cls.MAPPING_VERSION):
+            raise ValueError("invalid vector_back declaration")
+        return cls(value["center"], value["normal"], value["tangent"], value["half_extent"])
+
+    # ── Detection ────────────────────────────────────────────────────────────
+
+    def accept(self, records, population: int) -> np.ndarray:
+        """Events from Studio caustic photon records (N, 12) of one population.
+
+        Record ABI (studio_specular_laws): p xyz, facing normal xyz, wi xyz
+        (toward where the light came from), frequency (Hz), power, material.
+        A photon is detected when it lies on the sensor plane, inside the
+        rectangle, on its front face.
+        """
+        r = np.asarray(records, np.float32).reshape(-1, 12).astype(np.float64)
+        if not len(r):
+            return np.zeros((0, len(self.EVENT_FIELDS)))
+        p, facing, wi = r[:, 0:3], r[:, 3:6], r[:, 6:9]
+        d = p - self.center
+        plane = d @ self.normal
+        s, t = d @ self.tangent, d @ self.bitangent
+        tol = 1e-4 * float(self.half_extent.max())
+        hit = ((np.abs(plane) <= tol) & (np.abs(s) <= self.half_extent[0]) & (np.abs(t) <= self.half_extent[1])
+               & (facing @ self.normal >= 0.99) & (r[:, 10] > 0))
+        r, s, t, p, wi = r[hit], s[hit], t[hit], p[hit], wi[hit]
+        nm = LIGHT_SPEED_M_S * 1e9 / np.maximum(r[:, 9], 1.0)
+        direction = -wi / np.linalg.norm(wi, axis=1, keepdims=True)
+        out = np.empty((len(r), len(self.EVENT_FIELDS)))
+        out[:, 0], out[:, 1], out[:, 2:5], out[:, 5:8] = s, t, p, direction
+        out[:, 8], out[:, 9] = nm, r[:, 10]
+        out[:, 10] = DichroicPrismBack.photons(1.0, nm)        # photons per unit energy
+        out[:, 11] = int(population)
+        return out
+
+    @classmethod
+    def field(cls, events, name: str) -> np.ndarray:
+        return np.asarray(events)[:, cls.EVENT_FIELDS.index(name)]
+
+    @classmethod
+    def photon_weight(cls, events) -> np.ndarray:
+        """Photon number carried by each event (power x lambda / (h c))."""
+        return cls.field(events, "power") * cls.field(events, "photons_per_power_s")
+
+    @classmethod
+    def population_mean(cls, events, value, weight=None,
+                        reduce: Optional[Callable] = None) -> Tuple[float, float, int]:
+        """Mean over populations of a per-population estimate, its standard error and the count.
+
+        Default estimate: the weighted mean of ``value`` within each population
+        (``weight`` defaults to the photon number).  ``reduce(value, weight)``
+        replaces it (for example a weighted rms or a regression slope).
+        """
+        ev = np.asarray(events)
+        value = np.asarray(value, np.float64)
+        weight = cls.photon_weight(ev) if weight is None else np.asarray(weight, np.float64)
+        reduce = reduce or (lambda v, w: float((v * w).sum() / w.sum()))
+        pops = cls.field(ev, "population")
+        est = np.asarray([reduce(value[pops == k], weight[pops == k]) for k in np.unique(pops)
+                          if weight[pops == k].sum() > 0])
+        if len(est) < 2:
+            return (float(est[0]) if len(est) else float("nan")), float("nan"), len(est)
+        return float(est.mean()), float(est.std(ddof=1) / np.sqrt(len(est))), len(est)
+
+    def image(self, events, res_w: Optional[int] = None, res_h: Optional[int] = None) -> np.ndarray:
+        """Photon number per pixel per population, (H, W, 1), row 0 at +t."""
+        w, h = int(res_w or self.res_w), int(res_h or self.res_h)
+        ev = np.asarray(events)
+        pops = max(1, len(np.unique(self.field(ev, "population")))) if len(ev) else 1
+        img, _, _ = np.histogram2d(-self.field(ev, "t_m"), self.field(ev, "s_m"), bins=(h, w),
+                                   range=((-self.half_extent[1], self.half_extent[1]),
+                                          (-self.half_extent[0], self.half_extent[0])),
+                                   weights=self.photon_weight(ev))
+        return (img / pops)[..., None]
+
+    def __repr__(self) -> str:
+        return (f"VectorBack(center={self.center.tolist()}, half_extent={self.half_extent.tolist()}, "
+                f"hooks={len(self._hooks)})")

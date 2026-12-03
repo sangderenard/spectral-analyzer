@@ -545,6 +545,12 @@ CALIBRATION_MODES: tuple[CalibrationModeSpec, ...] = (
              "minimum deviation, the dispersed spectrum on a white card, continuous photons.",
              "each band's centroid across the card at SF5's Snell position weighted by the lamp's spectrum in "
              "that band's bin, within 3 mm; band widths reported against the in-bin spread plus the slit image"),
+            ("newton-vector", "Newton spectrum on a vector back",
+             "The Newton card as a vector back: every photon arrival with its own position, direction and "
+             "wavelength; error bars from independent photon populations.",
+             "per sensor: photon centroid at SF5 within 3 mm; each photon at SF5's position for its own "
+             "wavelength (mean within 0.5 mm, rms = the slit image within 15 %), direction within 1 mrad; "
+             "position against SF5 position slope 1 within 2 %"),
             ("convergence", "Convergence and error bars",
              "The mirror calibration at 16 to 1024 samples per pixel with block standard errors.",
              "error falls with sample count and stays inside 3 standard errors of the reflectance"),

@@ -460,12 +460,13 @@ def check_prism_line(img, packets, engine="studio-glsl"):
     return _prism_dispersion(img, packets, "line", "line")
 
 
-def newton_card_positions(sc, wavelengths_nm):
-    """Where the beam's central ray lands across the Newton card (m along the card tangent,
-    0 = card centre) per wavelength: the SF5 Snell trace (studio_parity_scenes)."""
+def newton_card_positions(sc, wavelengths_nm, elevation_rad=0.0):
+    """Where a beam ray lands across the Newton card (m along the card tangent, 0 = card centre)
+    per wavelength: the SF5 Snell trace (studio_parity_scenes).  elevation_rad = 0 is the central
+    ray; a skew ray (raised out of the x-z plane) is deviated further."""
     from . import studio_parity_scenes as scenes
     g = sc["geometry"]; card = g["card"]
-    ref = scenes.newton_spectrum_reference(g["newton"], wavelengths_nm)
+    ref = scenes.newton_spectrum_reference(g["newton"], wavelengths_nm, elevation_rad)
     c = np.asarray(card["center"], float)[[0, 2]]; n = np.asarray(card["normal"], float)[[0, 2]]
     t_axis = np.asarray(card["tangent"], float)[[0, 2]]
     o, d = ref["exit"], ref["direction"]
@@ -566,6 +567,105 @@ def check_newton(img, packets, engine="studio-glsl"):
     return rows
 
 
+NEWTON_ELEVATIONS = np.arange(0.0, 0.2001, 0.005)
+
+
+def newton_reference_curves(sc):
+    """SF5 landing position across the card (m) and in-plane exit direction angle (rad) on a
+    grid of wavelength (380-750 nm, 2 nm) x elevation out of the x-z plane (0-0.2 rad), for
+    bilinear interpolation at each photon's own wavelength and elevation.  Elevation is kept
+    through the upright prism, so a photon's arrival elevation is its entry elevation."""
+    from . import studio_parity_scenes as scenes
+    grid = np.arange(380.0, 751.0, 2.0)
+    s_tab, a_tab = [], []
+    for el in NEWTON_ELEVATIONS:
+        ref = scenes.newton_spectrum_reference(sc["geometry"]["newton"], grid, el)
+        s_tab.append(newton_card_positions(sc, grid, el))
+        a_tab.append(np.arctan2(ref["direction"][:, 1], ref["direction"][:, 0]))
+    return grid, NEWTON_ELEVATIONS, np.asarray(s_tab), np.asarray(a_tab)
+
+
+def _bilinear(x_grid, y_grid, table, x, y):
+    """table[j, i] at (y_grid[j], x_grid[i]); clamped at the edges."""
+    x = np.clip(x, x_grid[0], x_grid[-1]); y = np.clip(y, y_grid[0], y_grid[-1])
+    i = np.clip(np.searchsorted(x_grid, x) - 1, 0, len(x_grid) - 2)
+    j = np.clip(np.searchsorted(y_grid, y) - 1, 0, len(y_grid) - 2)
+    fx = (x - x_grid[i]) / (x_grid[i + 1] - x_grid[i]); fy = (y - y_grid[j]) / (y_grid[j + 1] - y_grid[j])
+    return ((1 - fy) * ((1 - fx) * table[j, i] + fx * table[j, i + 1])
+            + fy * ((1 - fx) * table[j + 1, i] + fx * table[j + 1, i + 1]))
+
+
+def check_newton_vector(img, packets, engine="studio-glsl", vector=None):
+    """The Newton card as a vector back (camera_software.sensor_back.VectorBack): every photon
+    arrival with its own position, direction and wavelength, one independent population per
+    photon pass.  Error bars are population replicates (STUDIO_CALIBRATION_IMAGE_STANDARD.md
+    section 2), so positions carry a standard error here.  No gather kernel enters: events are
+    the arrivals themselves.
+
+    Per dichroic-prism sensor (DichroicPrismBack partition of the same arrivals):
+      centroid       photon-weighted centroid vs the SF5 trace weighted by the lamp's photons;
+      law residual   each photon's position minus SF5's position for its own wavelength and its
+                     own elevation (a skew ray through a prism deviates further): mean 0;
+      law spread     rms of that residual, against the slit image (no in-band spread, no kernel);
+      direction      each photon's direction minus SF5's exit direction for its wavelength and
+                     elevation: mean 0.
+    Over all photons: the slope of position against the SF5 position at each photon's own
+    wavelength (1: the prism disperses exactly as SF5 does, photon by photon)."""
+    from camera_software.sensor_back import DichroicPrismBack, VectorBack
+    from .studio_named_emitters import named_emitter
+    if vector is None:
+        raise ValueError("newton_vector needs the vector back's events")
+    sc = packets["newton_sf5_vector"]
+    ev = np.asarray(vector["newton_sf5_vector"]["events"])
+    if tuple(vector["newton_sf5_vector"]["fields"]) != VectorBack.EVENT_FIELDS:
+        raise ValueError("vector back event fields changed")
+    nm, s = VectorBack.field(ev, "wavelength_nm"), VectorBack.field(ev, "s_m")
+    elevation = np.abs(np.arcsin(np.clip(VectorBack.field(ev, "dy"), -1, 1)))
+    grid, el_grid, s_ref, a_ref = newton_reference_curves(sc)
+    law = _bilinear(grid, el_grid, s_ref, nm, elevation)
+    angle = (np.arctan2(VectorBack.field(ev, "dz"), VectorBack.field(ev, "dx"))
+             - _bilinear(grid, el_grid, a_ref, nm, elevation))
+    angle = (angle + np.pi) % (2 * np.pi) - np.pi
+    slit_rms = float(np.sqrt(newton_slit_image_variance(sc)))
+    record = named_emitter("led_cool_white")[0]
+    lam = np.asarray(record["wavelengths_nm"], float); spd = np.asarray(record["spectral_power"], float)
+    s_lamp = newton_card_positions(sc, lam); ph_lamp = DichroicPrismBack.photons(spd, lam)
+    sensor = DichroicPrismBack.sensor_of(nm); sensor_lamp = DichroicPrismBack.sensor_of(lam)
+    weight = VectorBack.photon_weight(ev)
+    rms = lambda v, w: float(np.sqrt((w * v * v).sum() / w.sum()))
+    rows = []
+    for ch, line in enumerate(DichroicPrismBack.LINE_NM):
+        lo, hi = (f"{v:.0f}" for v in DichroicPrismBack.sensor_range_nm(ch))
+        sel = sensor == ch
+        if not sel.any():
+            rows.append(_row(f"{lo}-{hi} nm: photons on the sensor", 0.0, 1.0, float("nan"), 0.0)); continue
+        e = ev[sel]; ls = sensor_lamp == ch
+        expect = float((s_lamp[ls] * ph_lamp[ls]).sum() / ph_lamp[ls].sum())
+        m, se, k = VectorBack.population_mean(e, s[sel])
+        rows.append(_row(f"{lo}-{hi} nm: photon centroid across the card (m) vs SF5, lamp photons on the sensor",
+                         m, expect, se, .003, relative=False, populations=k, events=int(sel.sum())))
+        m, se, k = VectorBack.population_mean(e, s[sel] - law[sel])
+        rows.append(_row(f"{lo}-{hi} nm: each photon minus SF5 at its own wavelength and elevation, mean (m)",
+                         m, 0.0, se, .0005, relative=False, populations=k))
+        m, se, k = VectorBack.population_mean(e, s[sel] - law[sel], reduce=rms)
+        rows.append(_row(f"{lo}-{hi} nm: each photon minus SF5 at its own wavelength and elevation, rms (m) vs the slit image",
+                         m, slit_rms, se, .15, populations=k))
+        m, se, k = VectorBack.population_mean(e, angle[sel])
+        rows.append(_row(f"{lo}-{hi} nm: photon direction minus SF5 exit direction at its own wavelength and elevation (rad)",
+                         m, 0.0, se, .001, relative=False, populations=k))
+        rows.append(_info(_row(f"{lo}-{hi} nm: photons per population on the sensor (transport units)",
+                               float(weight[sel].sum()) / max(k, 1), float("nan"), float("nan"), 0.0)))
+    def slope(v, w):
+        x = law_all[v.astype(int)]; y = s_all[v.astype(int)]
+        xm, ym = (w * x).sum() / w.sum(), (w * y).sum() / w.sum()
+        return float((w * (x - xm) * (y - ym)).sum() / (w * (x - xm) ** 2).sum())
+    law_all, s_all = law, s
+    m, se, k = VectorBack.population_mean(ev, np.arange(len(ev)), reduce=slope)
+    rows.append(_row("position against SF5 position at each photon's own wavelength and elevation: slope",
+                     m, 1.0, se, .02, populations=k))
+    return rows
+
+
 CALIBRATIONS = {
     "mirror": (("mirror", "virtual", "direct"), check_mirror),
     "furnace": (("furnace",), check_furnace),
@@ -576,6 +676,7 @@ CALIBRATIONS = {
     "prism_bk7": (("prism_bk7_633", "prism_bk7_532", "prism_bk7_405"), check_prism_bk7),
     "prism_line": (("prism_line_633", "prism_line_532", "prism_line_405"), check_prism_line),
     "newton": (("newton_sf5", "newton_sf5_card"), check_newton),
+    "newton_vector": (("newton_sf5_vector",), check_newton_vector),
 }
 CONVERGENCE_SPP = (16, 64, 256, 1024)
 

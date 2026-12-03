@@ -40,6 +40,14 @@ or less means the image was good enough.
   the pass index only (`marble_preview_worker.rebake_photons`), so replicate renders reuse one
   photon population and are not independent. Until each render has its own photon seed (roadmap
   A.2), these rows are PASS-TOL.
+- **Deterministic solvers** (native T4, `camera_designer/wave_t4_calibrations.py`) have no
+  sampling noise; their error is discretization. A row is measured four times: base grid; half the
+  pitch; twice the (periodic) window; both. The value is the doubly refined one, and the error bar
+  is the larger change made by the last refinement along either axis (`refined`). The base pitch
+  must carry every propagating angle (dx <= lambda / 2), and the window must hold the field's
+  diffraction spread: a periodic window repeats the aperture, and the arena absorbing border does
+  not make it open (2026-12-03 scan). Identities that hold to floating-point precision (power,
+  reversibility, lane parity) have no refinement and are PASS-TOL.
 
 ## 3. Detail levels: scene authoring
 

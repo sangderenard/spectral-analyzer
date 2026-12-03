@@ -905,6 +905,10 @@ struct WaveArena {
     wave_t4::ApertureMaterial aperture_material;
     bool             has_aperture_material = false;
     double           aperture_center_z_m = 0.0;
+    /* A patch painted on the edge of a larger aperture (payload version 2 with
+     * the aperture centre away from the patch): its exit follows the geometric
+     * theory of diffraction instead of the representative mean ray. */
+    bool             aperture_painted = false;
     wave_t4::Progress       progress;
     wave_t4::AngularSpectrumPlan angular_plan;
     double           wavelengths_m[32] = {};

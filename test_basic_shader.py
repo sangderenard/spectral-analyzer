@@ -265,7 +265,7 @@ slate_idx    = mat_idx[SLATE_NAME]
 # ─────────────────────────────────────────────────────────────────────────────
 tensors  = db.build_tensors()
 pbr_t    = tensors["pbr"]            # (N, 16) float32 — authoritative
-phon_t   = tensors["phong_compat"]   # (N,  8) float32 — downstream Phong sink
+phon_t   = tensors["phong_compat"]   # (N, 16) float32 — downstream Phong sink
 enam_t   = tensors["enamel"]         # (N,  8) float32
 index_map = dict(tensors.get("index", {}))
 

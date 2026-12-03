@@ -443,7 +443,7 @@ class BaseGLRenderer:
             return
 
         pbr_chunk    = t.get('pbr', np.zeros((0, 16), np.float32))
-        phong_chunk  = t.get('phong_compat', np.zeros((0, 8), np.float32))
+        phong_chunk  = t.get('phong_compat', np.zeros((0, 16), np.float32))
         enamel_chunk = t.get('enamel', np.zeros((0, 8), np.float32))
         texstack_chunk = t.get('texture_stack', np.zeros((0, 16), np.float32))
 

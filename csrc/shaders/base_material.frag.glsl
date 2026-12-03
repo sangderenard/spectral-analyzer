@@ -8,7 +8,7 @@
  * structures in material_db.py exactly:
  *
  *   PBRBaseRecord   binding=10  16 floats/material
- *   PhongRecord     binding=11   8 floats/material
+ *   PhongRecord     binding=11   16 floats/material
  *   EnamelRecord    binding=14   8 floats/material
  *
  * Per-material YAML properties consumed here
@@ -87,9 +87,11 @@
 // [11..15] reserved
 layout(std430, binding = 10) readonly buffer PBRChunk   { float pbr[];   };
 
-// PhongRecord  (8 floats)
+// PhongRecord  (16 floats)
 // [0] ambient  [1] spec_strength  [2] shininess  [3] _reserved
 // [4..6] inner_color.rgb  [7] _pad
+// [8..10] authored MTL Ks.rgb  [11] Ks present
+// [12..14] authored MTL Ka.rgb [15] Ka present
 layout(std430, binding = 11) readonly buffer PhongChunk { float phong[]; };
 
 // EnamelRecord  (8 floats)
@@ -131,7 +133,7 @@ vec3 thermal_emission(float t_k) {
 /* ── Accessors ────────────────────────────────────────────────────────────── */
 
 #define PBR_STRIDE    16
-#define PHONG_STRIDE   8
+#define PHONG_STRIDE   16
 #define ENAM_STRIDE    8
 #define TEXSTACK_STRIDE 16
 
@@ -147,6 +149,10 @@ float ph_ambient  (int id) { return phong[id*PHONG_STRIDE+0]; }
 float ph_specstr  (int id) { return phong[id*PHONG_STRIDE+1]; }
 float ph_shininess(int id) { return phong[id*PHONG_STRIDE+2]; }
 vec3  ph_inner    (int id) { int b=id*PHONG_STRIDE+4; return vec3(phong[b],phong[b+1],phong[b+2]); }
+vec3  ph_mtl_ks   (int id) { int b=id*PHONG_STRIDE+8; return vec3(phong[b],phong[b+1],phong[b+2]); }
+bool  ph_has_mtl_ks(int id) { return phong[id*PHONG_STRIDE+11] > 0.5; }
+vec3  ph_mtl_ka   (int id) { int b=id*PHONG_STRIDE+12; return vec3(phong[b],phong[b+1],phong[b+2]); }
+bool  ph_has_mtl_ka(int id) { return phong[id*PHONG_STRIDE+15] > 0.5; }
 
 float en_thick (int id) { return enamel[id*ENAM_STRIDE+0]; }
 float en_ior   (int id) { return enamel[id*ENAM_STRIDE+1]; }
@@ -477,11 +483,14 @@ void main() {
     float specstr  = ph_specstr  (id);
     float shini    = ph_shininess(id);
     vec3  inner    = ph_inner    (id);
+    vec3  mtl_ks   = ph_mtl_ks   (id);
+    bool  has_mtl_ks = ph_has_mtl_ks(id);
 
     // Profile 3: frosted scatter — reduce specular sharpness before the lights loop
     if (profile_id == 3 && scatter_mask > 0.001) {
         shini   = max(1.0,  shini   * (1.0 - scatter_mask * 0.88));
         specstr = max(0.0,  specstr * (1.0 - scatter_mask * 0.70));
+        mtl_ks *= max(0.0, 1.0 - scatter_mask * 0.70);
     }
 
     // Front / back face base colour
@@ -517,7 +526,7 @@ void main() {
     bool direct_specular = uEnableSpecular;
 
     // Direct illumination from real emitters only.
-    vec3 col = base * clamp(ph_ambient(id), 0.0, 0.12) * uAmbientFloorGain;
+    vec3 col = (ph_has_mtl_ka(id) ? ph_mtl_ka(id) : base * clamp(ph_ambient(id), 0.0, 0.12)) * uAmbientFloorGain;
     float diffuse_weight = 1.0;
 #if defined(PLUCK_TRANSMISSION) && defined(PLUCK_PREMULTIPLIED_GLASS)
     diffuse_weight = 1.0 - glass_weight;
@@ -556,7 +565,7 @@ void main() {
         bool transmission_sample = true;
         bool body_sample = true;
         if (diffuse_sample) col += base * Lcol * NdotL * visibility * diffuse_weight;
-        if (specular_sample) col += Lcol * F_vec * (specstr * spec) * visibility;
+        if (specular_sample) col += Lcol * (has_mtl_ks ? mtl_ks : F_vec * specstr) * spec * visibility;
 
         if (
             !uLinearOutput || direct_specular

@@ -9,7 +9,7 @@ def test_abstract_ui_catalog_uses_material_database_shader_chunks():
     assert catalog["record_count"] > 0
     assert catalog["chunk_strides"] == {
         "pbr": 16,
-        "phong": 8,
+        "phong": 16,
         "enamel": 8,
         "texture_stack": 16,
     }
@@ -26,7 +26,8 @@ def test_abstract_ui_catalog_uses_material_database_shader_chunks():
     }
     for record in catalog["records"]:
         assert len(record["pbr"]) == 16
-        assert len(record["phong"]) == 8
+        assert len(record["phong"]) == 16
+        assert record["phong"][8:16] == [0.0] * 8
         assert len(record["enamel"]) == 8
         assert len(record["texture_stack"]) == 16
         assert record["pbr"][3] >= 0.72

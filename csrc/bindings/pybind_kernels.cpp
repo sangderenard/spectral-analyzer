@@ -9620,15 +9620,15 @@ a (H, W, 4) uint8 numpy array suitable for pygame blit or GL texture upload.
         .def("set_phong_chunk",
             [](PyBaseRasterizer& self, py::array_t<float> data) {
                 auto info = data.request();
-                if (info.ndim != 2 || info.shape[1] != 8)
-                    throw std::runtime_error("set_phong_chunk: expected (N, 8) float32 array");
+                if (info.ndim != 2 || info.shape[1] != 16)
+                    throw std::runtime_error("set_phong_chunk: expected (N, 16) float32 array");
                 int n = (int)info.shape[0];
                 self.phong.assign(static_cast<const float*>(info.ptr),
-                                  static_cast<const float*>(info.ptr) + (size_t)n * 8);
+                                  static_cast<const float*>(info.ptr) + (size_t)n * 16);
                 br_set_phong_chunk(self.st, self.phong.data(), n);
             },
             py::arg("data"),
-            "Upload (N, 8) float32 Phong material records.")
+            "Upload (N, 16) float32 Phong material records.")
         .def("set_enamel_chunk",
             [](PyBaseRasterizer& self, py::array_t<float> data) {
                 auto info = data.request();

@@ -10,8 +10,8 @@
       "scalar_type": "float",
       "source_binding": 10,
       "source_lines": [
-        80,
-        80
+        88,
+        88
       ],
       "texture": {
         "format": "RED",
@@ -33,8 +33,8 @@
       "scalar_type": "float",
       "source_binding": 11,
       "source_lines": [
-        85,
-        85
+        95,
+        95
       ],
       "texture": {
         "format": "RED",
@@ -56,8 +56,8 @@
       "scalar_type": "float",
       "source_binding": 14,
       "source_lines": [
-        90,
-        90
+        100,
+        100
       ],
       "texture": {
         "format": "RED",
@@ -79,8 +79,8 @@
       "scalar_type": "float",
       "source_binding": 15,
       "source_lines": [
-        97,
-        97
+        107,
+        107
       ],
       "texture": {
         "format": "RED",
@@ -102,8 +102,8 @@
       "scalar_type": "float",
       "source_binding": 16,
       "source_lines": [
-        104,
-        104
+        114,
+        114
       ],
       "texture": {
         "format": "RED",
@@ -127,8 +127,8 @@
           "called from a fragment-bound function"
         ],
         "source_lines": [
-          110,
-          114
+          120,
+          124
         ],
         "stage": "fragment"
       },
@@ -138,112 +138,13 @@
           "called from a fragment-bound function"
         ],
         "source_lines": [
-          116,
-          121
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "mat_albedo",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          130,
-          130
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "mat_roughness",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          131,
+          126,
           131
         ],
         "stage": "fragment"
       },
       {
-        "function": "mat_metallic",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          132,
-          132
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "mat_trans",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          133,
-          133
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "mat_ior",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          134,
-          134
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "mat_opacity",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          135,
-          135
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "mat_emission",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          136,
-          136
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "ph_ambient",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          138,
-          138
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "ph_specstr",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          139,
-          139
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "ph_shininess",
+        "function": "mat_albedo",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -254,7 +155,7 @@
         "stage": "fragment"
       },
       {
-        "function": "ph_inner",
+        "function": "mat_roughness",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -265,7 +166,18 @@
         "stage": "fragment"
       },
       {
-        "function": "en_thick",
+        "function": "mat_metallic",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          142,
+          142
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "mat_trans",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -276,7 +188,7 @@
         "stage": "fragment"
       },
       {
-        "function": "en_ior",
+        "function": "mat_ior",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -287,7 +199,7 @@
         "stage": "fragment"
       },
       {
-        "function": "en_color",
+        "function": "mat_opacity",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -298,7 +210,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_emit_layer",
+        "function": "mat_emission",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -309,18 +221,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_color_layer",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          147,
-          147
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "tx_depth_layer",
+        "function": "ph_ambient",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -331,7 +232,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_remit_layer",
+        "function": "ph_specstr",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -342,7 +243,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_depth_scale_mm",
+        "function": "ph_shininess",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -353,7 +254,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_thickness_scale_mm",
+        "function": "ph_inner",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -364,7 +265,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_depth_bias_mm",
+        "function": "ph_mtl_ks",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -375,7 +276,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_thickness_bias_mm",
+        "function": "ph_has_mtl_ks",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -386,7 +287,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_emit_gain",
+        "function": "ph_mtl_ka",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -397,7 +298,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_color_blend",
+        "function": "ph_has_mtl_ka",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -408,18 +309,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_direct_lobe_power",
-        "reasons": [
-          "called from a fragment-bound function"
-        ],
-        "source_lines": [
-          156,
-          156
-        ],
-        "stage": "fragment"
-      },
-      {
-        "function": "tx_model_flags",
+        "function": "en_thick",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -430,7 +320,7 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_remit_gain",
+        "function": "en_ior",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -441,18 +331,29 @@
         "stage": "fragment"
       },
       {
-        "function": "tx_bulb_radius_mm",
+        "function": "en_color",
         "reasons": [
-          "unreachable helper; no dispatch is warranted"
+          "called from a fragment-bound function"
         ],
         "source_lines": [
           159,
           159
         ],
-        "stage": "inactive"
+        "stage": "fragment"
       },
       {
-        "function": "tx_translucence_gain",
+        "function": "tx_emit_layer",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          160,
+          160
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_color_layer",
         "reasons": [
           "called from a fragment-bound function"
         ],
@@ -463,13 +364,180 @@
         "stage": "fragment"
       },
       {
+        "function": "tx_depth_layer",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          162,
+          162
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_remit_layer",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          163,
+          163
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_depth_scale_mm",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          164,
+          164
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_thickness_scale_mm",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          165,
+          165
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_depth_bias_mm",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          166,
+          166
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_thickness_bias_mm",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          167,
+          167
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_emit_gain",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          168,
+          168
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_color_blend",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          169,
+          169
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_direct_lobe_power",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          170,
+          170
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_model_flags",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          171,
+          171
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_remit_gain",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          172,
+          172
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "tx_bulb_radius_mm",
+        "reasons": [
+          "unreachable helper; no dispatch is warranted"
+        ],
+        "source_lines": [
+          173,
+          173
+        ],
+        "stage": "inactive"
+      },
+      {
+        "function": "tx_translucence_gain",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          175,
+          175
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "response_words",
+        "reasons": [
+          "called from a fragment-bound function"
+        ],
+        "source_lines": [
+          264,
+          267
+        ],
+        "stage": "fragment"
+      },
+      {
+        "function": "evaluated_response",
+        "reasons": [
+          "reads interpolated stage input(s) vPosV",
+          "reads interpolated stage input(s) vResponseRecipient",
+          "uses stage builtin(s) gl_FragCoord"
+        ],
+        "source_lines": [
+          272,
+          319
+        ],
+        "stage": "fragment"
+      },
+      {
         "function": "schlick",
         "reasons": [
           "called from a fragment-bound function"
         ],
         "source_lines": [
-          221,
-          225
+          325,
+          329
         ],
         "stage": "fragment"
       },
@@ -479,8 +547,8 @@
           "called from a fragment-bound function"
         ],
         "source_lines": [
-          229,
-          236
+          333,
+          340
         ],
         "stage": "fragment"
       },
@@ -490,8 +558,8 @@
           "reads interpolated stage input(s) vPosObj"
         ],
         "source_lines": [
-          239,
-          258
+          343,
+          362
         ],
         "stage": "fragment"
       },
@@ -501,8 +569,8 @@
           "called from a fragment-bound function"
         ],
         "source_lines": [
-          264,
-          271
+          368,
+          393
         ],
         "stage": "fragment"
       },
@@ -510,20 +578,23 @@
         "function": "main",
         "reasons": [
           "accesses graphics output(s) FragColor",
+          "accesses graphics output(s) ResponseRecipientDepth",
           "reads interpolated stage input(s) vCullImmune",
           "reads interpolated stage input(s) vGroupId",
           "reads interpolated stage input(s) vMatId",
           "reads interpolated stage input(s) vNormV",
           "reads interpolated stage input(s) vPosObj",
           "reads interpolated stage input(s) vPosV",
+          "reads interpolated stage input(s) vResponseRecipient",
           "reads interpolated stage input(s) vUv",
           "uses fragment discard",
+          "uses stage builtin(s) gl_FragCoord",
           "uses stage builtin(s) gl_FrontFacing",
           "fragment graphics entry point"
         ],
         "source_lines": [
-          276,
-          541
+          398,
+          778
         ],
         "stage": "fragment"
       }
@@ -531,7 +602,7 @@
     "selected_graphics_backend": "webgl2-fragment"
   },
   "language": "webgl2-glsl-es",
-  "name": "base_material_fragment",
+  "name": "base_material",
   "project_ir": {
     "diagnostics": [],
     "functions": [
@@ -544,8 +615,8 @@
         "name": "planck_rel",
         "return_type": "float",
         "source_lines": [
-          110,
-          114
+          120,
+          124
         ]
       },
       {
@@ -558,8 +629,8 @@
         "name": "thermal_emission",
         "return_type": "vec3",
         "source_lines": [
-          116,
-          121
+          126,
+          131
         ]
       },
       {
@@ -568,8 +639,8 @@
         "name": "mat_albedo",
         "return_type": "vec3",
         "source_lines": [
-          130,
-          130
+          140,
+          140
         ]
       },
       {
@@ -578,8 +649,8 @@
         "name": "mat_roughness",
         "return_type": "float",
         "source_lines": [
-          131,
-          131
+          141,
+          141
         ]
       },
       {
@@ -588,94 +659,14 @@
         "name": "mat_metallic",
         "return_type": "float",
         "source_lines": [
-          132,
-          132
+          142,
+          142
         ]
       },
       {
         "calls": [],
         "direct_graphics_reasons": [],
         "name": "mat_trans",
-        "return_type": "float",
-        "source_lines": [
-          133,
-          133
-        ]
-      },
-      {
-        "calls": [],
-        "direct_graphics_reasons": [],
-        "name": "mat_ior",
-        "return_type": "float",
-        "source_lines": [
-          134,
-          134
-        ]
-      },
-      {
-        "calls": [],
-        "direct_graphics_reasons": [],
-        "name": "mat_opacity",
-        "return_type": "float",
-        "source_lines": [
-          135,
-          135
-        ]
-      },
-      {
-        "calls": [],
-        "direct_graphics_reasons": [],
-        "name": "mat_emission",
-        "return_type": "vec3",
-        "source_lines": [
-          136,
-          136
-        ]
-      },
-      {
-        "calls": [],
-        "direct_graphics_reasons": [],
-        "name": "ph_ambient",
-        "return_type": "float",
-        "source_lines": [
-          138,
-          138
-        ]
-      },
-      {
-        "calls": [],
-        "direct_graphics_reasons": [],
-        "name": "ph_specstr",
-        "return_type": "float",
-        "source_lines": [
-          139,
-          139
-        ]
-      },
-      {
-        "calls": [],
-        "direct_graphics_reasons": [],
-        "name": "ph_shininess",
-        "return_type": "float",
-        "source_lines": [
-          140,
-          140
-        ]
-      },
-      {
-        "calls": [],
-        "direct_graphics_reasons": [],
-        "name": "ph_inner",
-        "return_type": "vec3",
-        "source_lines": [
-          141,
-          141
-        ]
-      },
-      {
-        "calls": [],
-        "direct_graphics_reasons": [],
-        "name": "en_thick",
         "return_type": "float",
         "source_lines": [
           143,
@@ -685,7 +676,7 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "en_ior",
+        "name": "mat_ior",
         "return_type": "float",
         "source_lines": [
           144,
@@ -695,8 +686,8 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "en_color",
-        "return_type": "vec3",
+        "name": "mat_opacity",
+        "return_type": "float",
         "source_lines": [
           145,
           145
@@ -705,8 +696,8 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_emit_layer",
-        "return_type": "float",
+        "name": "mat_emission",
+        "return_type": "vec3",
         "source_lines": [
           146,
           146
@@ -715,17 +706,7 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_color_layer",
-        "return_type": "float",
-        "source_lines": [
-          147,
-          147
-        ]
-      },
-      {
-        "calls": [],
-        "direct_graphics_reasons": [],
-        "name": "tx_depth_layer",
+        "name": "ph_ambient",
         "return_type": "float",
         "source_lines": [
           148,
@@ -735,7 +716,7 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_remit_layer",
+        "name": "ph_specstr",
         "return_type": "float",
         "source_lines": [
           149,
@@ -745,7 +726,7 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_depth_scale_mm",
+        "name": "ph_shininess",
         "return_type": "float",
         "source_lines": [
           150,
@@ -755,8 +736,8 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_thickness_scale_mm",
-        "return_type": "float",
+        "name": "ph_inner",
+        "return_type": "vec3",
         "source_lines": [
           151,
           151
@@ -765,8 +746,8 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_depth_bias_mm",
-        "return_type": "float",
+        "name": "ph_mtl_ks",
+        "return_type": "vec3",
         "source_lines": [
           152,
           152
@@ -775,8 +756,8 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_thickness_bias_mm",
-        "return_type": "float",
+        "name": "ph_has_mtl_ks",
+        "return_type": "bool",
         "source_lines": [
           153,
           153
@@ -785,8 +766,8 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_emit_gain",
-        "return_type": "float",
+        "name": "ph_mtl_ka",
+        "return_type": "vec3",
         "source_lines": [
           154,
           154
@@ -795,8 +776,8 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_color_blend",
-        "return_type": "float",
+        "name": "ph_has_mtl_ka",
+        "return_type": "bool",
         "source_lines": [
           155,
           155
@@ -805,17 +786,7 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_direct_lobe_power",
-        "return_type": "float",
-        "source_lines": [
-          156,
-          156
-        ]
-      },
-      {
-        "calls": [],
-        "direct_graphics_reasons": [],
-        "name": "tx_model_flags",
+        "name": "en_thick",
         "return_type": "float",
         "source_lines": [
           157,
@@ -825,7 +796,7 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_remit_gain",
+        "name": "en_ior",
         "return_type": "float",
         "source_lines": [
           158,
@@ -835,8 +806,8 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_bulb_radius_mm",
-        "return_type": "float",
+        "name": "en_color",
+        "return_type": "vec3",
         "source_lines": [
           159,
           159
@@ -845,11 +816,189 @@
       {
         "calls": [],
         "direct_graphics_reasons": [],
-        "name": "tx_translucence_gain",
+        "name": "tx_emit_layer",
+        "return_type": "float",
+        "source_lines": [
+          160,
+          160
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_color_layer",
         "return_type": "float",
         "source_lines": [
           161,
           161
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_depth_layer",
+        "return_type": "float",
+        "source_lines": [
+          162,
+          162
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_remit_layer",
+        "return_type": "float",
+        "source_lines": [
+          163,
+          163
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_depth_scale_mm",
+        "return_type": "float",
+        "source_lines": [
+          164,
+          164
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_thickness_scale_mm",
+        "return_type": "float",
+        "source_lines": [
+          165,
+          165
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_depth_bias_mm",
+        "return_type": "float",
+        "source_lines": [
+          166,
+          166
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_thickness_bias_mm",
+        "return_type": "float",
+        "source_lines": [
+          167,
+          167
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_emit_gain",
+        "return_type": "float",
+        "source_lines": [
+          168,
+          168
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_color_blend",
+        "return_type": "float",
+        "source_lines": [
+          169,
+          169
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_direct_lobe_power",
+        "return_type": "float",
+        "source_lines": [
+          170,
+          170
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_model_flags",
+        "return_type": "float",
+        "source_lines": [
+          171,
+          171
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_remit_gain",
+        "return_type": "float",
+        "source_lines": [
+          172,
+          172
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_bulb_radius_mm",
+        "return_type": "float",
+        "source_lines": [
+          173,
+          173
+        ]
+      },
+      {
+        "calls": [],
+        "direct_graphics_reasons": [],
+        "name": "tx_translucence_gain",
+        "return_type": "float",
+        "source_lines": [
+          175,
+          175
+        ]
+      },
+      {
+        "calls": [
+          "texelFetch",
+          "textureSize"
+        ],
+        "direct_graphics_reasons": [],
+        "name": "response_words",
+        "return_type": "uvec4",
+        "source_lines": [
+          264,
+          267
+        ]
+      },
+      {
+        "calls": [
+          "any",
+          "dot",
+          "floatBitsToUint",
+          "floor",
+          "greaterThanEqual",
+          "lessThan",
+          "normalize",
+          "response_words",
+          "texelFetch",
+          "uintBitsToFloat"
+        ],
+        "direct_graphics_reasons": [
+          "reads interpolated stage input(s) vPosV",
+          "reads interpolated stage input(s) vResponseRecipient",
+          "uses stage builtin(s) gl_FragCoord"
+        ],
+        "name": "evaluated_response",
+        "return_type": "vec4",
+        "source_lines": [
+          272,
+          319
         ]
       },
       {
@@ -860,8 +1009,8 @@
         "name": "schlick",
         "return_type": "float",
         "source_lines": [
-          221,
-          225
+          325,
+          329
         ]
       },
       {
@@ -872,8 +1021,8 @@
         "name": "thin_film_fringe",
         "return_type": "vec3",
         "source_lines": [
-          229,
-          236
+          333,
+          340
         ]
       },
       {
@@ -888,8 +1037,8 @@
         "name": "light_shadow_visibility",
         "return_type": "float",
         "source_lines": [
-          239,
-          258
+          343,
+          362
         ]
       },
       {
@@ -904,19 +1053,25 @@
         "name": "pluck_display",
         "return_type": "vec3",
         "source_lines": [
-          264,
-          271
+          368,
+          393
         ]
       },
       {
         "calls": [
           "abs",
+          "all",
           "clamp",
+          "defined",
           "dot",
           "en_color",
           "en_ior",
           "en_thick",
+          "evaluated_response",
+          "floatBitsToUint",
+          "greaterThanEqual",
           "inversesqrt",
+          "lessThanEqual",
           "light_shadow_visibility",
           "mat_albedo",
           "mat_emission",
@@ -930,7 +1085,11 @@
           "mix",
           "normalize",
           "ph_ambient",
+          "ph_has_mtl_ka",
+          "ph_has_mtl_ks",
           "ph_inner",
+          "ph_mtl_ka",
+          "ph_mtl_ks",
           "ph_shininess",
           "ph_specstr",
           "pluck_display",
@@ -938,6 +1097,7 @@
           "schlick",
           "smoothstep",
           "step",
+          "texelFetch",
           "texture",
           "thermal_emission",
           "thin_film_fringe",
@@ -958,28 +1118,31 @@
         ],
         "direct_graphics_reasons": [
           "accesses graphics output(s) FragColor",
+          "accesses graphics output(s) ResponseRecipientDepth",
           "reads interpolated stage input(s) vCullImmune",
           "reads interpolated stage input(s) vGroupId",
           "reads interpolated stage input(s) vMatId",
           "reads interpolated stage input(s) vNormV",
           "reads interpolated stage input(s) vPosObj",
           "reads interpolated stage input(s) vPosV",
+          "reads interpolated stage input(s) vResponseRecipient",
           "reads interpolated stage input(s) vUv",
           "uses fragment discard",
+          "uses stage builtin(s) gl_FragCoord",
           "uses stage builtin(s) gl_FrontFacing"
         ],
         "name": "main",
         "return_type": "void",
         "source_lines": [
-          276,
-          541
+          398,
+          778
         ]
       }
     ],
-    "line_count": 542,
+    "line_count": 779,
     "schema": "turing.glsl-project-ir.v1",
-    "source_name": "base_material_fragment",
-    "source_sha256": "78397ec38607f0991026c9cd5878d9fb7aa751797c4e986acc35154b79642034",
+    "source_name": "base_material",
+    "source_sha256": "57cc6d7a9448f52c78dd278786f2e4d5cc0e8bc88a9bd3c56b438a05c0f98f57",
     "stage_hint": "fragment",
     "stage_inputs": [
       "vNormV",
@@ -989,10 +1152,12 @@
       "vGroupId",
       "vCullImmune",
       "vUv",
-      "vVelocityW"
+      "vVelocityW",
+      "vResponseRecipient"
     ],
     "stage_outputs": [
-      "FragColor"
+      "FragColor",
+      "ResponseRecipientDepth"
     ],
     "storage_buffers": [
       {
@@ -1005,8 +1170,8 @@
         "scalar_type": "float",
         "source_binding": 10,
         "source_lines": [
-          80,
-          80
+          88,
+          88
         ],
         "texture": {
           "format": "RED",
@@ -1028,8 +1193,8 @@
         "scalar_type": "float",
         "source_binding": 11,
         "source_lines": [
-          85,
-          85
+          95,
+          95
         ],
         "texture": {
           "format": "RED",
@@ -1051,8 +1216,8 @@
         "scalar_type": "float",
         "source_binding": 14,
         "source_lines": [
-          90,
-          90
+          100,
+          100
         ],
         "texture": {
           "format": "RED",
@@ -1074,8 +1239,8 @@
         "scalar_type": "float",
         "source_binding": 15,
         "source_lines": [
-          97,
-          97
+          107,
+          107
         ],
         "texture": {
           "format": "RED",
@@ -1097,8 +1262,8 @@
         "scalar_type": "float",
         "source_binding": 16,
         "source_lines": [
-          104,
-          104
+          114,
+          114
         ],
         "texture": {
           "format": "RED",
@@ -1140,7 +1305,24 @@
       "uEnableEmissionDirect",
       "uRenderPass",
       "uFieldVolume",
-      "uFieldGain"
+      "uFieldGain",
+      "uFieldUseTransform",
+      "uFieldFromView",
+      "uAmbientFloorGain",
+      "uLinearOutput",
+      "uFieldResolvedColor",
+      "uFieldResolvedVolume",
+      "uResponseRows",
+      "uResponseNearestRecipient",
+      "uResponseCount",
+      "uResponseQueryContext",
+      "uResponseDimensions",
+      "uResponseFromView",
+      "uResponseWorldFromView",
+      "uResponseStencil",
+      "uResponseBinCount",
+      "uFieldCategoryDisabled",
+      "uSecondaryPass"
     ]
   },
   "schema": "turing.webgl-project-shader.v1",

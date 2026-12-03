@@ -141,7 +141,7 @@ static void parallel_for(int n, F&& fn) {
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 static const int PBR_STRIDE   = 16;
-static const int PHONG_STRIDE =  8;
+static const int PHONG_STRIDE = 16;
 static const int ENAM_STRIDE  =  8;
 static const int TEXSTACK_STRIDE = 16;
 
@@ -179,6 +179,12 @@ static inline float    ph_specstr   (const float* ph, int id) { return ph[id*PHO
 static inline float    ph_shininess (const float* ph, int id) { return ph[id*PHONG_STRIDE+2]; }
 static inline Vector3f ph_inner     (const float* ph, int id)
     { const float* b = ph + id*PHONG_STRIDE+4; return {b[0],b[1],b[2]}; }
+static inline Vector3f ph_mtl_ks    (const float* ph, int id)
+    { const float* b = ph + id*PHONG_STRIDE+8; return {b[0],b[1],b[2]}; }
+static inline bool ph_has_mtl_ks    (const float* ph, int id) { return ph[id*PHONG_STRIDE+11] > 0.5f; }
+static inline Vector3f ph_mtl_ka    (const float* ph, int id)
+    { const float* b = ph + id*PHONG_STRIDE+12; return {b[0],b[1],b[2]}; }
+static inline bool ph_has_mtl_ka    (const float* ph, int id) { return ph[id*PHONG_STRIDE+15] > 0.5f; }
 
 // Enamel accessors
 static inline float    en_thick  (const float* en, int id) { return en[id*ENAM_STRIDE+0]; }
@@ -227,6 +233,10 @@ struct MaterialSample {
     float    spec_strength;
     float    shininess;
     Vector3f inner_color;
+    Vector3f mtl_ks;
+    bool     has_mtl_ks;
+    Vector3f mtl_ka;
+    bool     has_mtl_ka;
 
     float    enamel_thickness;
     float    enamel_ior;
@@ -303,6 +313,10 @@ static inline MaterialSample kernel_sample_material(
     m.spec_strength    = phong_data ? ph_specstr    (phong_data, mat_id) : 0.05f;
     m.shininess        = phong_data ? ph_shininess  (phong_data, mat_id) : 32.0f;
     m.inner_color      = phong_data ? ph_inner      (phong_data, mat_id) : m.albedo * 0.55f;
+    m.mtl_ks           = phong_data ? ph_mtl_ks     (phong_data, mat_id) : Vector3f::Zero();
+    m.has_mtl_ks       = phong_data && ph_has_mtl_ks(phong_data, mat_id);
+    m.mtl_ka           = phong_data ? ph_mtl_ka     (phong_data, mat_id) : Vector3f::Zero();
+    m.has_mtl_ka       = phong_data && ph_has_mtl_ka(phong_data, mat_id);
 
     m.enamel_thickness = enamel_data ? en_thick(enamel_data, mat_id) : 0.0f;
     m.enamel_ior       = enamel_data ? en_ior  (enamel_data, mat_id) : 1.52f;
@@ -402,7 +416,7 @@ static inline Vector3f kernel_shade_lights(
 
         // Phong specular: emitter colour modulated by Fresnel reflectance.
         if (enable_specular) {
-            col += Lcol.cwiseProduct(f.F) * (m.spec_strength * spec);
+            col += Lcol.cwiseProduct(m.has_mtl_ks ? m.mtl_ks : Vector3f(f.F * m.spec_strength)) * spec;
         }
 
         spec_color_acc    += Lcol * spec;
@@ -505,6 +519,7 @@ static Vector3f shade(
     if (profile_id == 3 && depth_s.scatter_mask > 0.001f) {
         m.shininess    *= std::max(0.0f, 1.0f - depth_s.scatter_mask * 0.88f);
         m.spec_strength *= std::max(0.0f, 1.0f - depth_s.scatter_mask * 0.70f);
+        m.mtl_ks *= std::max(0.0f, 1.0f - depth_s.scatter_mask * 0.70f);
     }
 
     GeomTerms g = kernel_geometry_terms(pos_v, norm_v, front_facing, m, sc);
@@ -593,11 +608,13 @@ struct PacketShadeOutput {
 
     float shininess = m0.shininess;
     float spec_strength = m0.spec_strength;
+    Vector3f mtl_ks = m0.mtl_ks;
     if (profile_id == 3) {
         const float scatter_max = in.scatter_mask.maxCoeff();
         if (scatter_max > 0.001f) {
             shininess *= std::max(0.0f, 1.0f - scatter_max * 0.88f);
             spec_strength *= std::max(0.0f, 1.0f - scatter_max * 0.70f);
+            mtl_ks *= std::max(0.0f, 1.0f - scatter_max * 0.70f);
         }
     }
 
@@ -680,10 +697,16 @@ struct PacketShadeOutput {
         col_z += base_z * Lcol_z * NdotL;
 
         if (enable_specular) {
-            const Array8f s = Array8f::Constant(spec_strength) * spec;
-            col_x += Lcol_x * Fx * s;
-            col_y += Lcol_y * Fy * s;
-            col_z += Lcol_z * Fz * s;
+            if (m0.has_mtl_ks) {
+                col_x += Lcol_x * Array8f::Constant(mtl_ks.x()) * spec;
+                col_y += Lcol_y * Array8f::Constant(mtl_ks.y()) * spec;
+                col_z += Lcol_z * Array8f::Constant(mtl_ks.z()) * spec;
+            } else {
+                const Array8f s = Array8f::Constant(spec_strength) * spec;
+                col_x += Lcol_x * Fx * s;
+                col_y += Lcol_y * Fy * s;
+                col_z += Lcol_z * Fz * s;
+            }
         }
 
         spec_col_x += Lcol_x * spec;

@@ -15,7 +15,7 @@
  *     [8..10] emission.rgb
  *     [11..15] reserved
  *
- *   PhongRecord    (binding=11 equivalent)  —  8 floats/material
+ *   PhongRecord    (binding=11 equivalent)  —  16 floats/material
  *     [0]     ambient
  *     [1]     spec_strength
  *     [2]     shininess

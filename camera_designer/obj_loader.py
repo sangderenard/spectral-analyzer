@@ -39,7 +39,7 @@ class ObjImportError(ValueError):
     in spirit (reject clearly, never guess past a point of ambiguity)."""
 
 
-def _parse_mtl(text: str) -> dict[str, list[float]]:
+def _parse_mtl(text: str, authored: dict[str, dict[str, object]] | None = None) -> dict[str, list[float]]:
     """Return {material_name: PBR16 row} for every ``newmtl`` block found."""
     materials: dict[str, list[float]] = {}
     name: str | None = None
@@ -55,10 +55,20 @@ def _parse_mtl(text: str) -> dict[str, list[float]]:
                 materials[name] = row  # type: ignore[assignment]
             name = " ".join(parts[1:]) or f"material_{len(materials)}"
             row = list(_DEFAULT_PBR_ROW)
+            if authored is not None:
+                authored[name] = {}
             continue
         if row is None:
             continue  # stray directive before the first newmtl
         try:
+            if authored is not None and key in ("ka", "kd", "ks", "ke") and len(parts) >= 4:
+                values = [float(parts[1]), float(parts[2]), float(parts[3])]
+                if all(np.isfinite(values)):
+                    authored[name][key] = values
+            elif authored is not None and key in ("ns", "ni", "d", "tr", "illum") and len(parts) >= 2:
+                value = float(parts[1])
+                if np.isfinite(value):
+                    authored[name][key] = value
             if key == "kd" and len(parts) >= 4:
                 row[0:3] = [float(parts[1]), float(parts[2]), float(parts[3])]
             elif key == "ke" and len(parts) >= 4:
@@ -101,7 +111,7 @@ def _resolve_face_index(token: str, count: int) -> int:
 
 
 def load_obj(obj_source: str | bytes | Path, mtl_source: str | bytes | Path | None = None,
-            *, default_material: str = "obj_import_default") -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[str, ...]]:
+            *, default_material: str = "obj_import_default", with_mtl_terms: bool = False):
     """Parse OBJ (+ optional MTL) text into Studio-compatible mesh arrays.
 
     Returns ``(vertices, material_ids, pbr, material_names)`` where
@@ -111,6 +121,9 @@ def load_obj(obj_source: str | bytes | Path, mtl_source: str | bytes | Path | No
     before ``scale_m``/``object_center_m`` places it in the real scene),
     ``material_ids`` is ``(N,)`` int32, ``pbr`` is ``(M, 16)`` float32, and
     ``material_names`` gives the row order for diagnostics.
+    With ``with_mtl_terms=True``, a fifth tuple supplies the exact authored
+    numeric MTL terms in the same material order, without changing PBR16's
+    packed spectral fields or the four-value legacy result.
     """
     def _text(source) -> str | None:
         if source is None:
@@ -127,8 +140,9 @@ def load_obj(obj_source: str | bytes | Path, mtl_source: str | bytes | Path | No
     mtl_text = _text(mtl_source)
 
     materials: dict[str, list[float]] = {}
+    authored: dict[str, dict[str, object]] = {}
     if mtl_text is not None:
-        materials = _parse_mtl(mtl_text)
+        materials = _parse_mtl(mtl_text, authored if with_mtl_terms else None)
 
     positions: list[tuple[float, float, float]] = []
     faces: list[tuple[list[int], str]] = []  # (vertex indices, material name)
@@ -198,4 +212,7 @@ def load_obj(obj_source: str | bytes | Path, mtl_source: str | bytes | Path | No
         tri_vertices[i] = recentered[idx]
         material_ids[i] = name_to_id[name]
 
-    return tri_vertices, material_ids, pbr, tuple(used_names)
+    result = (tri_vertices, material_ids, pbr, tuple(used_names))
+    if with_mtl_terms:
+        return (*result, tuple(authored.get(name, {}).copy() for name in used_names))
+    return result

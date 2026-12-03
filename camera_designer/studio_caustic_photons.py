@@ -76,9 +76,11 @@ void studio_caustic_visit(vec3 p,vec3 n,vec3 wo,Tri t,bool pbr,out float l[8]){
             if(dot(pn,n)<0.8)continue;
             vec3 wi=vec3(uintBitsToFloat(studio_caustic[b+6u]),uintBitsToFloat(studio_caustic[b+7u]),uintBitsToFloat(studio_caustic[b+8u]));
             if(dot(wi,n)<=0.0)continue;
-            int band=studio_band_index(uintBitsToFloat(studio_caustic[b+9u]));
+            float frequency=uintBitsToFloat(studio_caustic[b+9u]);
+            int band=studio_band_index(frequency);
             if(band<0||band>=8)continue;
-            float flux=uintBitsToFloat(studio_caustic[b+10u])/area;
+            // Photon counting on the sensor the dichroics send it to (DichroicPrismBack).
+            float flux=uintBitsToFloat(studio_caustic[b+10u])*studio_band_photon_weight(frequency)/area;
             if(pbr){float pdf;flux*=studio_pbr_eval(t,wo,wi,n,studio_band_frequency(band),pdf);}
             l[band]+=flux;
         }

@@ -8,7 +8,10 @@ not measured absorption spectra or a colorimetric profile.
 
 import numpy as np
 
-FIXED3_WAVELENGTHS_NM = (650.0, 550.0, 450.0)
+from camera_software.sensor_back import DichroicPrismBack
+
+# The dichroic prism back's sensor lines (red, green, blue).
+FIXED3_WAVELENGTHS_NM = DichroicPrismBack.LINE_NM
 
 
 def uses_fixed3_transport(film):
@@ -80,19 +83,7 @@ def fixed3_nee_records(source_records):
 
 FIXED3_SPECTRAL_GLSL = r"""
 uniform int uFixed3Transport;
-
-float studio_band_frequency(int i) {
-    return 2.998e17 / ((i == 0) ? 650.0 : ((i == 1) ? 550.0 : 450.0));
-}
-
-// The fixed:3 band whose bin holds a frequency: the bins named sources integrate
-// their power over (studio_named_emitters.transport_band_power: 380-500, 500-600,
-// 600-750 nm, edges at the band-centre midpoints). Band centres map to their own
-// band; a continuous photon sampled inside a bin is counted in that bin.
-int studio_band_index(float frequency) {
-    float nm = 2.99792458e17 / max(frequency, 1.0);
-    return nm >= 600.0 ? 0 : (nm >= 500.0 ? 1 : 2);
-}
+""" + DichroicPrismBack.glsl() + r"""
 
 // The existing forward-material RGB spectral approximation, shared verbatim
 // with the camera.  Film response and display swatches cannot change it.

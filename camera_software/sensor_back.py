@@ -109,6 +109,7 @@ __all__ = [
     "RawHandoffHook",
     # Main class
     "SensorBack",
+    "DichroicPrismBack",
 ]
 
 
@@ -1246,4 +1247,165 @@ class SensorBack(FlatBack):
 
     def __repr__(self) -> str:
         return (f"SensorBack(res={self.res_w}x{self.res_h}, "
+                f"profile={self._profile!r}, hooks={len(self._hooks)})")
+
+
+# ---------------------------------------------------------------------------
+# DichroicPrismBack — three-sensor photon-counting back
+# ---------------------------------------------------------------------------
+
+PLANCK_H_J_S = 6.62607015e-34       # SI exact
+LIGHT_SPEED_M_S = 299792458.0       # SI exact
+
+
+class _DichroicPhotonCountHook(RawHandoffHook):
+    """Channel power (W, in each channel's line-equivalent units) → photon rate (1/s).
+
+    N_k = P_k · λ_k / (h c).  The transport deposits every arrival as
+    E · λ / λ_k (``DichroicPrismBack.line_equivalent_weight``), so this gives
+    the exact count of the photons the prism sent to sensor k.
+    """
+
+    def __init__(self, back: "DichroicPrismBack") -> None:
+        super().__init__(HookStage.RAW_RECEIVED, priority=10, name="dichroic_photon_count")
+        self._back = back
+
+    def __call__(self, ctx: RawHandoffContext) -> None:
+        raw = np.asarray(ctx.raw_image, np.float64)
+        if raw.ndim < 3 or raw.shape[-1] < 3:
+            raise ValueError("a dichroic prism back reads three sensor channels (H, W, >=3)")
+        ctx.raw_image = self._back.photons(raw[..., :3], np.asarray(self._back.LINE_NM))
+
+
+class DichroicPrismBack(SensorBack):
+    """Three-sensor dichroic prism back with photon-counting monochrome sensors.
+
+    The Philips three-channel prism of broadcast 3-CCD / 3-MOS cameras: a UV cut
+    (380 nm) and an IR hot mirror (750 nm) bound the passband; the first prism
+    face's dichroic reflects < 500 nm to the blue sensor, the second reflects
+    > 600 nm to the red sensor, and 500-600 nm passes straight to the green
+    sensor.  The partition is lossless and disjoint: every photon inside the
+    passband reaches exactly one sensor, and each sensor counts photons.  No
+    colour filter array, no film activation curve.
+
+    This back is the meaning of Studio's fixed:3 transport.  The transport
+    carries each channel at its line (650 / 550 / 450 nm); a source's power is
+    integrated over the sensor's own wavelength range
+    (``studio_named_emitters.transport_band_edges``); and an arrival at any
+    wavelength is counted on the sensor the dichroics send it to
+    (``glsl()``: ``studio_band_index``), deposited in that sensor's
+    line-equivalent energy E · λ / λ_k so that ``photons()`` at the line
+    recovers the exact count.  An arrival at a line has weight 1.
+
+    Channel order is the transport's: 0 red, 1 green, 2 blue.
+    """
+
+    CHANNELS        : Tuple[str, str, str]   = ("red", "green", "blue")
+    LINE_NM         : Tuple[float, float, float] = (650.0, 550.0, 450.0)
+    # Dichroic cut-ons: red sensor >= 600 nm, green 500-600 nm, blue < 500 nm.
+    DICHROIC_NM     : Tuple[float, float]    = (600.0, 500.0)
+    # UV cut and IR hot mirror: the passband the three sensors share.
+    PASSBAND_NM     : Tuple[float, float]    = (380.0, 750.0)
+
+    @classmethod
+    def default_profile(cls,
+                        exposure_time_s: float = 0.010) -> SensorBackProfile:
+        """Three identical monochrome photon-counting sensors behind the prism."""
+        chip = SensorChipSpec(cfa_layout="MONO", apply_cfa_weights=False)
+        return SensorBackProfile(BackGeometrySpec(), chip, None, None,
+                                 exposure_time_s=exposure_time_s,
+                                 label="dichroic_prism_3mono")
+
+    def __init__(self,
+                 profile: Optional[SensorBackProfile] = None,
+                 res_w: int = 64,
+                 res_h: int = 64,
+                 n_channels: int = 3) -> None:
+        super().__init__(profile or self.default_profile(), res_w=res_w, res_h=res_h,
+                         n_channels=n_channels)
+        self.register_hook(_DichroicPhotonCountHook(self))
+
+    @classmethod
+    def from_profile(cls,
+                     profile: Optional[SensorBackProfile] = None,
+                     res: int = 64,
+                     *,
+                     res_w: Optional[int] = None,
+                     res_h: Optional[int] = None) -> "DichroicPrismBack":
+        """The prism back with its profile's develop/readout hooks."""
+        return super().from_profile(profile or cls.default_profile(), res,
+                                    res_w=res_w, res_h=res_h)
+
+    # ── The prism ────────────────────────────────────────────────────────────
+
+    @classmethod
+    def sensor_of(cls, wavelength_nm) -> np.ndarray:
+        """Sensor index (0 red, 1 green, 2 blue) each wavelength reaches; -1 outside the passband."""
+        nm = np.asarray(wavelength_nm, np.float64)
+        red, blue = cls.DICHROIC_NM
+        lo, hi = cls.PASSBAND_NM
+        index = np.where(nm >= red, 0, np.where(nm >= blue, 1, 2))
+        return np.where((nm >= lo) & (nm <= hi), index, -1)
+
+    @classmethod
+    def sensor_range_nm(cls, channel: int) -> Tuple[float, float]:
+        """The wavelength range the dichroics send to one sensor."""
+        lo, hi = cls.PASSBAND_NM
+        red, blue = cls.DICHROIC_NM
+        return ((red, hi), (blue, red), (lo, blue))[int(channel)]
+
+    @classmethod
+    def transport_edges(cls) -> Tuple[np.ndarray, np.ndarray]:
+        """(order, edges_nm) in ``transport_band_edges`` form for the 650/550/450 grid:
+        bin k spans edges[k]..edges[k+1] and is channel order[k]."""
+        order = np.argsort(np.asarray(cls.LINE_NM))
+        edges = np.r_[cls.PASSBAND_NM[0], sorted(cls.DICHROIC_NM), cls.PASSBAND_NM[1]].astype(np.float64)
+        return order, edges
+
+    @staticmethod
+    def photons(energy_j, wavelength_nm) -> np.ndarray:
+        """Photon number of energy E at wavelength λ: N = E · λ / (h c)."""
+        return (np.asarray(energy_j, np.float64) * np.asarray(wavelength_nm, np.float64) * 1e-9
+                / (PLANCK_H_J_S * LIGHT_SPEED_M_S))
+
+    @classmethod
+    def line_equivalent_weight(cls, wavelength_nm) -> np.ndarray:
+        """Deposit weight λ / λ_k of an arrival on its sensor k (0 outside the passband)."""
+        nm = np.asarray(wavelength_nm, np.float64)
+        k = cls.sensor_of(nm)
+        line = np.asarray(cls.LINE_NM)[np.maximum(k, 0)]
+        return np.where(k >= 0, nm / line, 0.0)
+
+    @classmethod
+    def glsl(cls) -> str:
+        """The prism in the Studio shaders: line frequency, sensor index, photon weight."""
+        r, g, b = (f"{v:.1f}" for v in cls.LINE_NM)
+        red, blue = (f"{v:.1f}" for v in cls.DICHROIC_NM)
+        lo, hi = (f"{v:.1f}" for v in cls.PASSBAND_NM)
+        return f"""
+float studio_band_frequency(int i) {{
+    return 2.998e17 / ((i == 0) ? {r} : ((i == 1) ? {g} : {b}));
+}}
+
+// Dichroic prism back (camera_software.sensor_back.DichroicPrismBack): the sensor
+// a photon of this frequency reaches.  Red >= {red} nm, green {blue}-{red} nm,
+// blue < {blue} nm.  A band centre reaches its own sensor.
+int studio_band_index(float frequency) {{
+    float nm = 2.99792458e17 / max(frequency, 1.0);
+    return nm >= {red} ? 0 : (nm >= {blue} ? 1 : 2);
+}}
+
+// Photon counting: an arrival is deposited on its sensor as E * nm / line_nm,
+// so the sensor's count N = deposit * line_nm / (h c) is exact.  1 at a line;
+// 0 outside the UV cut ({lo} nm) and IR hot mirror ({hi} nm).
+float studio_band_photon_weight(float frequency) {{
+    float nm = 2.99792458e17 / max(frequency, 1.0);
+    if (nm < {lo} || nm > {hi}) return 0.0;
+    int i = studio_band_index(frequency);
+    return nm / ((i == 0) ? {r} : ((i == 1) ? {g} : {b}));
+}}
+"""
+
+    def __repr__(self) -> str:
+        return (f"DichroicPrismBack(res={self.res_w}x{self.res_h}, "
                 f"profile={self._profile!r}, hooks={len(self._hooks)})")

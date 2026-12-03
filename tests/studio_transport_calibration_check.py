@@ -1,12 +1,14 @@
 """Render the closed-form transport calibrations and report each as soon as it finishes.
 
 usage: python tests/studio_transport_calibration_check.py [--calibrations furnace,reciprocity,...]
-           [--engine studio-glsl] [--seeds 1,2] [--out DIR]
+           [--engine studio-glsl] [--seeds 1,2] [--out DIR] [--tier preview|check|reference]
 
 Calibrations (camera_software/calibration_modes.py, routine "transport-orders"): mirror, glass,
 furnace, reciprocity, superposition, prism, prism_bk7, prism_line, newton, convergence.  Every scene is a transport-parity work
 order (camera_designer.studio_transport_parity); products are cached in --out by order hash.
-Each calibration prints one line per measurement and writes <out>/<calibration>.png and .json.
+Each calibration prints one line per measurement (verdict PASS / PASS-TOL / INCONCLUSIVE / FAIL /
+INFO), the scenes' render seconds, and writes <out>/<calibration>.png and .json.  What makes an
+image good enough is STUDIO_CALIBRATION_IMAGE_STANDARD.md (repository root).
 """
 import argparse
 import json
@@ -21,10 +23,19 @@ from camera_designer import studio_transport_parity as tp
 ORDER = ("furnace", "reciprocity", "superposition", "mirror", "glass", "prism", "prism_bk7", "prism_line", "newton", "convergence")
 
 
-def render(names, engine, seeds, out, spp=None):
+# Detail tiers (STUDIO_CALIBRATION_IMAGE_STANDARD.md): samples per pixel as a multiple of the
+# scene's authored count.
+TIERS = {"preview": 1 / 16, "check": 1, "reference": 4}
+
+
+def render(names, engine, seeds, out, spp=None, tier="check"):
     packets, images = {}, {}
     for name in names:
-        cfg, payload, geometry = scenes.build(name, **({} if spp is None else {"samples_per_output_pixel": spp}))
+        if spp is None and TIERS[tier] != 1:
+            authored = scenes.build(name)[0]["samples_per_output_pixel"]
+            cfg, payload, geometry = scenes.build(name, samples_per_output_pixel=max(1, round(authored * TIERS[tier])))
+        else:
+            cfg, payload, geometry = scenes.build(name, **({} if spp is None else {"samples_per_output_pixel": spp}))
         packets[name] = scene = tp.scene_packet(cfg, payload, geometry)
         products = []
         for order in tp.split(scene, engine, [1] if engine == "studio-glsl" else seeds):
@@ -32,16 +43,28 @@ def render(names, engine, seeds, out, spp=None):
             if not path.exists():
                 path.write_text(json.dumps(tp.run_order(order)))
             products.append(json.loads(path.read_text()))
-        images[name] = tp.read_product(tp.merge(products))["image"]
+        merged = tp.read_product(tp.merge(products))
+        images[name] = merged["image"]
+        SECONDS[name] = float(merged["meta"]["seconds"])
     return packets, images
 
 
-def report(key, rows, out):
+SECONDS = {}   # render seconds per scene (cached products keep their original render time)
+
+
+def report(key, rows, out, names=(), tier="check"):
     for row in rows:
-        mark = {True: "PASS", False: "FAIL", None: "INFO"}[row["passed"]]
+        mark = row.get("verdict") or {True: "PASS", False: "FAIL", None: "INFO"}[row["passed"]]
+        if tier == "preview":
+            mark = f"preview {mark.lower()}"   # a preview image is never good enough for a verdict
+        more = f" (needs x{row['samples_factor']:.1f} samples)" if mark == "INCONCLUSIVE" and row.get("samples_factor") else ""
         print(f"[{key}] {mark} {row['name']}: measured {row['measured']} expected {row['expected']} "
-              f"se {row['se']}", flush=True)
-    (out / f"{key}.json").write_text(json.dumps(rows, indent=1))
+              f"se {row['se']}{more}", flush=True)
+    seconds = {n: SECONDS[n] for n in names if n in SECONDS}
+    if seconds:
+        print(f"[{key}] render seconds: " + ", ".join(f"{n} {t:.0f}" for n, t in seconds.items()), flush=True)
+    name = f"{key}.json" if tier == "check" else f"{key}.{tier}.json"
+    (out / name).write_text(json.dumps({"tier": tier, "rows": rows, "render_seconds": seconds}, indent=1))
 
 
 def main():
@@ -50,6 +73,9 @@ def main():
     ap.add_argument("--engine", default="studio-glsl")
     ap.add_argument("--seeds", default="1,2")
     ap.add_argument("--out", default="exposures/transport_calibrations")
+    ap.add_argument("--tier", choices=tuple(TIERS), default="check",
+                    help="STUDIO_CALIBRATION_IMAGE_STANDARD.md: preview (wiring, verdicts not "
+                         "recorded), check (the scenes' authored samples), reference (4x check)")
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     seeds = [int(s) for s in a.seeds.split(",")]
@@ -61,9 +87,10 @@ def main():
                     pk[spp], by[spp] = render(("mirror", "virtual", "direct"), a.engine, seeds, out, spp)
                 rows = cal.check_convergence(by, pk, a.engine)
                 cal.picture([by[s]["mirror"] for s in sorted(by)], out / f"{key}.png")
+                names = ()
             else:
                 names, check = cal.CALIBRATIONS[key]
-                packets, images = render(names, a.engine, seeds, out)
+                packets, images = render(names, a.engine, seeds, out, tier=a.tier)
                 if key == "glass":
                     ref = out / "glass_reference.npz"
                     if not ref.exists():
@@ -73,7 +100,7 @@ def main():
                 else:
                     rows = check(images, packets, a.engine)
                 cal.picture([images[n] for n in names], out / f"{key}.png")
-            report(key, rows, out)
+            report(key, rows, out, names, a.tier)
         except tp.UnsupportedOrder as reason:
             print(f"[{key}] UNSUPPORTED on {a.engine}: {reason}", flush=True)
 

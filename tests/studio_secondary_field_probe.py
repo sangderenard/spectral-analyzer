@@ -163,6 +163,11 @@ void main() {
         # exercise only the surviving direct fallback in the release gate.
         if "--legacy-fields" not in sys.argv:
             equal(draw(program=3,lights=True,replace=True,mask=2,gain=0),[*(albedo+f0),1])
+            resolve=gl.glGenTextures(1);gl.glActiveTexture(gl.GL_TEXTURE14);gl.glBindTexture(gl.GL_TEXTURE_2D,resolve)
+            gl.glTexImage2D(gl.GL_TEXTURE_2D,0,gl.GL_RGBA32F,1,1,0,gl.GL_RGBA,gl.GL_FLOAT,
+                            np.array([.4,1,2,.7],np.float32))
+            equal(draw(pass_id=3,linear=False),[display(.4),display(1),display(2),.7])
+            equal(draw(pass_id=3,linear=True),[.4,1,2,.7])
             print(json.dumps({"status":"PASS","gpu":gl.glGetString(gl.GL_RENDERER).decode(),
                               "checks":checks,"legacy_bit_identical":True,
                               "current_response_fallback":True}))
@@ -262,7 +267,7 @@ void main() {
         # The resolve uses the canonical display function, not additive display RGB.
         resolve=gl.glGenTextures(1);gl.glActiveTexture(gl.GL_TEXTURE14);gl.glBindTexture(gl.GL_TEXTURE_2D,resolve)
         gl.glTexImage2D(gl.GL_TEXTURE_2D,0,gl.GL_RGBA32F,1,1,0,gl.GL_RGBA,gl.GL_FLOAT,np.array([.4,1,2,.7],np.float32))
-        equal(draw(pass_id=3),[display(.4),display(1),display(2),.7])
+        equal(draw(pass_id=3,linear=False),[display(.4),display(1),display(2),.7])
         print(json.dumps({"status":"PASS","gpu":gl.glGetString(gl.GL_RENDERER).decode(),"checks":checks,"legacy_bit_identical":True,"transparent_layers":2}))
     finally:
         pygame.display.quit()

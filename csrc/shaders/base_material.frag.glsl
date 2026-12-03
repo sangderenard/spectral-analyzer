@@ -400,7 +400,7 @@ void main() {
     if (uSecondaryPass == 3) {
         vec4 linear_color = texelFetch(uFieldResolvedColor, ivec2(gl_FragCoord.xy), 0);
         linear_color.rgb += texelFetch(uFieldResolvedVolume, ivec2(gl_FragCoord.xy), 0).rgb;
-        FragColor = vec4(pluck_display(linear_color.rgb), linear_color.a);
+        FragColor = uLinearOutput ? linear_color : vec4(pluck_display(linear_color.rgb), linear_color.a);
         return;
     }
 #endif

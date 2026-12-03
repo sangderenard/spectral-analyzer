@@ -58,7 +58,7 @@ float turing_ssbo_load_thermal_k(int index) {
  * structures in material_db.py exactly:
  *
  *   PBRBaseRecord   binding=10  16 floats/material
- *   PhongRecord     binding=11   8 floats/material
+ *   PhongRecord     binding=11   16 floats/material
  *   EnamelRecord    binding=14   8 floats/material
  *
  * Per-material YAML properties consumed here
@@ -111,6 +111,14 @@ float turing_ssbo_load_thermal_k(int index) {
  * Light leaving the body this way is composited additively over what is behind
  * (alpha is raised just enough to carry it), not scaled by the surface's alpha.
  *
+ * PLUCK_PREMULTIPLIED_GLASS is a Studio opt-in on the transmission variant.
+ * It requires ONE, ONE_MINUS_SRC_ALPHA blending: reflected/transmitted light
+ * is already weighted before display conversion, so alpha must not multiply
+ * Fresnel a second time. Clear glass keeps its Fresnel signal at opacity=0;
+ * opacity instead adds the same reflection mixture as the ray material.
+ * This is an RGB, straight-through preview, not traced refraction, spectral
+ * absorption, or nested-medium transport. Non-transmissive lighting is kept.
+ *
  * There is no global scene tint or hardcoded sun. The material's bounded
  * Phong ambient term is treated as an authored indirect-light floor so shadow
  * structure remains legible; all direct illumination comes from host emitters.
@@ -129,9 +137,11 @@ float turing_ssbo_load_thermal_k(int index) {
 // [11..15] reserved
 // project IR lowered std430 binding 10 (PBRChunk.pbr) to turing_ssbo_pbr
 
-// PhongRecord  (8 floats)
+// PhongRecord  (16 floats)
 // [0] ambient  [1] spec_strength  [2] shininess  [3] _reserved
 // [4..6] inner_color.rgb  [7] _pad
+// [8..10] authored MTL Ks.rgb  [11] Ks present
+// [12..14] authored MTL Ka.rgb [15] Ka present
 // project IR lowered std430 binding 11 (PhongChunk.phong) to turing_ssbo_phong
 
 // EnamelRecord  (8 floats)
@@ -173,7 +183,7 @@ vec3 thermal_emission(float t_k) {
 /* ── Accessors ────────────────────────────────────────────────────────────── */
 
 #define PBR_STRIDE    16
-#define PHONG_STRIDE   8
+#define PHONG_STRIDE   16
 #define ENAM_STRIDE    8
 #define TEXSTACK_STRIDE 16
 
@@ -189,6 +199,10 @@ float ph_ambient  (int id) { return turing_ssbo_load_phong(int(id*PHONG_STRIDE+0
 float ph_specstr  (int id) { return turing_ssbo_load_phong(int(id*PHONG_STRIDE+1)); }
 float ph_shininess(int id) { return turing_ssbo_load_phong(int(id*PHONG_STRIDE+2)); }
 vec3  ph_inner    (int id) { int b=id*PHONG_STRIDE+4; return vec3(turing_ssbo_load_phong(int(b)),turing_ssbo_load_phong(int(b+1)),turing_ssbo_load_phong(int(b+2))); }
+vec3  ph_mtl_ks   (int id) { int b=id*PHONG_STRIDE+8; return vec3(turing_ssbo_load_phong(int(b)),turing_ssbo_load_phong(int(b+1)),turing_ssbo_load_phong(int(b+2))); }
+bool  ph_has_mtl_ks(int id) { return turing_ssbo_load_phong(int(id*PHONG_STRIDE+11)) > 0.5; }
+vec3  ph_mtl_ka   (int id) { int b=id*PHONG_STRIDE+12; return vec3(turing_ssbo_load_phong(int(b)),turing_ssbo_load_phong(int(b+1)),turing_ssbo_load_phong(int(b+2))); }
+bool  ph_has_mtl_ka(int id) { return turing_ssbo_load_phong(int(id*PHONG_STRIDE+15)) > 0.5; }
 
 float en_thick (int id) { return turing_ssbo_load_enamel(int(id*ENAM_STRIDE+0)); }
 float en_ior   (int id) { return turing_ssbo_load_enamel(int(id*ENAM_STRIDE+1)); }
@@ -221,7 +235,12 @@ flat in int  vCullImmune;
 in  vec2     vUv;
 in  vec3     vVelocityW;   // world-space surface velocity (m/s) for optical effects
 
+#ifdef PLUCK_SECONDARY_FIELD
+layout(location = 0) out vec4 FragColor;
+layout(location = 1) out uvec2 ResponseRecipientDepth;
+#else
 out vec4 FragColor;
+#endif
 
 // Multi-light array — every light is a real emitter.
 #define MAX_LIGHTS 100
@@ -264,6 +283,91 @@ uniform bool uEnableEmissionDirect;
 uniform int  uRenderPass;  // 0=all, 1=opaque-only (alpha>=0.85), 2=transparent-only
 uniform sampler3D uFieldVolume;
 uniform float uFieldGain;
+// Optional affine view-space to normalized field coordinates. Legacy hosts
+// leave this disabled and retain their existing vPosObj sampling contract.
+uniform bool uFieldUseTransform;
+uniform mat4 uFieldFromView;
+// Scales the authored Phong-ambient indirect-light floor (ph_ambient,
+// clamped to 0.12 above). 1.0 preserves the existing baseline everywhere
+// this shader is used; consumers that want pure-emitter lighting (no
+// invisible indirect floor at all) set this to 0.0 per frame.
+uniform float uAmbientFloorGain;
+// Opt-in scene-linear premultiplied output. A host must resolve exposure/ACES/
+// sRGB exactly once after all layers; false preserves the legacy display path.
+uniform bool uLinearOutput;
+#ifdef PLUCK_SECONDARY_FIELD
+flat in uint vResponseRecipient;
+uniform sampler2D uFieldResolvedColor;
+uniform sampler2D uFieldResolvedVolume;
+uniform usampler2D uResponseRows;
+uniform usampler2D uResponseNearestRecipient;
+uniform int uResponseCount;
+uniform int uResponseQueryContext;
+uniform ivec3 uResponseDimensions;
+uniform mat4 uResponseFromView;
+uniform mat3 uResponseWorldFromView;
+uniform vec3 uResponseStencil[12];
+uniform int uResponseBinCount;
+uniform bool uFieldCategoryDisabled;
+uniform int uSecondaryPass; // 0=body scattering, 1=reflection, 2=transparent layers, 3=resolve
+
+uvec4 response_words(int texel) {
+    int width = textureSize(uResponseRows, 0).x;
+    return texelFetch(uResponseRows, ivec2(texel % width, texel / width), 0);
+}
+
+// Lexicographic lookup of COPIED recipient/cell/bin/context/component keys.
+// Direction is the camera query propagation toward the scene, not forward
+// packet propagation or a reconstructed light. No material factors enter here.
+vec4 evaluated_response(int component) {
+    if (uFieldCategoryDisabled || vResponseRecipient == 0u ||
+        uResponseQueryContext < 0 || uResponseCount <= 0) return vec4(0.0);
+    if (component != 0) {
+        // These are complete FIRST-recipient downstream camera responses.
+        // A cached farther surface cannot consume one through a nearer layer.
+        // Both fields were copied from this shader's actual nearest fragment.
+        uvec2 nearest = texelFetch(uResponseNearestRecipient, ivec2(gl_FragCoord.xy), 0).rg;
+        if (nearest.x != vResponseRecipient || nearest.y != floatBitsToUint(gl_FragCoord.z))
+            return vec4(0.0);
+    }
+    vec3 coordinate = (uResponseFromView * vec4(vPosV, 1.0)).xyz;
+    if (any(lessThan(coordinate, vec3(0.0))) ||
+        any(greaterThanEqual(coordinate, vec3(1.0)))) return vec4(0.0);
+    uvec3 cell = uvec3(floor(coordinate * vec3(uResponseDimensions)));
+    vec3 direction = normalize(uResponseWorldFromView * vPosV);
+    int bin = 0; float greatest = -2.0;
+    for (int j = 0; j < 12; ++j) {
+        if (j >= uResponseBinCount) break;
+        float score = dot(uResponseStencil[j], direction);
+        if (score > greatest) { greatest = score; bin = j; }
+    }
+    uvec4 key0 = uvec4(vResponseRecipient, cell);
+    uvec3 key1 = uvec3(uint(bin), uint(uResponseQueryContext), uint(component));
+    int lo = 0, hi = uResponseCount;
+    for (int step = 0; step < 32; ++step) {
+        if (lo >= hi) break;
+        int mid = lo + (hi - lo) / 2;
+        uvec4 a = response_words(mid * 3), b = response_words(mid * 3 + 1);
+        int order = 0;
+        for (int j = 0; j < 4; ++j) {
+            if (order == 0 && a[j] != key0[j]) order = a[j] < key0[j] ? -1 : 1;
+        }
+        for (int j = 0; j < 3; ++j) {
+            if (order == 0 && b[j] != key1[j]) order = b[j] < key1[j] ? -1 : 1;
+        }
+        if (order < 0) lo = mid + 1;
+        else if (order > 0) hi = mid;
+        else {
+            uvec4 c = response_words(mid * 3 + 2);
+            if (c.x == 0u || b.w == 0u) return vec4(0.0);
+            // Known zero RGB still has nonzero availability. RGB is the native
+            // conditional mean and has not already been availability-weighted.
+            return vec4(uintBitsToFloat(c.yzw), float(b.w) / float(c.x));
+        }
+    }
+    return vec4(0.0);
+}
+#endif
 
 /* ── Helpers ──────────────────────────────────────────────────────────────── */
 
@@ -313,8 +417,26 @@ float light_shadow_visibility(int light_index, vec3 N, vec3 L) {
 // leaves the body and is composited on its own.
 vec3 pluck_display(vec3 c) {
     vec3 lin = max(c, vec3(0.0)) * max(uExposure, 0.0);
+#ifdef PLUCK_SECONDARY_FIELD
+    // The same ACES rational equation, evaluated after the final component
+    // sum. Divide by x^2 above one to preserve finite float32 HDR values
+    // without overflowing intermediate squares into inf/inf. Ordinary hosts
+    // retain their original expression and token stream below.
+    for (int j = 0; j < 3; ++j) {
+        float x = lin[j];
+        if (x > 1.0) {
+            float reciprocal = 1.0 / x;
+            lin[j] = clamp((2.51 + 0.03 * reciprocal) /
+                (2.43 + 0.59 * reciprocal + 0.14 * reciprocal * reciprocal), 0.0, 1.0);
+        } else {
+            lin[j] = clamp((x * (2.51 * x + 0.03)) /
+                (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+        }
+    }
+#else
     lin = clamp((lin * (2.51 * lin + 0.03)) /
                 (lin * (2.43 * lin + 0.59) + 0.14), 0.0, 1.0);
+#endif
     vec3 s1 = lin * 12.92;
     vec3 s2 = 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055;
     return mix(s1, s2, step(vec3(0.0031308), lin));
@@ -324,6 +446,14 @@ vec3 pluck_display(vec3 c) {
 /* ── Main ─────────────────────────────────────────────────────────────────── */
 
 void main() {
+#ifdef PLUCK_SECONDARY_FIELD
+    if (uSecondaryPass == 3) {
+        vec4 linear_color = texelFetch(uFieldResolvedColor, ivec2(gl_FragCoord.xy), 0);
+        linear_color.rgb += texelFetch(uFieldResolvedVolume, ivec2(gl_FragCoord.xy), 0).rgb;
+        FragColor = vec4(pluck_display(linear_color.rgb), linear_color.a);
+        return;
+    }
+#endif
     int id = vMatId;
 
     // Geometry
@@ -338,6 +468,28 @@ void main() {
     if (vCullImmune == 0 && !front_facing) {
         discard;
     }
+
+#ifdef PLUCK_SECONDARY_FIELD
+    vec4 copied_response = evaluated_response(uSecondaryPass);
+    if (uSecondaryPass == 0) {
+        // The primary has no pre-first-hit camera-volume term. Its true
+        // baseline is zero; keep this separate from downstream replacements.
+        FragColor = vec4(copied_response.rgb * copied_response.a, 0.0);
+        ResponseRecipientDepth = uvec2(vResponseRecipient, floatBitsToUint(gl_FragCoord.z));
+        return;
+    }
+    if (uSecondaryPass == 1) {
+        if (copied_response.a <= 0.0) discard;
+        FragColor = vec4(copied_response.rgb * copied_response.a, copied_response.a);
+        return;
+    }
+    if (copied_response.a >= 1.0) {
+        FragColor = vec4(copied_response.rgb, 1.0);
+        return;
+    }
+    // Only uncovered transparent fractions need ordinary Phong below. None
+    // of its optics/material equations is applied to the copied response.
+#endif
 
     // Material parameters
     vec3  albedo   = mat_albedo   (id);
@@ -381,11 +533,14 @@ void main() {
     float specstr  = ph_specstr  (id);
     float shini    = ph_shininess(id);
     vec3  inner    = ph_inner    (id);
+    vec3  mtl_ks   = ph_mtl_ks   (id);
+    bool  has_mtl_ks = ph_has_mtl_ks(id);
 
     // Profile 3: frosted scatter — reduce specular sharpness before the lights loop
     if (profile_id == 3 && scatter_mask > 0.001) {
         shini   = max(1.0,  shini   * (1.0 - scatter_mask * 0.88));
         specstr = max(0.0,  specstr * (1.0 - scatter_mask * 0.70));
+        mtl_ks *= max(0.0, 1.0 - scatter_mask * 0.70);
     }
 
     // Front / back face base colour
@@ -407,10 +562,26 @@ void main() {
     vec3  tr_acc    = vec3(0.0);   // radiance from lights behind the surface, through the body
     vec3  sss_acc   = vec3(0.0);   // back-lighting scattered by the body
     vec3  remit_acc = vec3(0.0);   // irradiance the body absorbs and re-emits
+#ifdef PLUCK_PREMULTIPLIED_GLASS
+    float glass_weight = m_trans * (1.0 - clamp(metallic, 0.0, 1.0));
+    bool glass_preview = glass_weight > 0.0;
+    if (glass_preview) {
+        // Same forced-reflection mixture as the transparent ray branch.
+        // This is surface probability, not a volume-scattering coefficient.
+        F_vec = mix(F_vec, vec3(1.0), clamp(opacity, 0.0, 1.0));
+    }
+#endif
 #endif
 
+    bool direct_specular = uEnableSpecular;
+
     // Direct illumination from real emitters only.
-    vec3 col = base * clamp(ph_ambient(id), 0.0, 0.12);
+    vec3 col = (ph_has_mtl_ka(id) ? ph_mtl_ka(id) : base * clamp(ph_ambient(id), 0.0, 0.12)) * uAmbientFloorGain;
+    float diffuse_weight = 1.0;
+#if defined(PLUCK_TRANSMISSION) && defined(PLUCK_PREMULTIPLIED_GLASS)
+    diffuse_weight = 1.0 - glass_weight;
+    col *= diffuse_weight;
+#endif
     vec3 spec_col_acc = vec3(0.0);
     float spec_acc = 0.0;
     int n = min(uNumLights, MAX_LIGHTS);
@@ -439,26 +610,30 @@ void main() {
         visibility = light_shadow_visibility(i, N, L);
 #endif
 
-        col += base * Lcol * NdotL * visibility;
+        bool diffuse_sample = true;
+        bool specular_sample = direct_specular;
+        bool transmission_sample = true;
+        bool body_sample = true;
+        if (diffuse_sample) col += base * Lcol * NdotL * visibility * diffuse_weight;
+        if (specular_sample) col += Lcol * (has_mtl_ks ? mtl_ks : F_vec * specstr) * spec * visibility;
 
-        if (uEnableSpecular) {
-            col += Lcol * F_vec * (specstr * spec) * visibility;
+        if (
+            !uLinearOutput || direct_specular
+        ) {
+            spec_col_acc += Lcol * spec * visibility;
+            spec_acc     += spec * visibility;
         }
-
-        spec_col_acc += Lcol * spec * visibility;
-        spec_acc     += spec * visibility;
 
 #ifdef PLUCK_TRANSMISSION
         if (use_tr) {
             float back = max(-dot(N, L), 0.0);
             if (back > 0.0) {
                 float fwd = pow(max(dot(-L, V), 0.0), max(shini, 1.0));
-                tr_acc  += Lcol * ((back * m_rough + fwd * (1.0 - m_rough)) * m_trans);
-                sss_acc += Lcol * back;
+                if (transmission_sample)
+                    tr_acc += Lcol * ((back * m_rough + fwd * (1.0 - m_rough)) * m_trans);
+                if (body_sample) sss_acc += Lcol * back;
             }
-            if (remit_g > 0.0) {
-                remit_acc += Lcol * abs(dot(N, L));
-            }
+            if (remit_g > 0.0 && body_sample) remit_acc += Lcol * abs(dot(N, L));
         }
 #endif
     }
@@ -529,6 +704,7 @@ void main() {
         col = max(col, vec3(0.0));
     }
 
+
     // ── Enamel thin-film coating ──────────────────────────────────────────
     vec3  spec_col = spec_col_acc;
     float spec     = spec_acc;
@@ -552,14 +728,51 @@ void main() {
         col = mix(col, tinted, 0.35);
     }
 
-    // 3-D field volume — sample energy density at this fragment's scene position
-    // and add as glow.  vPosObj is already in [0,1]³ (= field texture UVW space).
+    // 3-D field volume: retain the existing additive glow, not directional
+    // irradiance or a new BRDF. Signed linear RGB reaches the original display
+    // conversion unchanged. Transformed samples outside the field contribute
+    // nothing; texture edge clamping must not extend the physical field.
+#ifndef PLUCK_SECONDARY_FIELD
     if (uFieldGain > 0.0) {
-        col += texture(uFieldVolume, vPosObj).rgb * uFieldGain;
+        if (uFieldUseTransform) {
+            vec3 field_coord = (uFieldFromView * vec4(vPosV, 1.0)).xyz;
+            if (all(greaterThanEqual(field_coord, vec3(0.0))) &&
+                all(lessThanEqual(field_coord, vec3(1.0)))) {
+                col += texture(uFieldVolume, field_coord).rgb * uFieldGain;
+            }
+        } else {
+            col += texture(uFieldVolume, vPosObj).rgb * uFieldGain;
+        }
     }
+
+#endif
 
     // Color compensation equation: C' = CAT_CCM * C.
     col = uCatCcmMatrix * col;
+
+#if defined(PLUCK_TRANSMISSION) && defined(PLUCK_PREMULTIPLIED_GLASS)
+    if (glass_preview) {
+        // Reflected light in col already contains F_vec. Composite it once,
+        // independently of coverage, rather than deleting it at opacity=0.
+        // The background is straight-through with scalar Fresnel coverage;
+        // colour filtering here applies only to the direct transmitted light.
+        float reflection = clamp(max(F_vec.r, max(F_vec.g, F_vec.b)), 0.0, 1.0);
+        float glass_alpha = 1.0 - glass_weight * (1.0 - reflection);
+        if (uRenderPass == 1 && glass_alpha < 0.85) discard;
+        if (uRenderPass == 2 && glass_alpha >= 0.85) discard;
+#ifdef PLUCK_SECONDARY_FIELD
+        FragColor = mix(vec4(col + uCatCcmMatrix * col_t, glass_alpha),
+                        vec4(copied_response.rgb, 1.0), copied_response.a);
+#else
+        if (uLinearOutput) {
+            FragColor = vec4(col + uCatCcmMatrix * col_t, glass_alpha);
+            return;
+        }
+        FragColor = vec4(pluck_display(col + uCatCcmMatrix * col_t), glass_alpha);
+#endif
+        return;
+    }
+#endif
 
     // ── Opacity ────────────────────────────────────────────────────────────
     float alpha = opacity;
@@ -568,6 +781,25 @@ void main() {
 #endif
     if (uRenderPass == 1 && alpha < 0.85) discard;
     if (uRenderPass == 2 && alpha >= 0.85) discard;
+
+#ifdef PLUCK_SECONDARY_FIELD
+    vec3 baseline_color = col * alpha;
+#ifdef PLUCK_TRANSMISSION
+    baseline_color += uCatCcmMatrix * col_t;
+#endif
+    FragColor = mix(vec4(baseline_color, alpha),
+                    vec4(copied_response.rgb, 1.0), copied_response.a);
+    return;
+#else
+    if (uLinearOutput) {
+        vec3 linear_color = col * alpha;
+#ifdef PLUCK_TRANSMISSION
+        linear_color += uCatCcmMatrix * col_t;
+#endif
+        FragColor = vec4(linear_color, alpha);
+        return;
+    }
+#endif
 
     vec3 lin = max(col, vec3(0.0)) * max(uExposure, 0.0);
     // ACES approximation keeps energetic emitters colourful while preserving
@@ -586,6 +818,11 @@ void main() {
         srgb = min((srgb * alpha + st) / max(a_t, 1e-4), vec3(1.0));
         alpha = a_t;
     }
+#endif
+#ifdef PLUCK_PREMULTIPLIED_GLASS
+    // The host's single premultiplied blend contract also covers ordinary
+    // translucent materials. Opaque fragments (alpha=1) remain unchanged.
+    srgb *= alpha;
 #endif
     FragColor = vec4(srgb, alpha);
 }

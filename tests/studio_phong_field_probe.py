@@ -56,7 +56,7 @@ void main() {
         assert gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER)==gl.GL_FRAMEBUFFER_COMPLETE
         gl.glViewport(0,0,1,1)
         pbr=np.zeros(16,np.float32);pbr[:3]=[.1,.43,.91];pbr[3]=.12;pbr[5:8]=[1,1.52,0]
-        phong=np.array([0,1,160,0,0,0,0,0],np.float32)
+        phong=np.array([0,1,160,0,0,0,0,0]+[0]*8,np.float32)
         tx=np.zeros(16,np.float32);tx[:4]=-1;tx[8]=1
         buffers={}
         for binding,data in [(10,pbr),(11,phong),(14,np.zeros(8,np.float32)),(15,tx),(16,np.zeros(1,np.float32))]:

@@ -96,7 +96,7 @@ def build_material_catalog(material_directory: Path = MATERIAL_DIRECTORY) -> dic
         "label": "Pluck material database",
         "source": str(material_directory),
         "record_count": len(records),
-        "chunk_strides": {"pbr": 16, "phong": 8, "enamel": 8, "texture_stack": 16},
+        "chunk_strides": {"pbr": 16, "phong": 16, "enamel": 8, "texture_stack": 16},
         "surface_policy": {
             "profile": "matte-world-base",
             "minimum_roughness": MATTE_MINIMUM_ROUGHNESS,

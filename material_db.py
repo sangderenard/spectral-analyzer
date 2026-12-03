@@ -28,7 +28,7 @@ For N registered materials each tensor is shape (N, stride_floats):
 
     pbr_chunk         (N, 16)            — full authored PBR record
     texture_stack     (N, 16)            — optional base-shader texture stack
-    phong_compat      (N,  8)            — DOWNSTREAM-ONLY Phong sink
+    phong_compat      (N, 16)            — DOWNSTREAM-ONLY Phong sink
     raymat_compat     (N, 16)            — DOWNSTREAM-ONLY raytracer sink
     spectral_chunk    (N, MAX_BANDS, 12) — per-frequency-band properties
     enamel_chunk      (N,  8)            — thin-film enamel coating
@@ -129,12 +129,14 @@ assert ctypes.sizeof(PBRBaseRecord) == 16 * 4, "PBRBaseRecord layout broken"
 
 
 class PhongRecord(ctypes.Structure):
-    """8 floats = 32 bytes (2 × vec4).
+    """16 floats = 64 bytes (4 × vec4).
 
     GLSL equivalent:
         struct Phong {
             vec4 params;       // x=ambient, y=spec_strength, z=shininess, w=grain
             vec4 inner_color;  // xyz=back-face tint, w=_pad
+            vec4 mtl_specular; // xyz=authored Ks, w=presence flag
+            vec4 mtl_ambient;  // xyz=authored Ka, w=presence flag
         };
     """
     _pack_ = 4
@@ -147,9 +149,14 @@ class PhongRecord(ctypes.Structure):
         # vec4 1
         ('inner_color',   ctypes.c_float * 3),  # back-face / inner surface tint
         ('_pad0',         ctypes.c_float),
+        # vec4 2-3: zero for catalogue rows; OBJ imports opt in per term.
+        ('mtl_specular',  ctypes.c_float * 3),
+        ('mtl_has_ks',    ctypes.c_float),
+        ('mtl_ambient',   ctypes.c_float * 3),
+        ('mtl_has_ka',    ctypes.c_float),
     ]
 
-assert ctypes.sizeof(PhongRecord) == 8 * 4, "PhongRecord layout broken"
+assert ctypes.sizeof(PhongRecord) == 16 * 4, "PhongRecord layout broken"
 
 
 class RayMatRecord(ctypes.Structure):
@@ -315,7 +322,7 @@ assert ctypes.sizeof(TextureStackRecord) == 16 * 4, "TextureStackRecord layout b
 
 # ── Chunk strides in floats ───────────────────────────────────────────────────
 PBR_FLOATS      = ctypes.sizeof(PBRBaseRecord)  // 4   # 16
-PHONG_FLOATS    = ctypes.sizeof(PhongRecord)    // 4   # 8
+PHONG_FLOATS    = ctypes.sizeof(PhongRecord)    // 4   # 16
 RAYMAT_FLOATS   = ctypes.sizeof(RayMatRecord)   // 4   # 20
 ENAMEL_FLOATS   = ctypes.sizeof(EnamelRecord)   // 4   # 8
 TEXSTACK_FLOATS = ctypes.sizeof(TextureStackRecord) // 4 # 16
@@ -1516,7 +1523,7 @@ class MaterialDatabase:
     --------------------------------------------------------
         tensors = db.build_tensors()
         # tensors['pbr']            : (N, 16)             float32  authoritative
-        # tensors['phong_compat']   : (N,  8)             float32  ← downstream-only
+        # tensors['phong_compat']   : (N, 16)             float32  ← downstream-only
         # tensors['texture_stack']  : (N, 16)             float32  optional/cold
         # tensors['raymat_compat']  : (N, 16)             float32  ← downstream-only
         # tensors['spectral']       : (N, MAX_BANDS, 12)  float32

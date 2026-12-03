@@ -51,3 +51,15 @@ def test_named_lamps_are_white_at_their_labelled_temperature():
         lamp = _uv(_xyz(np.asarray(definition["wavelengths_nm"]), np.asarray(definition["spectral_power"])))
         planck = _uv(_xyz(w, 1 / (w ** 5 * (np.exp(1.4388e7 / (w * kelvin)) - 1))))
         assert np.linalg.norm(lamp - planck) < 0.002, key
+
+
+def test_laser_lines_between_grid_points_keep_their_colour_and_band():
+    # A line narrower than the old 5 nm resampling vanished (632.8 and 532 nm read black).
+    from camera_designer.studio_named_emitters import transport_band_power
+    w, cmf = md.cie_1931_2deg()
+    for key, nm, band in (("laser_633nm_HeNe", 633, 0), ("laser_532nm_green", 532, 1), ("laser_405nm_violet", 405, 2)):
+        definition, _ = named_emitter(key)
+        expected = np.maximum(mcp.XYZ_TO_SRGB @ cmf[int(np.flatnonzero(w == nm)[0])], 0)
+        assert np.allclose(definition["preview_chromaticity"], expected / expected.max(), atol=0.02), key
+        bands = transport_band_power(definition, [.65, .55, .45])
+        assert bands[band] == 3 and not np.delete(bands, band).any(), key

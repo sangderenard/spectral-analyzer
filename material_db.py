@@ -1172,9 +1172,14 @@ _CMF_X, _CMF_Y, _CMF_Z = _cie_cmf()
 # A flat equal-energy illuminant with power = 1 W will produce Y = 1.0.
 _CMF_Y_NORM: float = float(np.sum(_CMF_Y) * 5.0)
 
+# profile_to_rgb integrates on the observer's own 1 nm samples over the same 380-780 nm span.
+_OBSERVER_NM, _OBSERVER_XYZ = (lambda w, xyz: (w[(w >= 380.0) & (w <= 780.0)].copy(),
+                                               xyz[(w >= 380.0) & (w <= 780.0)].copy()))(*cie_1931_2deg())
+_OBSERVER_Y_NORM: float = float(np.sum(_OBSERVER_XYZ[:, 1]))
 
-def _spd_term_to_array(term: Any) -> np.ndarray:
-    """Convert one spectral term into an SPD sampled on _WL_NM.
+
+def _spd_term_to_array(term: Any, grid: np.ndarray = _WL_NM) -> np.ndarray:
+    """Convert one spectral term into an SPD sampled on ``grid`` (default _WL_NM).
 
     Supported term forms:
       - ParametricSpread
@@ -1207,7 +1212,7 @@ def _spd_term_to_array(term: Any) -> np.ndarray:
             sigma_nm = max(spread.center, 1.0) / (spread.q * 2.3548)
         else:
             sigma_nm = 500.0
-        spd = spread.amp * np.exp(-0.5 * ((_WL_NM - spread.center) / sigma_nm) ** 2)
+        spd = spread.amp * np.exp(-0.5 * ((grid - spread.center) / sigma_nm) ** 2)
     elif isinstance(spread, HistogramSpread):
         edges = np.asarray(spread.edges, np.float64)
         vals = np.asarray(spread.values, np.float64)
@@ -1216,18 +1221,18 @@ def _spd_term_to_array(term: Any) -> np.ndarray:
         elif edges.size == vals.size + 1:
             centres = 0.5 * (edges[:-1] + edges[1:])
         else:
-            return np.zeros(len(_WL_NM), np.float64)
-        spd = np.interp(_WL_NM, centres, vals, left=0.0, right=0.0)
+            return np.zeros(len(grid), np.float64)
+        spd = np.interp(grid, centres, vals, left=0.0, right=0.0)
     elif isinstance(spread, TextureSpread):
-        spd = np.ones(len(_WL_NM), np.float64)
+        spd = np.ones(len(grid), np.float64)
     else:
-        spd = np.ones(len(_WL_NM), np.float64)
+        spd = np.ones(len(grid), np.float64)
 
     return np.maximum(0.0, spd * weight)
 
 
-def _spd_from_spread(spread: Any) -> np.ndarray:
-    """Build SPD on _WL_NM from a spread or a list of spread contributions.
+def _spd_from_spread(spread: Any, grid: np.ndarray = _WL_NM) -> np.ndarray:
+    """Build SPD on ``grid`` (default _WL_NM) from a spread or a list of spread contributions.
 
     This accepts:
       - single ParametricSpread / HistogramSpread / TextureSpread
@@ -1235,11 +1240,11 @@ def _spd_from_spread(spread: Any) -> np.ndarray:
       - list/tuple of dict terms accepted by _spd_term_to_array
     """
     if isinstance(spread, (list, tuple)):
-        acc = np.zeros(len(_WL_NM), np.float64)
+        acc = np.zeros(len(grid), np.float64)
         for term in spread:
-            acc += _spd_term_to_array(term)
+            acc += _spd_term_to_array(term, grid)
         return np.maximum(0.0, acc)
-    return _spd_term_to_array(spread)
+    return _spd_term_to_array(spread, grid)
 
 
 def profile_to_rgb(profile: Any, *, clamp_negative: bool = True) -> np.ndarray:
@@ -1265,29 +1270,29 @@ def profile_to_rgb(profile: Any, *, clamp_negative: bool = True) -> np.ndarray:
     resulting RGB is bounded by what the SPD itself encodes.
     """
     if isinstance(profile, EmissionProfile):
-        spd   = _spd_from_spread(profile.spd)
+        spd   = _spd_from_spread(profile.spd, _OBSERVER_NM)
         power = float(profile.total_power_W)
     elif isinstance(profile, (RemissionProfile, ColorProfile)):
         # Reflective: the frequency-axis spread (parametric, histogram, or
         # additive list of either) IS the spectral reflectance.  Integrate
         # under unit illuminant — the user authors the amplitudes to match
         # the desired baked sRGB triple.
-        spd   = _spd_from_spread(profile.spread.frequency)
+        spd   = _spd_from_spread(profile.spread.frequency, _OBSERVER_NM)
         power = 1.0
     else:
         # Opaque object → flat white, 1 W
-        spd   = np.ones(len(_WL_NM), np.float64)
+        spd   = np.ones(len(_OBSERVER_NM), np.float64)
         power = 1.0
 
-    dl = 5.0  # nm per step
-    X = float(np.sum(spd * _CMF_X) * dl)
-    Y = float(np.sum(spd * _CMF_Y) * dl)
-    Z = float(np.sum(spd * _CMF_Z) * dl)
+    # Integrate on the tabulated observer's own 1 nm grid. A 5 nm resampling point-samples the
+    # SPD, so a line narrower than 5 nm that falls between grid points vanished: the He-Ne
+    # 632.8 nm and 532 nm laser presets read black (2026-12-02, laser emitter tags).
+    X, Y, Z = (float(np.sum(spd * _OBSERVER_XYZ[:, k])) for k in range(3))
 
     # Normalise so equal-energy illuminant at power=1 gives (X,Y,Z) scaled by
-    # power.  _CMF_Y_NORM = ∫ ȳ dλ so normalised Y = 1 for flat unit-power SPD.
-    if _CMF_Y_NORM > 0.0:
-        scale = power / _CMF_Y_NORM
+    # power.  _OBSERVER_Y_NORM = ∫ ȳ dλ so normalised Y = 1 for flat unit-power SPD.
+    if _OBSERVER_Y_NORM > 0.0:
+        scale = power / _OBSERVER_Y_NORM
     else:
         scale = 0.0
     X *= scale;  Y *= scale;  Z *= scale

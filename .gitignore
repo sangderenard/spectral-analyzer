@@ -24,6 +24,7 @@ Thumbs.db
 /exposures_test_temp/
 *summary.json
 .*
+!.gitattributes
 # Environments
 .venv/
 venv/

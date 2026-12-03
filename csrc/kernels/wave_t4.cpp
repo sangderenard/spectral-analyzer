@@ -58,8 +58,8 @@ struct FftfreeExecutor {
     eigfft::PlanEnvironment<float> inverse_y;
     std::vector<std::complex<float>> interleaved;
 
-    /* Angular-spectrum transfer function H(kx,ky) for one (|dz|, wavelength)
-     * pair. H never changes for a given arena geometry, yet the previous
+    /* Angular-spectrum transfer function H(kx,ky) for one (|dz|, wavelength,
+     * pitch) triple. H never changes for a given arena geometry, yet the previous
      * implementation recomputed sqrt+cos+sin for every pixel of every band
      * on every substep of every march (~tens of millions of libm calls per
      * traversal -- the measured T4 hot spot). Built once here with the
@@ -71,6 +71,10 @@ struct FftfreeExecutor {
     struct TransferTable {
         double distance = -1.0;
         double wavelength = -1.0;
+        /* H depends on the sample pitch through kx = 2 pi fx / (nx dx); nx
+         * and ny are fixed for this executor, the pitch is not (one plan can
+         * be stepped at several pitches), so it is part of the key. */
+        double pitch = -1.0;
         std::uint64_t last_use = 0;
         std::vector<double> t_cos;
         std::vector<double> t_sin;
@@ -88,7 +92,8 @@ struct FftfreeExecutor {
         ++transfer_clock;
         for (auto& table : transfer_tables) {
             if (table.distance == abs_dz
-                && table.wavelength == wavelength) {
+                && table.wavelength == wavelength
+                && table.pitch == dx) {
                 table.last_use = transfer_clock;
                 return table;
             }
@@ -112,6 +117,7 @@ struct FftfreeExecutor {
             static_cast<std::size_t>(nx) * ny;
         slot->distance = abs_dz;
         slot->wavelength = wavelength;
+        slot->pitch = dx;
         slot->last_use = transfer_clock;
         slot->t_cos.resize(plane);
         slot->t_sin.resize(plane);
@@ -670,14 +676,41 @@ bool aperture_material_exact(int nx,
     const double assembly_r2 =
         material.assembly_radius_m * material.assembly_radius_m;
     const AperturePixelTest pixel_test = build_aperture_pixel_test(material);
+    /* A pixel is a cell of the sampled field, not a point: its transmission
+     * is the cell average of the thin element, open fraction f at 1 and
+     * 1 - f at the material's t. A pixel-centre test staircases the edge and
+     * converges first order in the pitch; the cell average converges second
+     * order. Cells whose centre and four corners agree are taken whole; the
+     * rest are measured on a kSub x kSub lattice of the same pattern test. */
+    constexpr int kSub = 8;
+    auto open_fraction = [&](double xm, double ym) -> double {
+        auto inside = [&](double u, double v) -> bool {
+            return u*u + v*v > assembly_r2
+                || aperture_open_fast(pixel_test, u, v);
+        };
+        const double h = 0.5*dx;
+        const bool c = inside(xm, ym);
+        if (inside(xm-h, ym-h) == c && inside(xm+h, ym-h) == c
+            && inside(xm-h, ym+h) == c && inside(xm+h, ym+h) == c)
+            return c ? 1.0 : 0.0;
+        int open = 0;
+        for (int sy = 0; sy < kSub; ++sy)
+            for (int sx = 0; sx < kSub; ++sx)
+                open += inside(xm + ((sx+0.5)/kSub - 0.5)*dx,
+                               ym + ((sy+0.5)/kSub - 0.5)*dx) ? 1 : 0;
+        return static_cast<double>(open) / (kSub*kSub);
+    };
     double removed = 0.0;
     for (int y = 0; y < ny; ++y) {
         const double ym = y*dx - origin_y - material.center_y_m;
         for (int x = 0; x < nx; ++x) {
             const double xm = x*dx - origin_x - material.center_x_m;
-            if (xm*xm + ym*ym > assembly_r2
-                || aperture_open_fast(pixel_test, xm, ym))
+            if ((xm*xm + ym*ym)
+                > (material.assembly_radius_m + dx)
+                  * (material.assembly_radius_m + dx))
                 continue;
+            const double open = open_fraction(xm, ym);
+            if (open >= 1.0) continue;
             const std::size_t pixel = static_cast<std::size_t>(y)*nx + x;
             for (int band = 0; band < B; ++band) {
                 const double wavelength = wavelengths_m[band];
@@ -688,8 +721,9 @@ bool aperture_material_exact(int nx,
                     * distance_m;
                 const double attenuation = std::exp(
                     -k0*material.material_n_imag*distance_m);
-                const double tr = attenuation*std::cos(phase);
-                const double ti = attenuation*std::sin(phase);
+                const double tr = open
+                    + (1.0-open)*attenuation*std::cos(phase);
+                const double ti = (1.0-open)*attenuation*std::sin(phase);
                 const std::size_t i =
                     static_cast<std::size_t>(band)*plane + pixel;
                 const double ar = re[i];
@@ -709,6 +743,17 @@ bool aperture_material_exact(int nx,
 }
 
 }  // namespace
+
+/* Exported (the helpers it uses live in the unnamed namespace above). */
+bool aperture_transmits(const ApertureMaterial& material, double x_m, double y_m) noexcept
+{
+    const double x = x_m - material.center_x_m;
+    const double y = y_m - material.center_y_m;
+    if (x*x + y*y > material.assembly_radius_m*material.assembly_radius_m)
+        return true;
+    return aperture_open_fast(build_aperture_pixel_test(material), x, y);
+}
+
 
 bool build_angular_spectrum_plan(int nx,
                                  int ny,

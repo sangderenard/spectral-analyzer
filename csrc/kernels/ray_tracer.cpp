@@ -15837,6 +15837,9 @@ static bool wave_arena_build(
         arena.aperture_material.center_x_m = offset.dot(arena.axis_x);
         arena.aperture_material.center_y_m = offset.dot(arena.axis_y);
         arena.aperture_center_z_m = offset.dot(arena.axis_z);
+        arena.aperture_painted =
+            std::hypot(arena.aperture_material.center_x_m,
+                       arena.aperture_material.center_y_m) > 1.0e-9;
     }
 
     arena.n_bands = std::min(st.n_bands, 32);
@@ -16764,6 +16767,132 @@ static ChildRay wave_arena_extract(
     }
     double slope_x = slope_weight > 0.0 ? slope_x_sum/slope_weight : 0.0;
     double slope_y = slope_weight > 0.0 ? slope_y_sum/slope_weight : 0.0;
+    /* A patch painted on an aperture's edge (Keller's geometric theory of
+     * diffraction). The ray entered as a beamlet; the field leaving the patch
+     * is the geometric field -- that beamlet propagated freely, kept only if
+     * the ray entered through the opening -- plus the edge-diffracted field S,
+     * their difference. Deep in the opening or on the blade S vanishes and the
+     * ray continues unchanged. Near the edge the exit is either the geometric
+     * ray or a diffracted ray, chosen in proportion to their powers (one child,
+     * power-weighted as before); a diffracted ray starts at a point drawn from
+     * |S|^2 and travels along S's local wavefront slope there, so the angular
+     * spread of edge diffraction reaches the rays instead of averaging out. */
+    bool geometric_branch = false;
+    V3d geometric_exit(0.0, 0.0, 0.0);
+    if (arena.aperture_painted && arena.has_aperture_material) {
+        const V3d local = wave_arena_to_local(arena, src.pos);
+        const bool entered_open = wave_t4::aperture_transmits(
+            arena.aperture_material, local.x(), local.y());
+        const double dir_z = src.dir.dot(arena.axis_z);
+        const int dir_sign = dir_z >= 0.0 ? 1 : -1;
+        const int bands_here = band_end - band_begin;
+        std::vector<float> free_re(npix*static_cast<size_t>(bands_here), 0.0f);
+        std::vector<float> free_im(npix*static_cast<size_t>(bands_here), 0.0f);
+        std::array<std::array<cd, 2>, 32> alpha{};
+        double p_geo = 0.0, p_scat = 0.0;
+        std::vector<double> scat_map(static_cast<size_t>(nx)*ny, 0.0);
+        for (int b = band_begin; b < band_end; ++b) {
+            const size_t off = static_cast<size_t>(b - band_begin)*npix;
+            double wavelength = arena.wavelengths_m[b];
+            if (!(wavelength > 0.0)) continue;
+            wave_arena_deposit_lane(arena, src, local, wavelength, cd(1.0, 0.0),
+                                    free_re.data() + off, free_im.data() + off);
+            wave_t4::angular_spectrum_step(1, arena.fft_nx, arena.fft_ny, arena.dx,
+                                           2.0*arena.half_depth, &wavelength, dir_sign,
+                                           &arena.angular_plan,
+                                           free_re.data() + off, free_im.data() + off);
+            double free_norm = 0.0;
+            std::array<cd, 2> overlap{};
+            for (int iy = 0; iy < ny; ++iy)
+                for (int ix = 0; ix < nx; ++ix) {
+                    const size_t i = padded_index(ix, iy);
+                    const cd f(free_re[off+i], free_im[off+i]);
+                    free_norm += std::norm(f);
+                    for (int c = 0; c < wave_t4::kTransverseComponentCount; ++c) {
+                        const auto comp = static_cast<wave_t4::TransverseComponent>(c);
+                        const size_t j = static_cast<size_t>(b)*npix + i;
+                        const cd e(arena.field_re(direction, comp)[j],
+                                   arena.field_im(direction, comp)[j]);
+                        overlap[static_cast<size_t>(c)] += std::conj(f)*e;
+                    }
+                }
+            for (int c = 0; c < wave_t4::kTransverseComponentCount; ++c)
+                alpha[static_cast<size_t>(b)][static_cast<size_t>(c)] =
+                    free_norm > 0.0 ? overlap[static_cast<size_t>(c)]/free_norm : cd(0.0, 0.0);
+            for (int iy = 0; iy < ny; ++iy)
+                for (int ix = 0; ix < nx; ++ix) {
+                    const size_t i = padded_index(ix, iy);
+                    const cd f(free_re[off+i], free_im[off+i]);
+                    for (int c = 0; c < wave_t4::kTransverseComponentCount; ++c) {
+                        const auto comp = static_cast<wave_t4::TransverseComponent>(c);
+                        const size_t j = static_cast<size_t>(b)*npix + i;
+                        const cd e(arena.field_re(direction, comp)[j],
+                                   arena.field_im(direction, comp)[j]);
+                        const cd geo = entered_open
+                            ? alpha[static_cast<size_t>(b)][static_cast<size_t>(c)]*f : cd(0.0, 0.0);
+                        p_geo += std::norm(geo);
+                        const double s2 = std::norm(e - geo);
+                        p_scat += s2;
+                        scat_map[static_cast<size_t>(iy)*nx + ix] += s2;
+                    }
+                }
+        }
+        const uint64_t seed = rt_splitmix64(
+            src.tag ^ rt_splitmix64(static_cast<uint64_t>(arena.progress.generation))
+            ^ rt_splitmix64(static_cast<uint64_t>(std::llround(local.x()*1.0e12))
+                            ^ (static_cast<uint64_t>(std::llround(local.y()*1.0e12)) << 1)));
+        const double u_branch = (seed >> 11) * (1.0/9007199254740992.0);
+        const double u_point = (rt_splitmix64(seed) >> 11) * (1.0/9007199254740992.0);
+        if (p_scat > 0.0 && u_branch*(p_scat + p_geo) < p_scat) {
+            /* Diffracted: a point from |S|^2, the slope of S there. */
+            double target = u_point*p_scat, run = 0.0;
+            int px = nx/2, py = ny/2;
+            for (int iy = 0; iy < ny && run < target; ++iy)
+                for (int ix = 0; ix < nx; ++ix) {
+                    run += scat_map[static_cast<size_t>(iy)*nx + ix];
+                    if (run >= target) { px = ix; py = iy; break; }
+                }
+            px = std::max(1, std::min(nx - 2, px));
+            py = std::max(1, std::min(ny - 2, py));
+            double sx = 0.0, sy = 0.0, sw = 0.0;
+            auto scattered = [&](int b, int c, int ix, int iy) -> cd {
+                const size_t i = padded_index(ix, iy);
+                const size_t off = static_cast<size_t>(b - band_begin)*npix;
+                const auto comp = static_cast<wave_t4::TransverseComponent>(c);
+                const size_t j = static_cast<size_t>(b)*npix + i;
+                const cd e(arena.field_re(direction, comp)[j], arena.field_im(direction, comp)[j]);
+                const cd f(free_re[off+i], free_im[off+i]);
+                return e - (entered_open ? alpha[static_cast<size_t>(b)][static_cast<size_t>(c)]*f : cd(0.0, 0.0));
+            };
+            for (int b = band_begin; b < band_end; ++b) {
+                const double k0 = arena.wavelengths_m[b] > 0.0 ? TWO_PI/arena.wavelengths_m[b] : 0.0;
+                if (k0 <= 0.0) continue;
+                cd cx(0.0, 0.0), cy(0.0, 0.0);
+                double w = 0.0;
+                for (int c = 0; c < wave_t4::kTransverseComponentCount; ++c) {
+                    cx += scattered(b, c, px+1, py)*std::conj(scattered(b, c, px-1, py));
+                    cy += scattered(b, c, px, py+1)*std::conj(scattered(b, c, px, py-1));
+                    w += std::norm(scattered(b, c, px, py));
+                }
+                if (w <= 0.0) continue;
+                sx += w*std::arg(cx)/(2.0*arena.dx*k0);
+                sy += w*std::arg(cy)/(2.0*arena.dx*k0);
+                sw += w;
+            }
+            if (sw > 0.0) { slope_x = sx/sw; slope_y = sy/sw; }
+            ic_x = px;
+            ic_y = py;
+        } else if (std::abs(dir_z) > 1.0e-12) {
+            /* Geometric: the ray continues along its own line to the exit plane. */
+            geometric_branch = true;
+            const double t = (dir_sign*arena.half_depth - local.z())/dir_z;
+            geometric_exit = src.pos + src.dir*t;
+            const V3d at = wave_arena_to_local(arena, geometric_exit);
+            const double ox0 = ((nx - 1)*0.5)*arena.dx, oy0 = ((ny - 1)*0.5)*arena.dx;
+            ic_x = std::max(1, std::min(nx - 2, static_cast<int>(std::lround((at.x() + ox0)/arena.dx))));
+            ic_y = std::max(1, std::min(ny - 2, static_cast<int>(std::lround((at.y() + oy0)/arena.dx))));
+        }
+    }
     const double transverse_sq = slope_x*slope_x + slope_y*slope_y;
     if (transverse_sq >= 1.0) {
         const double scale = (1.0 - 1.0e-12) / std::sqrt(transverse_sq);
@@ -16773,16 +16902,20 @@ static ChildRay wave_arena_extract(
     const double slope_z = std::sqrt(std::max(
         0.0, 1.0 - slope_x*slope_x - slope_y*slope_y));
     const double sign = src.dir.dot(arena.axis_z) >= 0.0 ? 1.0 : -1.0;
-    const V3d exit_dir = (
+    V3d exit_dir = (
         arena.axis_x*slope_x + arena.axis_y*slope_y
         + arena.axis_z*(sign*slope_z)).normalized();
+    if (geometric_branch)
+        exit_dir = src.dir.normalized();
 
     const double ox = ((nx - 1)*0.5)*arena.dx;
     const double oy = ((ny - 1)*0.5)*arena.dx;
-    const V3d physical_exit =
+    V3d physical_exit =
         arena.center + arena.axis_z*(sign*arena.half_depth)
         + arena.axis_x*(ic_x*arena.dx - ox)
         + arena.axis_y*(ic_y*arena.dx - oy);
+    if (geometric_branch)
+        physical_exit = geometric_exit;
     const V3d exit_pos = physical_exit + exit_dir*(EPS*200.0);
 
     VXcd exit_amp = continuous_single

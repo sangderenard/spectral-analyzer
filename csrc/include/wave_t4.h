@@ -142,6 +142,10 @@ struct ApertureMaterial {
     double center_y_m = 0.0;
 };
 
+/* Whether the aperture lets light through at (x_m, y_m) in its arena's transverse
+ * frame: the same pattern, centre and assembly the material law uses. */
+bool aperture_transmits(const ApertureMaterial& material, double x_m, double y_m) noexcept;
+
 struct AngularSpectrumPlan {
     int nx = 0;
     int ny = 0;

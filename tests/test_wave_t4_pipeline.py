@@ -568,7 +568,9 @@ def test_native_t4_circular_aperture_diffracts_to_airy_profile():
     radius = np.hypot(x, y)
     # The mount is finite. Outside it the incoming field is zero, so the
     # native material law's out-of-assembly no-op cannot leak a plane wave.
-    re = (radius < mount_radius).astype(np.float32)[None]
+    # The law averages each cell, so a cell straddling the mount's rim is
+    # partly open: the lit disc stops four cells inside the rim.
+    re = (radius < mount_radius - 4 * pitch).astype(np.float32)[None]
     im = np.zeros_like(re)
     aperture = LivePhysicalAperture.circular_hole(
         "wave.airy-proof", opening_radius_m=pupil_radius,

@@ -71,9 +71,12 @@ def export_named_emitters():
 def transport_band_edges(wavelengths_um):
     """(order, edges_nm): the bins fixed transport integrates source power over.
     order sorts the grid by wavelength; bin k spans edges[k]..edges[k+1] and is
-    band order[k] (fixed:3: 380-500, 500-600, 600-750 nm)."""
+    band order[k] (fixed:3: the dichroic prism back's sensors, 380-500, 500-600, 600-750 nm)."""
     grid=np.asarray(wavelengths_um,float)*1000
     if len(grid) not in (1,3,4,8) or len(set(grid))!=len(grid):raise ValueError('named source supports fixed1/fixed3/fixed4/fixed8 transport')
+    from camera_software.sensor_back import DichroicPrismBack
+    if sorted(grid)==sorted(DichroicPrismBack.LINE_NM):
+        return np.argsort(grid),DichroicPrismBack.transport_edges()[1]
     order=np.argsort(grid);ordered=grid[order]
     edges=np.r_[350. if len(grid)==8 else 380.,(ordered[:-1]+ordered[1:])*.5,1000. if len(grid)==8 else 900. if len(grid)==4 else 750.]
     return order,edges

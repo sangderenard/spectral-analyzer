@@ -17,7 +17,8 @@ compares the products with a law that does not come from the renderer under test
 
 Error bars are delete-one-tile jackknife standard errors over contiguous 32-pixel image tiles
 (pixels inside one photon gather radius are correlated; tiles are not).  Every result row carries
-``measured``, ``expected``, ``se`` and ``passed``.
+``measured``, ``expected``, ``se``, ``passed``, ``verdict`` and ``samples_factor``; what makes an
+image good enough for a row is STUDIO_CALIBRATION_IMAGE_STANDARD.md (repository root).
 """
 from __future__ import annotations
 
@@ -91,14 +92,49 @@ def ratio_se(num, den, mask, weight=None, tile=TILE):
     return total, np.sqrt((k - 1) / k * ((jack - jack.mean(0)) ** 2).sum(0))
 
 
+# STUDIO_CALIBRATION_IMAGE_STANDARD.md: an image is good enough for a row when the row's
+# standard error is at most a third of its tolerance, so three standard errors fit inside it.
+CONCLUSIVE_SE_FRACTION = 1 / 3
+
+
 def _row(name, measured, expected, se, tol, relative=True, **extra):
-    """Pass when every band is within the tolerance (relative to the expectation unless
-    relative=False) or within three standard errors."""
+    """One calibration row and its verdict (STUDIO_CALIBRATION_IMAGE_STANDARD.md):
+
+    PASS          every band within the tolerance (relative to the expectation unless
+                  relative=False) and se <= tolerance / 3: the image was good enough.
+    PASS-TOL      within the tolerance; the row carries no error bar (se NaN), so only the
+                  tolerance decides.
+    INCONCLUSIVE  not outside both the tolerance and 3 se, but se > tolerance / 3: the image was
+                  too noisy to decide.  ``samples_factor`` is how many times more samples the
+                  error-bar law (se ~ 1/sqrt(N)) needs to make it conclusive.
+    FAIL          outside both the tolerance and 3 se.
+
+    ``passed`` is True for PASS and PASS-TOL, False for FAIL, None otherwise."""
     measured, expected, se = (np.atleast_1d(np.asarray(x, float)) for x in (measured, expected, se))
-    bound = tol * np.abs(expected) if relative else tol
-    passed = bool(np.all(np.abs(measured - expected) <= np.maximum(bound, 3 * np.nan_to_num(se))))
+    bound = np.broadcast_to(tol * np.abs(expected) if relative else np.full(expected.shape, float(tol)), expected.shape)
+    err = np.abs(measured - expected)
+    has_se = bool(np.all(np.isfinite(se)))
+    if np.any(err > np.maximum(bound, 3 * np.nan_to_num(se))):
+        verdict = "FAIL"
+    elif not has_se:
+        verdict = "PASS-TOL"
+    elif np.all((err <= bound) & (se <= CONCLUSIVE_SE_FRACTION * bound)):
+        verdict = "PASS"
+    else:
+        verdict = "INCONCLUSIVE"
+    factor = None
+    if has_se and np.all(bound > 0):
+        factor = round(float(np.max((se / (CONCLUSIVE_SE_FRACTION * bound)) ** 2)), 3)
+    passed = {"PASS": True, "PASS-TOL": True, "FAIL": False}.get(verdict)
     return {"name": name, "measured": measured.round(5).tolist(), "expected": expected.round(5).tolist(),
-            "se": se.round(5).tolist(), "tolerance": tol, "passed": passed, **extra}
+            "se": se.round(5).tolist(), "tolerance": tol, "passed": passed, "verdict": verdict,
+            "samples_factor": factor, **extra}
+
+
+def _info(row, **extra):
+    """Report a row without a verdict (a comparison that is not the gate)."""
+    row.update(passed=None, verdict="INFO", **extra)
+    return row
 
 
 def studio_specular_reflectance(scene, center, half):
@@ -302,7 +338,8 @@ def check_superposition(img, packets, engine="studio-glsl"):
     return [_row("(LED alone + laser alone) / both on", r, np.ones(3), se, .02, pixels=int(lit.sum())),
             {"name": "532 nm laser band shares (R,G,B)", "measured": share.round(5).tolist(),
              "expected": [0.0, 1.0, 0.0], "se": [], "tolerance": .01,
-             "passed": bool(share[1] >= .99), "pixels": int(laser.shape[0] * laser.shape[1])}]
+             "passed": bool(share[1] >= .99), "verdict": "PASS-TOL" if share[1] >= .99 else "FAIL",
+             "samples_factor": None, "pixels": int(laser.shape[0] * laser.shape[1])}]
 
 
 GLASS_RINGS_MM = ((0, 2), (2, 5), (5, 10), (10, 20), (20, 35), (35, 48), (55, 70))
@@ -338,7 +375,7 @@ def check_glass(img, packets, engine="studio-glsl", reference=None):
             row = _row(f"{key}: floor r {lo}-{hi} mm, glass / open", m, np.full(3, rg / ro), se, .03,
                        pixels=int(sel.sum()))
             if hi <= GATHER_INFORMATIONAL_MM:
-                row.update(passed=None, note="inside the photon gather kernel: informational")
+                _info(row, note="inside the photon gather kernel: informational")
             rows.append(row)
             if hi <= 48:
                 inner.append((m, se, ro))
@@ -383,7 +420,7 @@ def check_prism(img, packets, engine="studio-glsl"):
     spread = measured["prism_405"] - measured["prism_633"]
     g = packets["prism_633"]["geometry"]
     bk_spread = prism_spot_x(g, float(bk7.n_at(.405))) - prism_spot_x(g, float(bk7.n_at(.633)))
-    rows.append(_row("405-633 nm spot separation (m) vs BK7 dispersion", spread, bk_spread, 0.0, .003, relative=False))
+    rows.append(_row("405-633 nm spot separation (m) vs BK7 dispersion", spread, bk_spread, float("nan"), .003, relative=False))
     return rows
 
 
@@ -402,13 +439,13 @@ def _prism_dispersion(img, packets, family, gate):
             n = float(bk7.n_at(nm / 1000)); at[kind][key] = prism_spot_x(g, n)
             label = f"its {band:.0f} nm band" if kind == "band" else "the line itself"
             row = _row(f"{lam:.0f} nm spot x (m) vs BK7 at {label}, n={n:.4f}", x, at[kind][key], nan, .003, relative=False)
-            if kind != gate: row["passed"] = None
+            if kind != gate: _info(row)
             rows.append(row)
     spread = measured[keys[2]] - measured[keys[0]]
     for kind in ("band", "line"):
         row = _row(f"405-633 nm spot separation (m) vs BK7 at the {'band centres' if kind == 'band' else 'lines'}",
-                   spread, at[kind][keys[2]] - at[kind][keys[0]], 0.0, .003, relative=False)
-        if kind != gate: row["passed"] = None
+                   spread, at[kind][keys[2]] - at[kind][keys[0]], float("nan"), .003, relative=False)
+        if kind != gate: _info(row)
         rows.append(row)
     return rows
 
@@ -488,39 +525,41 @@ def newton_kernel_variance(sc):
 
 def check_newton(img, packets, engine="studio-glsl"):
     """White light through the SF5 prism: each band's centroid across the card against the
-    SF5 trace weighted by the lamp's spectrum inside that band's bin (continuous photons).
-    Each band's rms width across the card must match the in-bin spread plus the slit image and
+    SF5 trace weighted by the number of the lamp's photons the dichroic prism back sends to
+    that band's sensor (camera_software.sensor_back.DichroicPrismBack: spectral power x
+    wavelength inside the sensor's range; continuous photons).
+    Each band's rms width across the card must match the in-range spread plus the slit image and
     the gather disc (15 %); the discrete rung (every photon at its band centre) would leave only
     the slit image and disc.  Discrete positions and widths are reported (INFO)."""
-    from .studio_named_emitters import named_emitter, transport_band_edges
+    from camera_software.sensor_back import DichroicPrismBack
+    from .studio_named_emitters import named_emitter
     sc = packets["newton_sf5_card"]
     measured, width = newton_card_centroids(img["newton_sf5_card"], sc)
     slit_var = newton_slit_image_variance(sc) + newton_kernel_variance(sc)
     record = named_emitter("led_cool_white")[0]
     lam = np.asarray(record["wavelengths_nm"], float); spd = np.asarray(record["spectral_power"], float)
     s = newton_card_positions(sc, lam)
-    wl = (.45, .55, .65); order, edges = transport_band_edges(wl)
-    channel = {0: 0, 1: 1, 2: 2}                     # image channel k = film centre 650/550/450 nm
-    centre_nm = (650.0, 550.0, 450.0)
+    photons = DichroicPrismBack.photons(spd, lam)    # per nm; image channel k = sensor k
+    sensor = DichroicPrismBack.sensor_of(lam)
+    centre_nm = DichroicPrismBack.LINE_NM
     rows, cont, disc, spread = [], np.zeros(3), np.zeros(3), np.zeros(3)
-    for k, (lo, hi) in enumerate(zip(edges[:-1], edges[1:])):
-        nm = 1000 * wl[order[k]]; ch = centre_nm.index(nm)
-        sel = (lam >= lo) & (lam < hi)
-        cont[ch] = float((s[sel] * spd[sel]).sum() / spd[sel].sum())
-        spread[ch] = float((spd[sel] * (s[sel] - cont[ch]) ** 2).sum() / spd[sel].sum())
+    for ch, nm in enumerate(centre_nm):
+        sel = sensor == ch
+        cont[ch] = float((s[sel] * photons[sel]).sum() / photons[sel].sum())
+        spread[ch] = float((photons[sel] * (s[sel] - cont[ch]) ** 2).sum() / photons[sel].sum())
         disc[ch] = float(newton_card_positions(sc, [nm])[0])
     nan = float("nan")
     for ch, nm in enumerate(centre_nm):
-        lo, hi = {650.0: (600, 750), 550.0: (500, 600), 450.0: (380, 500)}[nm]
-        rows.append(_row(f"{lo}-{hi} nm band centroid across the card (m) vs SF5, lamp spectrum in the bin",
+        lo, hi = (f"{v:.0f}" for v in DichroicPrismBack.sensor_range_nm(ch))
+        rows.append(_row(f"{lo}-{hi} nm band centroid across the card (m) vs SF5, lamp photons on the sensor",
                          measured[ch], cont[ch], nan, .003, relative=False))
         info = _row(f"{lo}-{hi} nm band centroid across the card (m) vs SF5 at {nm:.0f} nm (discrete)",
-                    measured[ch], disc[ch], nan, .003, relative=False); info["passed"] = None
+                    measured[ch], disc[ch], nan, .003, relative=False); _info(info)
         rows.append(info)
-        for kind, var in (("lamp spectrum in the bin", spread[ch] + slit_var), (f"{nm:.0f} nm alone (discrete)", slit_var)):
+        for kind, var in (("lamp photons on the sensor", spread[ch] + slit_var), (f"{nm:.0f} nm alone (discrete)", slit_var)):
             w = _row(f"{lo}-{hi} nm band width (rms, m) across the card vs SF5, {kind}, plus the slit image and gather disc",
                      width[ch], float(np.sqrt(var)), nan, .15)
-            if "discrete" in kind: w["passed"] = None
+            if "discrete" in kind: _info(w)
             rows.append(w)
     rows.append(_row("blue-red band centroid spread across the card (m) vs SF5",
                      measured[2] - measured[0], cont[2] - cont[0], nan, .003, relative=False))
@@ -552,6 +591,15 @@ def check_convergence(by_spp, packets_by_spp, engine="studio-glsl"):
         r, se = ratio_se(m - d, v - d, sel)
         rows.append(_row(f"{spp:5d} samples/pixel: reflected / image lamp", r, np.full(3, .85), se, .02,
                          spp=spp, abs_error=np.abs(r - .85).round(5).tolist()))
+    # Convergence protocol (STUDIO_CALIBRATION_IMAGE_STANDARD.md): the error bar falls as
+    # 1/sqrt(samples), log-log slope -0.5 +- 0.15 per band; a flatter slope means a bias floor
+    # (gather kernel, frozen population) that more samples will not remove.
+    spp = np.asarray(sorted(by_spp), float)
+    se = np.asarray([r["se"] for r in rows], float)
+    if len(spp) >= 3 and np.all(np.isfinite(se)) and np.all(se > 0):
+        slope = np.polyfit(np.log(spp), np.log(se), 1)[0]
+        rows.append(_row("error bar against samples/pixel: log-log slope", slope, np.full(slope.shape, -.5),
+                         np.full(slope.shape, np.nan), .15, relative=False))
     return rows
 
 

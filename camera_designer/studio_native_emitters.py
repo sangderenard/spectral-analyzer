@@ -320,9 +320,10 @@ def install_source_population(renderer,field,sensor,scene,wavelengths,settings,i
     if field.get('forward_response_owner') is not None:
         field['response_identity']['population_index']=int(index)
         field['response_identity']['source_population_seed']=int(seed)
-    record=field['directional_record']
-    # Stable geometry + current population; aggregate provenance is separate.
-    import hashlib
-    base=record.setdefault('source_population_scene_base',record['scene_sha256'])
-    record['scene_sha256']=hashlib.sha256(bytes.fromhex(base)+rows.tobytes()).hexdigest()
+    record=field.get('directional_record')
+    if record is not None:
+        # Stable geometry + current population; aggregate provenance is separate.
+        import hashlib
+        base=record.setdefault('source_population_scene_base',record['scene_sha256'])
+        record['scene_sha256']=hashlib.sha256(bytes.fromhex(base)+rows.tobytes()).hexdigest()
     return rows

@@ -870,6 +870,18 @@ def run(payload: Path, config_path: Path, output: Path, *,
     geom, shade, mat_buf, triangles, contexts, _, bounds, sources = scene
     white_lines = scene_white_lines(config.get('fixtures')) if transport in ('fixed:3', 'fixed:4') else None  # authored gains, not the timed-exposure probe gains
     if surface_transport is not None:geometry_stats['surface_transport']=surface_transport
+    # Caustic photons replace the frozen forward-voxel read (studio_caustic_photons).
+    from camera_designer.studio_caustic_photons import settings as caustic_settings, VERSION as CAUSTIC_VERSION
+    caustic_eligible=(surface_transport is not None and transport=='fixed:3'
+        and bool(geometry_stats.get('emissive_sampling')) and not config.get('live') and not cooperative
+        and lane_cameras is None and timed_frames is None and not receive_light_field and not response_requested)
+    caustic_options=caustic_settings(config,default_on=caustic_eligible)
+    if caustic_options is not None:
+        if not caustic_eligible:
+            raise ValueError('caustic photons need one ordinary fixed:3 native-emitter Studio photograph')
+        geometry_stats['caustic_photons']=dict(caustic_options,module=CAUSTIC_VERSION)
+        geometry_stats['emissive_sampling']=dict(geometry_stats['emissive_sampling'],
+            camera_estimator='area NEE (L D), caustic photons (L S+ D), camera paths (E S* L and indirect)',voxel_field_in_image=False)
     preparation_status["geometry_stats"] = geometry_stats
     effective_config["geometry_stats"] = geometry_stats
     effective_config["camera_geometry_version"] = CAMERA_GEOMETRY_VERSION
@@ -951,9 +963,35 @@ def run(payload: Path, config_path: Path, output: Path, *,
             forward_response_reserved_bytes=response_reservation['total']) if response_requested else {}),
         directional_quantization_divisor=(16777216 if config.get('emitter_sampling',{}).get('refresh_each_sweep') else 65535),
         volume_extinction=volume_extinction,
+        caustic_photons=caustic_options is not None,
     )
     if state is None:
         raise RuntimeError("Spectral GPU ray-field shader did not link")
+    photon_map=None
+    if caustic_options is not None:
+        from camera_designer.studio_caustic_photons import CausticPhotonMap
+        photon_map=CausticPhotonMap(caustic_options,bounds)
+        from camera_designer.studio_native_emitters import sampling_settings as _photon_root_settings
+        photon_root_settings=_photon_root_settings(config)
+    def rebake_photons(accumulator):
+        # Expire the map: new native roots (emission points, directions) and
+        # a new seed for every pass, then the next radius of the schedule.
+        from camera_designer.studio_native_emitters import install_source_population
+        index=photon_map.passes+1
+        rays=int(photon_map.options['rays'])
+        rays=max(len(scene[7]),rays-rays%max(1,len(scene[7])))
+        install_source_population(renderer,state,accumulator,scene,wavelengths,photon_root_settings,index,ray_jobs=rays)
+        # One native root per photon, an independent population per pass
+        # (the native seed rotates the point set; 42 is never used here).
+        from camera_designer.studio_native_emitters import native_emissive_sources
+        photon_seed=(photon_root_settings['seed']+0x40000000+index)%2147483648
+        roots=native_emissive_sources(scene,wavelengths,ray_budget=rays,seed=photon_seed)
+        def pump(n):
+            renderer._clear_prebuilt(state)
+            state['_pump_seed']=(7919*index+101)&0x7FFFFFFF
+            renderer._gpu_pump_prebuilt(state,n_rays=n)
+        with photon_map.emit_from(state,roots) as n_roots:
+            return photon_map.rebake(state,pump,n_sources=n_roots)
     if response_requested:
         state["response_lineage"]=response_lineage
         response_holder['state']=state
@@ -1138,6 +1176,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
             volume_extinction=sensor_state.get("volume_extinction"),
             surface_transport=surface_transport,
             compound_lens_spec=compound_lens_spec,
+            caustic_photons=photon_map if lane is None else None,
             **({"light_field_information":response_owner} if response_owner is not None else {}),
         )
         if response_requested:sensor_state['response_camera_accumulator']=accumulator
@@ -1385,7 +1424,12 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     lane['accumulator'] = None
                 accumulator = None
                 continue
-            if tiles and work_index == 0:
+            if photon_map is not None:
+                # Every tile (or frame) restarts the same radius schedule and
+                # root populations, so tiles carry the same bias at seams.
+                photon_map.passes=0
+                if tiles:tiles={**tiles,"forward_field":"caustic photons re-baked every sweep"}
+            elif tiles and work_index == 0:
                 # Surface reception also samples the forward field. Pumping it
                 # between tiles brightens later windows even after SPP division.
                 # Every tile shares this exact existing 8192-ray prepared field.
@@ -1400,7 +1444,11 @@ def run(payload: Path, config_path: Path, output: Path, *,
             frame_epochs = 0
             tile_sensor_sites = 0
             while True:
-                if not tiles:
+                if photon_map is not None:
+                    if accumulator._row_off == 0:
+                        photon_pass=rebake_photons(accumulator)
+                        field_ray_jobs += photon_pass['rays']
+                elif not tiles:
                     renderer._gpu_pump_prebuilt(state, n_rays=8192)
                     field_ray_jobs += 8192 if state.get('n_sources') else 0
                 if cooperative_pump is not None:
@@ -1423,7 +1471,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 if epoch % 8 == 0:
                     # Do not queue an unbounded number of epochs ahead of the GPU.
                     glFinish()
-                if not tiles and epoch % 4096 == 0:
+                if photon_map is None and not tiles and epoch % 4096 == 0:
                     # R32UI forward voxels must not overflow during long exposures.
                     glFinish()
                     seed = state["_pump_seed"]
@@ -1465,6 +1513,10 @@ def run(payload: Path, config_path: Path, output: Path, *,
                                        gamma=gamma, film_response=film_response,
                                        display_params=display_params,
                                        publish_status=field_publisher is None)
+                    if photon_map is not None:
+                        status['caustic_photons']=dict(photon_map.last)
+                        if not tiles and field_publisher is None and cooperative_pump is None:
+                            _atomic_json(work_output / 'status.json', status)
                     if field_publisher is not None:
                         exported = field_publisher.snapshot(renderer, state,
                             sweep=epoch, sensor_samples=accumulator._pass, ray_jobs=field_ray_jobs,

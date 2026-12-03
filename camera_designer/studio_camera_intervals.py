@@ -92,7 +92,8 @@ void sci_boundary(uint o,bool ok,vec3 rd,int medium,float factor) {
     def stage_marker(stage):
         return f'if(sci_first_interval)sci_first_stage={stage};if(sci_row!=0xffffffffu)sci_words[sci_row+41u]=uint(sci_first_stage);'
     source = _once(source, 'if(studio_boundary(tri)) {', 'if(studio_boundary(tri)) {' + stage_marker(2))
-    source = _once(source, 'if (opacity < 0.999) {', 'if (opacity < 0.999) {' + stage_marker(2))
+    glass = 'if (opacity < 0.999 && rand01(rng) >= opacity) {'
+    source = _once(source, glass, glass + stage_marker(2))
     source = _once(source, 'float survival = spectral_reflector ?', stage_marker(1) + 'float survival = spectral_reflector ?')
     source = _once(source, 'if(tri.mat_out.w>=0.999)break;', 'if(tri.mat_out.w>=0.999){'+stage_marker(1)+'break;}')
     source = _once(source, 'if (opacity >= 0.999) break;', 'if (opacity >= 0.999) {'+stage_marker(1)+'break;}')

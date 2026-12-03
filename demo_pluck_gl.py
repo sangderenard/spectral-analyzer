@@ -4244,31 +4244,11 @@ void sensor_main(uint ray_id, inout uint rng) {
         float opacity      = clamp(tri.mat_out.w, 0.0, 1.0);
         float cos_theta    = max(0.0, dot(-rd, n));
 
-        if (opacity < 0.999) {
-            // ── Refractive surface: forward rays bend through glass ───────────
-            // Energy splats at the surface entry; ray continues refracted.
-            float eta      = interior ? ior : (1.0 / ior);
-            float cos_t_sq = 1.0 - eta * eta * (1.0 - cos_theta * cos_theta);
-            float fresnel_r;
-            vec3  refr_dir;
-            if (cos_t_sq <= 0.0) {
-                fresnel_r = 1.0;
-                refr_dir  = rd;
-            } else {
-                float cos_t = sqrt(cos_t_sq);
-                float rs = (cos_theta - ior * cos_t) / max(cos_theta + ior * cos_t, 1e-6);
-                float rp = (ior * cos_theta - cos_t) / max(ior * cos_theta + cos_t, 1e-6);
-                fresnel_r = clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
-                refr_dir  = normalize(refract(rd, n, eta));
-            }
-            float p_reflect = mix(fresnel_r, 1.0, opacity);
-            if (rand01(rng) < p_reflect) {
-                rd = normalize(reflect(rd, n));
-                if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
-            } else {
-                rd = refr_dir;
-                cone_pdf *= (1.0 - fresnel_r);
-            }
+        if (opacity < 0.999 && rand01(rng) >= opacity) {
+            // ── Refractive surface: the shared smooth-dielectric law ─────────
+            bool transmitted;
+            path_weight *= studio_legacy_glass(rd, geom_n, ior, rand01(rng), transmitted);
+            if (transmitted) cone_pdf *= (1.0 - studio_last_fresnel);
             ro = hp + rd * (studio_media_enabled()?1e-6:1e-5);
         } else {
             // ── Opaque surface ─────────────────────────────────────────────────
@@ -4293,7 +4273,6 @@ void sensor_main(uint ray_id, inout uint rng) {
                 cone_pdf *= max(0.05, 1.0 / PI);
             } else {
                 rd = normalize(reflect(rd, n));
-                if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
                 cone_pdf *= max(0.05, 1.0 - diffusion);
             }
             ro = hp + rd * (studio_media_enabled()?1e-6:1e-5);
@@ -4336,8 +4315,10 @@ void main() {
     vec4 packet = _prebaked.packet;   // .x=freq_hz, .y=phase(pre-baked), .z=energy, .w=0
 
     int currentMedium=studio_origin_medium(ro,rd);
+    studio_path_reset(false);
     float path_len = 0.0;   // accumulated path length for near-field and context spreading
     for (int bounce = 0; bounce < uMaxBounces; ++bounce) {
+        if (studio_photon_path_done()) break;
         float best = 1e30;
         int hit = nearest_hit(ro, rd, best);
         if (hit < 0) break;
@@ -4359,6 +4340,7 @@ void main() {
         if(studio_boundary(tri)) {
             float factor;
             if(!studio_boundary_step(tri,rd,packet.x,rand01(rng),currentMedium,factor)) break;
+            if(studio_boundary_optical) studio_path_event_specular();
             ro=hp+rd*1e-6;path_len+=best;
             if (packet.z < 0.002) break;
             continue;
@@ -4477,6 +4459,7 @@ void main() {
                             w_sum_f   += w_f;
                         }
                         rd = normalize(blended_f / max(w_sum_f, 1e-12));
+                        studio_path_event_specular();
                         ro = hp + rd * (studio_media_enabled()?1e-6:1e-5);
                         path_len += best;
                         packet.y += best * packet.x * 0.000021;
@@ -4487,54 +4470,36 @@ void main() {
             }
         }
 
-        if (opacity < 0.999) {
-            // Refractive: bend the forward ray through the medium
-            float eta      = interior_face ? ior : (1.0 / ior);
-            float cos_t_sq = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
-            if (cos_t_sq <= 0.0) {
-                rd = normalize(reflect(rd, n));
-                if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
-            } else {
-                float cos_t = sqrt(cos_t_sq);
-                float rs = (cos_i - ior * cos_t) / max(cos_i + ior * cos_t, 1e-6);
-                float rp = (ior * cos_i - cos_t) / max(ior * cos_i + cos_t, 1e-6);
-                float fr  = clamp(0.5 * (rs*rs + rp*rp), 0.0, 1.0);
-                float p_r = mix(fr, 1.0, opacity);
-                if (rand01(rng) < p_r) {
-                    rd = normalize(reflect(rd, n));
-                    if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
-                } else {
-                    rd = normalize(refract(rd, n, eta));
-                    // Bulk colour of the medium: a material that is blue
-                    // glass (albedo's blue channel high, others low) must
-                    // transmit a blue-band ray almost unabsorbed and a
-                    // red-band ray strongly absorbed, over this material's
-                    // own distance scale (absorption, authored per
-                    // material). Previously only the achromatic Fresnel
-                    // transmittance (1-fr) applied here -- a material's
-                    // authored colour never tinted the light that actually
-                    // passed through it, only light it diffusely reflected.
-                    float chroma = studio_surface_spectrum(tri, packet.x);
-                    float medium_decay = exp(-absorption * best * (1.0 - chroma));
-                    packet.z *= (1.0 - fr) * medium_decay;
-                }
-            }
+        // Bulk colour of untagged glass: Beer absorption over the segment that
+        // was inside it (this hit seen from the interior), whatever happens next.
+        if (opacity < 0.999 && interior_face)
+            packet.z *= exp(-absorption * best * (1.0 - studio_surface_spectrum(tri, packet.x)));
+        // Non-delta receivers record caustic photons (studio_specular_laws).
+        if (!spectral_reflector && opacity > 0.001 && diffusion > 0.0)
+            studio_path_vertex(hp, n, rd, packet, tri);
+        if (opacity < 0.999 && rand01(rng) >= opacity) {
+            // Untagged glass: the shared smooth-dielectric law (analog Fresnel).
+            bool transmitted;
+            float unused_camera_factor = studio_legacy_glass(rd, geom_n, ior, rand01(rng), transmitted);
+            studio_path_event_specular();
         } else if(studio_rough_conductor(tri)) {
             vec3 outgoing;float vh;
             float weight=studio_conductor_sample(tri,rd,n,vec2(rand01(rng),rand01(rng)),outgoing,vh);
             if(weight<=0.0)break;
             packet.z*=weight*studio_reflector_rho(tri,packet.x,vh);rd=outgoing;
+            studio_path_event_specular();
         } else {
-            // Opaque: diffuse or specular bounce
+            // Opaque (or the opaque fraction of partly opaque glass): diffuse
+            // or mirror lobe. A mirror reflection about the facing normal
+            // never points into the surface.
             if (rand01(rng) < diffusion) {
                 rd = cosine_dir(rand01(rng), rand01(rng), n);
+                studio_path_event_diffuse();
             } else {
                 rd = normalize(reflect(rd, n));
-                if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
+                studio_path_event_specular();
             }
-            float band_decay = (diffuse_surface || spectral_reflector) ? 1.0 : exp(-absorption * best * clamp(packet.x / 440.0, 0.25, 8.0));
-            float dist_falloff = (diffuse_surface || spectral_reflector) ? 1.0 : 1.0 / (1.0 + 0.08 * best);
-            packet.z *= reflectivity * band_decay * dist_falloff;
+            packet.z *= reflectivity;
         }
         ro = hp + rd * (studio_media_enabled()?1e-6:1e-5);
         path_len += best;
@@ -4558,6 +4523,8 @@ void reactive_main(uint gid, inout uint rng) {
     int   bounces_rem  = int(floatBitsToUint(pr.dir_bounces.w));
     vec4  packet       = pr.packet;
     int currentMedium=studio_origin_medium(ro,rd);
+    // Secondaries start at a diffuse re-emission or an edge: never caustic photons.
+    studio_path_reset(true);
 
     for (int bounce = 0; bounce < min(bounces_rem, uMaxBounces); ++bounce) {
         float best;
@@ -4667,27 +4634,13 @@ void reactive_main(uint gid, inout uint rng) {
         }
 
         // Bounce (no reactive queuing from reactive pass — PRAY_NO_REACTIVE)
-        if (opacity < 0.999) {
-            float eta      = interior_face ? ior : (1.0 / ior);
-            float cos_t_sq = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
-            if (cos_t_sq <= 0.0) {
-                rd = normalize(reflect(rd, n));
-                if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
-            } else {
-                float cos_t = sqrt(cos_t_sq);
-                float rs = (cos_i - ior * cos_t) / max(cos_i + ior * cos_t, 1e-6);
-                float rp = (ior * cos_i - cos_t) / max(ior * cos_i + cos_t, 1e-6);
-                float fr  = clamp(0.5 * (rs*rs + rp*rp), 0.0, 1.0);
-                if (rand01(rng) < mix(fr, 1.0, opacity)) {
-                    rd = normalize(reflect(rd, n));
-                    if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
-                } else {
-                    rd = normalize(refract(rd, n, eta));
-                    float chroma = studio_surface_spectrum(tri, packet.x);
-                    float medium_decay = exp(-absorption * best * (1.0 - chroma));
-                    packet.z *= (1.0 - fr) * medium_decay;
-                }
-            }
+        // Same laws as the forward pass: Beer inside untagged glass, the
+        // shared smooth dielectric, mirror lobes that never resample.
+        if (opacity < 0.999 && interior_face)
+            packet.z *= exp(-absorption * best * (1.0 - studio_surface_spectrum(tri, packet.x)));
+        if (opacity < 0.999 && rand01(rng) >= opacity) {
+            bool transmitted;
+            float unused_camera_factor = studio_legacy_glass(rd, geom_n, ior, rand01(rng), transmitted);
         } else if(studio_rough_conductor(tri)) {
             vec3 outgoing;float vh;
             float weight=studio_conductor_sample(tri,rd,n,vec2(rand01(rng),rand01(rng)),outgoing,vh);
@@ -4698,11 +4651,8 @@ void reactive_main(uint gid, inout uint rng) {
                 rd = cosine_dir(rand01(rng), rand01(rng), n);
             } else {
                 rd = normalize(reflect(rd, n));
-                if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
             }
-            float band_decay   = (diffuse_surface || spectral_reflector) ? 1.0 : exp(-absorption * best * clamp(packet.x / 440.0, 0.25, 8.0));
-            float dist_falloff = (diffuse_surface || spectral_reflector) ? 1.0 : 1.0 / (1.0 + 0.08 * best);
-            packet.z *= reflectivity * band_decay * dist_falloff;
+            packet.z *= reflectivity;
         }
         ro = hp + rd * (studio_media_enabled()?1e-6:1e-5);
         packet.y += best * packet.x * 0.000021;
@@ -5340,6 +5290,8 @@ void main() {
         // Disjoint estimators: NEE owns the next emitter after a diffuse
         // scatter. Camera and delta/specular emitter hits retain emission.
         bool emission_via_bsdf = true;
+        // One band per path after the first dispersive crossing (hero band).
+        int hero_band = compound_band;
         for (int i = 0; i < 8; i++)
             throughput[i] = compound_band < 0 ? 1.0 :
                 (i == compound_band ? compound_transmission * float(nl) : 0.0);
@@ -5354,7 +5306,9 @@ void main() {
 
             float vol_in, vol_out;
             bool in_box = box_intersect(ro, rd, uBoxMin, uBoxMax, vol_in, vol_out);
-            if (in_box && currentMedium<0) {
+            // The air glow reads the forward voxel field; caustic photon
+            // transport has no such field (studio_caustic_photons).
+            if (STUDIO_CAUSTICS == 0 && in_box && currentMedium<0) {
                 float march_end = (hit_id >= 0) ? min(surf_t, vol_out) : vol_out;
                 float step_jitter = fract(
                     sin(float(sensor_px.x)*127.1 + float(sensor_px.y)*311.7 + float(s)*7.3) * 43758.5453);
@@ -5386,10 +5340,20 @@ void main() {
             }
             if(studio_boundary(tri)) {
                 float factor;
-                float frequency=uFixed3Transport!=0?studio_band_frequency(0):uLayerCentersHz[0];
+                if(hero_band<0 && uFixed3Transport!=0 && studio_boundary_dispersive(tri,rd,currentMedium,nl)) {
+                    int carried=0;
+                    for(int i=0;i<nl;++i) if(throughput[i]>0.0) ++carried;
+                    int pick=min(int(floor(rand01(rng)*float(carried))),max(carried-1,0)),k=0;
+                    for(int i=0;i<nl;++i) if(throughput[i]>0.0) {if(k==pick)hero_band=i;++k;}
+                    for(int i=0;i<nl;++i) throughput[i]=(i==hero_band)?throughput[i]*float(carried):0.0;
+                }
+                int law_band=max(hero_band,0);
+                float frequency=uFixed3Transport!=0?studio_band_frequency(law_band):uLayerCentersHz[law_band];
                 if(!studio_boundary_step(tri,rd,frequency,rand01(rng),currentMedium,factor)) break;
                 for(int i=0;i<nl;++i)throughput[i]*=factor;
-                emission_via_bsdf = true;
+                // After a diffuse vertex, light through a specular chain to the
+                // lamp is a caustic photon's (L S+ D), not this path's.
+                if(studio_boundary_optical) emission_via_bsdf = emission_via_bsdf || STUDIO_CAUSTICS == 0;
                 ro=hp+rd*1e-6;
                 continue;
             }
@@ -5440,13 +5404,23 @@ void main() {
                 float area_factor = 0.0;
                 int area_tri = -1;
                 float direct = (uSourceCount > 0) ? sample_direct_light(hp, n, rng, direct_freq, direct_bands, area_factor, area_tri) : 0.0;
+                float caustic_e[8];
+#if STUDIO_CAUSTICS
+                // Caustic photons (L S+ D) at this vertex, same units as NEE.
+                studio_caustic_irradiance(hp, n, tri, caustic_e);
+#endif
                 for (int i = 0; i < nl; i++) {
                     vec3  lc = get_layer_light(i);
                     float aw = dot(surf_albedo, lc) / max(dot(lc, lc), 1e-6);
                     if (uFixed3Transport != 0)
                         aw = studio_surface_spectrum(tri, studio_band_frequency(i));
+#if STUDIO_CAUSTICS
+                    lum[i] += throughput[i] * caustic_e[i] * diff / PI * refl
+                              * clamp(aw, 0.0, 1.0) * opacity;
+#else
                     lum[i] += throughput[i] * sample_layer_energy(hp, i) * refl * cos_in
                               * clamp(aw, 0.0, 1.0) * opacity;
+#endif
                     // Direct next-event sample: the resolution-independent
                     // counterpart to the voxel-field term above. See
                     // sample_direct_light() for why opaque surfaces need it.
@@ -5475,43 +5449,21 @@ void main() {
                 }
             }
 
-            if (opacity < 0.999) {
-                emission_via_bsdf = true;
-                // ── Transparent / refractive surface ─────────────────────────
-                float eta = interior ? ior : (1.0 / ior);
-                float cos_i = cos_in;
-                float cos_t_sq = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
-
-                float fresnel_r;
-                vec3  refr_dir;
-                if (cos_t_sq <= 0.0) {
-                    fresnel_r = 1.0;  // total internal reflection
-                    refr_dir  = rd;   // unused
-                } else {
-                    float cos_t = sqrt(cos_t_sq);
-                    float rs = (cos_i - ior * cos_t) / max(cos_i + ior * cos_t, 1e-6);
-                    float rp = (ior * cos_i - cos_t) / max(ior * cos_i + cos_t, 1e-6);
-                    fresnel_r = clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
-                    refr_dir  = normalize(refract(rd, n, eta));
+            // Bulk colour of untagged glass: Beer absorption over the segment
+            // that was inside it, whatever happens at this face.
+            if (opacity < 0.999 && interior)
+                for (int i = 0; i < nl; i++) {
+                    float chan = layer_transmit_spectrum(tri, i);
+                    throughput[i] *= exp(-abso * surf_t * (1.0 - chan));
                 }
-
-                float p_reflect = mix(fresnel_r, 1.0, opacity);
-                if (rand01(rng) < p_reflect) {
-                    rd = normalize(reflect(rd, n));
-                    if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
-                } else {
-                    rd = refr_dir;
-                    // The medium's own colour tints light that actually
-                    // transmits through it -- previously this branch left
-                    // throughput untouched entirely (glass was perfectly,
-                    // infinitely clear), so a coloured transmissive
-                    // material's albedo never showed up in anything seen
-                    // THROUGH it, only in what it diffusely reflected.
-                    for (int i = 0; i < nl; i++) {
-                        float chan = layer_transmit_spectrum(tri, i);
-                        throughput[i] *= exp(-abso * surf_t * (1.0 - chan));
-                    }
-                }
+            if (opacity < 0.999 && rand01(rng) >= opacity) {
+                // ── Untagged glass: the shared smooth-dielectric law ─────────
+                // Its opaque fraction (NEE above, weighted by opacity) takes
+                // the opaque branch below with probability opacity.
+                bool transmitted;
+                float glass_factor = studio_legacy_glass(rd, geom_n, ior, rand01(rng), transmitted);
+                for (int i = 0; i < nl; i++) throughput[i] *= glass_factor;
+                emission_via_bsdf = emission_via_bsdf || STUDIO_CAUSTICS == 0;
                 ro = hp + rd * (studio_media_enabled()?1e-6:1e-5);
             } else {
                 // ── Opaque surface ────────────────────────────────────────────
@@ -5533,14 +5485,15 @@ void main() {
                 for (int i = 0; i < nl; i++) tp_after = max(tp_after, throughput[i]);
                 if (tp_after < 0.005) break;
 
-                emission_via_bsdf = rough_conductor || rand01(rng) >= diff;
+                bool specular_lobe = rough_conductor || rand01(rng) >= diff;
+                // NEE owns the lamp after a diffuse lobe; caustic photons own
+                // it after a diffuse lobe followed by specular events.
+                emission_via_bsdf = specular_lobe && (emission_via_bsdf || STUDIO_CAUSTICS == 0);
                 if(rough_conductor)rd=conductor_out;
-                else if (!emission_via_bsdf)
+                else if (!specular_lobe)
                     rd = cosine_dir(rand01(rng), rand01(rng), n);
-                else {
+                else
                     rd = normalize(reflect(rd, n));
-                    if (dot(rd, n) < 0.0) rd = cosine_dir(rand01(rng), rand01(rng), n);
-                }
                 ro = hp + rd * (studio_media_enabled()?1e-6:1e-5);
             }
         }
@@ -7737,6 +7690,7 @@ def _gpu_ray_field_prebuilt(
     forward_response_identity: Optional[dict[str, object]] = None, # actual population/scene ancestry
     forward_response_reserved_bytes: Optional[int] = None, # measured external allocations
     directional_quantization_divisor: int = 65535, # v6 subject precision; scalar unchanged
+    caustic_photons: bool = False, # store L S+ D photons (studio_caustic_photons)
     light_field_region: Optional[dict[str, object]] = None, # derived subject ROI
     light_field_grid_size: Optional[int] = None, # v3 stays32; explicit root-sweep v4 defaults64
 ) -> Optional[dict[str, object]]:
@@ -8019,6 +7973,10 @@ def _gpu_ray_field_prebuilt(
                 if int(glGetBufferParameteriv(GL_SHADER_STORAGE_BUFFER,GL_BUFFER_SIZE))!=_pending_bytes:
                     raise MemoryError('native queue allocation incomplete')
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER,6,ssbo[6])
+        if caustic_photons:
+            if surface_transport is None:raise ValueError('caustic photons need the corrected Studio surface transport')
+            from camera_designer.studio_caustic_photons import with_caustic_photons
+            shader_source=with_caustic_photons(shader_source,camera=False)
         prog = _prog((shader_source, GL_COMPUTE_SHADER))
         prebuilt_linked=glGetProgramiv(prog,GL_LINK_STATUS)
     except BaseException:
@@ -8161,6 +8119,7 @@ def _gpu_ray_field_prebuilt(
         'tex_bands':      tex_bands,
         'directional_record': directional_record,
         'surface_transport': surface_transport,
+        'caustic_photons': bool(caustic_photons),
         'scalar_visit_buffer':scalar_visit_buffer,
         'forward_response_owner':response_owner,
         'scalar_columns':scalar_columns,
@@ -10397,7 +10356,7 @@ class SensorAccumulator:
                  full_sensor_size: tuple[int, int] | None = None,
                  sensor_origin: tuple[int, int] = (0, 0),
                  volume_extinction=None,surface_transport=None,camera_interval_observer=None,field_continuation=False,light_field_information=None,
-                 compound_lens_spec=None, projection="rectilinear"):
+                 compound_lens_spec=None, projection="rectilinear", caustic_photons=None):
         (self._w, self._h), self._full_sensor_size, self._sensor_origin = _sensor_tile_coordinates(
             sensor_w, sensor_h, full_sensor_size, sensor_origin)
         # Borrow the prebuilt field; its owner outlives every camera accumulator.
@@ -10450,6 +10409,11 @@ class SensorAccumulator:
             if light_field_information is not None and light_field_information.completed_samples:
                 from camera_designer.studio_completed_samples import with_completed_camera_samples
                 sensor_shader_source = with_completed_camera_samples(sensor_shader_source)
+        self._caustic_photons = caustic_photons
+        if caustic_photons is not None:
+            if surface_transport is None:raise ValueError('caustic gather needs the corrected Studio surface transport')
+            from camera_designer.studio_caustic_photons import with_caustic_photons
+            sensor_shader_source = with_caustic_photons(sensor_shader_source, camera=True)
         self._sensor_shader_source = sensor_shader_source
         self._tile_sampling = full_sensor_size is not None
         import math
@@ -11125,6 +11089,9 @@ class SensorAccumulator:
         _u1i(b'uSourceCount',     self._nee_source_count)
         _u1i(b'uNEEFullSpectrum', int(full_spectrum_nee))
         _u1i(b'uNEEAreaSources', int(self._nee_area_sources))
+        if getattr(self, '_caustic_photons', None) is not None:
+            if not self._nee_area_sources:raise ValueError('caustic photons own L S+ D only beside area NEE')
+            self._caustic_photons.bind_camera(self._prog)
         _u1i(b'uSamplesPerPixel', max(1, int(self._samples_per_pixel)))
         _u1i(b'uUseManifold', 2 if self._ssbo_compound_lens else 0)
         _u1i(b'uProjection', getattr(self, '_projection', 0))

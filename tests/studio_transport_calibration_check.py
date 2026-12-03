@@ -4,7 +4,7 @@ usage: python tests/studio_transport_calibration_check.py [--calibrations furnac
            [--engine studio-glsl] [--seeds 1,2] [--out DIR]
 
 Calibrations (camera_software/calibration_modes.py, routine "transport-orders"): mirror, glass,
-furnace, reciprocity, superposition, prism, prism_bk7, convergence.  Every scene is a transport-parity work
+furnace, reciprocity, superposition, prism, prism_bk7, prism_line, newton, convergence.  Every scene is a transport-parity work
 order (camera_designer.studio_transport_parity); products are cached in --out by order hash.
 Each calibration prints one line per measurement and writes <out>/<calibration>.png and .json.
 """
@@ -18,7 +18,7 @@ from camera_designer import studio_parity_scenes as scenes
 from camera_designer import studio_transport_calibrations as cal
 from camera_designer import studio_transport_parity as tp
 
-ORDER = ("furnace", "reciprocity", "superposition", "mirror", "glass", "prism", "prism_bk7", "convergence")
+ORDER = ("furnace", "reciprocity", "superposition", "mirror", "glass", "prism", "prism_bk7", "prism_line", "newton", "convergence")
 
 
 def render(names, engine, seeds, out, spp=None):

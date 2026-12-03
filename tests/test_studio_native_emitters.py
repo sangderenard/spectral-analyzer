@@ -237,3 +237,35 @@ def test_skinny_triangle_guard_uses_native_coordinate_precision():
     camera=area_nee_records(rows,*scene)
     area=np.linalg.norm(normal)/2
     assert camera[rows[:,7]==1,10].sum()==pytest.approx(area,rel=2e-6)
+
+
+def test_continuous_roots_sample_their_source_inside_the_band_bin():
+    # Continuous photons (2026-12-03): each root keeps its band's beta and takes a
+    # wavelength from its source's spectrum inside that band's transport bin.
+    from camera_designer import studio_parity_scenes as sc
+    from camera_designer.studio_photo_geometry import prepare_photo_geometry
+    from camera_designer.studio_native_emitters import native_emissive_sources, continuous_root_frequencies
+    wavelengths = (.45, .55, .65)
+    c = 299792458.
+    for name, line in (("prism_line_405", 405.), ("prism_line_633", 633.)):
+        cfg, payload, _ = sc.build(name)
+        scene = prepare_photo_geometry(cfg, payload["vertices"], payload["material_ids"], payload["pbr"],
+                                       prepare_sources=False)[0]
+        roots = native_emissive_sources(scene, wavelengths, ray_budget=2048, seed=5)
+        sampled = continuous_root_frequencies(roots, scene, wavelengths, seed=5)
+        np.testing.assert_array_equal(np.delete(sampled, 8, axis=1), np.delete(roots, 8, axis=1))
+        nm = c / sampled[:, 8].astype(float) * 1e9
+        assert abs(nm.mean() - line) < 0.05 and np.all(abs(nm - line) < 2.5)
+        again = continuous_root_frequencies(roots, scene, wavelengths, seed=5)
+        np.testing.assert_array_equal(again, sampled)
+    cfg, payload, _ = sc.build("superpose_led")
+    scene = prepare_photo_geometry(cfg, payload["vertices"], payload["material_ids"], payload["pbr"],
+                                   prepare_sources=False)[0]
+    roots = native_emissive_sources(scene, wavelengths, ray_budget=4096, seed=5)
+    sampled = continuous_root_frequencies(roots, scene, wavelengths, seed=5)
+    centre = c / roots[:, 8].astype(float) * 1e9
+    nm = c / sampled[:, 8].astype(float) * 1e9
+    for band, (lo, hi) in ((450., (380., 500.)), (550., (500., 600.)), (650., (600., 750.))):
+        pick = np.isclose(centre, band, atol=.01)
+        assert pick.any() and np.all((nm[pick] >= lo) & (nm[pick] <= hi))
+        assert nm[pick].std() > 15.0

@@ -117,7 +117,7 @@ def settings(config, *, default_on):
     if value is None or value is False:
         return None
     base = dict(version=1, rays=65536, radius_fraction=0.004, alpha=2.0 / 3.0,
-                capacity=1 << 20, visit_limit=65536)
+                capacity=1 << 20, visit_limit=65536, spectrum='band-lines')
     if value is not True:
         if not isinstance(value, dict) or not set(value) <= set(base) or value.get('version', 1) != 1:
             raise ValueError('invalid caustic_photons settings')
@@ -130,6 +130,11 @@ def settings(config, *, default_on):
         raise ValueError('caustic alpha must be in (0, 1)')
     if type(base['capacity']) is not int or not 1 << 12 <= base['capacity'] <= 1 << 23:
         raise ValueError('caustic capacity must be 4096..8388608')
+    # 'band-lines': every photon at its band centre (fixed transport as before).
+    # 'continuous': each photon at its own wavelength, drawn from its source's
+    # spectrum inside its band's bin (studio_native_emitters.continuous_root_frequencies).
+    if base['spectrum'] not in ('band-lines', 'continuous'):
+        raise ValueError("caustic photon spectrum must be 'band-lines' or 'continuous'")
     return base
 
 

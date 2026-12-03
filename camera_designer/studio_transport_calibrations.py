@@ -387,31 +387,143 @@ def check_prism(img, packets, engine="studio-glsl"):
     return rows
 
 
-def check_prism_bk7(img, packets, engine="studio-glsl"):
-    """Tagged boundary with N-BK7 n per transport band (canonical volume optics).  Discrete
-    transport refracts each line at its band centre's index: that is the gate.  The line's own
-    index (continuous transport) is reported beside it, as the next rung's target."""
+def _prism_dispersion(img, packets, family, gate):
+    """Tagged N-BK7 prism: spot centroids against BK7's Snell positions at the transport band
+    centre ('band') and at the line itself ('line').  `gate` names which one passes or fails;
+    the other is reported (INFO)."""
     from .optical_material import MATERIAL_CATALOG
     bk7 = MATERIAL_CATALOG["BK7"]
-    rows, measured, band_x, line_x = [], {}, {}, {}
-    for key in ("prism_bk7_633", "prism_bk7_532", "prism_bk7_405"):
+    keys = [f"prism_{family}_{nm}" for nm in (633, 532, 405)]
+    rows, measured, at = [], {}, {"band": {}, "line": {}}
+    for key in keys:
         sc = packets[key]; g = sc["geometry"]; nan = float("nan")
         x = measured[key] = prism_centroid(img[key], sc); lam = g["line_nm"]; band = transport_band_nm(sc, lam)
-        n_band, n_line = float(bk7.n_at(band / 1000)), float(bk7.n_at(lam / 1000))
-        band_x[key], line_x[key] = prism_spot_x(g, n_band), prism_spot_x(g, n_line)
-        rows.append(_row(f"{lam:.0f} nm spot x (m) vs BK7 at its {band:.0f} nm band, n={n_band:.4f}",
-                         x, band_x[key], nan, .003, relative=False))
-        row = _row(f"{lam:.0f} nm spot x (m) vs BK7 at the line itself, n={n_line:.4f} (continuous target)",
-                   x, line_x[key], nan, .003, relative=False)
-        row["passed"] = None
+        for kind, nm in (("band", band), ("line", lam)):
+            n = float(bk7.n_at(nm / 1000)); at[kind][key] = prism_spot_x(g, n)
+            label = f"its {band:.0f} nm band" if kind == "band" else "the line itself"
+            row = _row(f"{lam:.0f} nm spot x (m) vs BK7 at {label}, n={n:.4f}", x, at[kind][key], nan, .003, relative=False)
+            if kind != gate: row["passed"] = None
+            rows.append(row)
+    spread = measured[keys[2]] - measured[keys[0]]
+    for kind in ("band", "line"):
+        row = _row(f"405-633 nm spot separation (m) vs BK7 at the {'band centres' if kind == 'band' else 'lines'}",
+                   spread, at[kind][keys[2]] - at[kind][keys[0]], 0.0, .003, relative=False)
+        if kind != gate: row["passed"] = None
         rows.append(row)
-    spread = measured["prism_bk7_405"] - measured["prism_bk7_633"]
-    rows.append(_row("405-633 nm spot separation (m) vs BK7 at band centres", spread,
-                     band_x["prism_bk7_405"] - band_x["prism_bk7_633"], 0.0, .003, relative=False))
-    row = _row("405-633 nm spot separation (m) vs BK7 at the lines (continuous target)", spread,
-               line_x["prism_bk7_405"] - line_x["prism_bk7_633"], 0.0, .003, relative=False)
-    row["passed"] = None
-    rows.append(row)
+    return rows
+
+
+def check_prism_bk7(img, packets, engine="studio-glsl"):
+    """Band-line photons: each line refracts at its band centre's index (the discrete rung)."""
+    return _prism_dispersion(img, packets, "bk7", "band")
+
+
+def check_prism_line(img, packets, engine="studio-glsl"):
+    """Continuous photons: each line refracts at its own index (the continuous rung)."""
+    return _prism_dispersion(img, packets, "line", "line")
+
+
+def newton_card_positions(sc, wavelengths_nm):
+    """Where the beam's central ray lands across the Newton card (m along the card tangent,
+    0 = card centre) per wavelength: the SF5 Snell trace (studio_parity_scenes)."""
+    from . import studio_parity_scenes as scenes
+    g = sc["geometry"]; card = g["card"]
+    ref = scenes.newton_spectrum_reference(g["newton"], wavelengths_nm)
+    c = np.asarray(card["center"], float)[[0, 2]]; n = np.asarray(card["normal"], float)[[0, 2]]
+    t_axis = np.asarray(card["tangent"], float)[[0, 2]]
+    o, d = ref["exit"], ref["direction"]
+    t = ((c - o) @ n) / (d @ n)
+    return ((o + t[:, None] * d - c) @ t_axis)
+
+
+def newton_card_centroids(im, sc, bin_m=.001, window_m=.035):
+    """Per transport band (image channel): centroid and rms width across the card of the light
+    above the card's fill level.  Each channel is integrated over the card's height into a
+    profile along the card tangent (1 mm bins); the profile's median is the fill level; the
+    moments are taken within +-window_m of the profile's centroid, so pixel noise far from the
+    spectrum does not inflate the width."""
+    g = sc["geometry"]; card = g["card"]
+    eye, D, dw = pixel_rays(sc, im.shape)
+    c = np.asarray(card["center"], float); n = np.asarray(card["normal"], float)
+    tg = np.asarray(card["tangent"], float); height = g["newton"]["card"]["height"]
+    den = D @ n; t = np.where(den < -1e-9, ((c - eye) @ n) / np.where(den < -1e-9, den, -1), np.nan)
+    p = eye + np.nan_to_num(t)[..., None] * D
+    s = (p - c) @ tg; y = p[..., 1]; half = card["half_width"] * .97
+    on = np.isfinite(t) & (t > 0) & (np.abs(s) < half) & (y > .03 * height) & (y < .97 * height)
+    area = np.where(on, np.nan_to_num(t) ** 2 * dw / np.maximum(np.abs(den), 1e-9), 0.0)
+    edges = np.arange(-half, half + bin_m, bin_m); mid = .5 * (edges[:-1] + edges[1:])
+    cover = np.histogram(s[on], edges, weights=area[on])[0]
+    mean, std = [], []
+    for ch in range(3):
+        prof = np.histogram(s[on], edges, weights=(im[..., ch] * area)[on])[0] / np.maximum(cover, 1e-300)
+        prof = np.clip(prof - np.median(prof), 0, None)
+        m = float((mid * prof).sum() / max(prof.sum(), 1e-300))
+        for _ in range(3):
+            w = prof * (np.abs(mid - m) <= window_m); m = float((mid * w).sum() / max(w.sum(), 1e-300))
+        mean.append(m); std.append(float(np.sqrt((w * (mid - m) ** 2).sum() / max(w.sum(), 1e-300))))
+    return np.asarray(mean), np.asarray(std)
+
+
+def newton_slit_image_variance(sc):
+    """Variance (m^2) across the card of one wavelength's slit image: lamp strip and slit both
+    uniform, projected over the slit-to-card path (prism magnification ~1 at minimum deviation)."""
+    from . import studio_parity_scenes as scenes
+    N = sc["geometry"]["newton"]; L_lamp, S = N["lamp"], N["slit"]
+    d = S["x"] - L_lamp["center"][0]
+    exit_xz, _ = scenes.newton_spectrum_reference(N, [550.0])["central_exit"]
+    path = float(np.hypot(exit_xz[0] - S["x"], exit_xz[1])) + N["card"]["distance"]
+    return ((1 + path / d) * S["half_z"]) ** 2 / 3 + ((path / d) * L_lamp["half_z"]) ** 2 / 3
+
+
+def newton_kernel_variance(sc):
+    """Per-axis variance (m^2) of the photon gather disc at its first-pass radius
+    (radius_fraction x scene diagonal; later passes are narrower, so this bounds it)."""
+    from .studio_caustic_photons import settings
+    cfg = sc["config"]; opts = settings(cfg, default_on=True)
+    v = [np.asarray(tp.scene_payload(sc)["vertices"], float).reshape(-1, 3),
+         np.asarray(cfg["fixtures"]["vertices"], float).reshape(-1, 3)]
+    v = np.concatenate(v); r0 = float(opts["radius_fraction"]) * float(np.linalg.norm(v.max(0) - v.min(0)))
+    return r0 * r0 / 4
+
+
+def check_newton(img, packets, engine="studio-glsl"):
+    """White light through the SF5 prism: each band's centroid across the card against the
+    SF5 trace weighted by the lamp's spectrum inside that band's bin (continuous photons).
+    Each band's rms width across the card must match the in-bin spread plus the slit image and
+    the gather disc (15 %); the discrete rung (every photon at its band centre) would leave only
+    the slit image and disc.  Discrete positions and widths are reported (INFO)."""
+    from .studio_named_emitters import named_emitter, transport_band_edges
+    sc = packets["newton_sf5_card"]
+    measured, width = newton_card_centroids(img["newton_sf5_card"], sc)
+    slit_var = newton_slit_image_variance(sc) + newton_kernel_variance(sc)
+    record = named_emitter("led_cool_white")[0]
+    lam = np.asarray(record["wavelengths_nm"], float); spd = np.asarray(record["spectral_power"], float)
+    s = newton_card_positions(sc, lam)
+    wl = (.45, .55, .65); order, edges = transport_band_edges(wl)
+    channel = {0: 0, 1: 1, 2: 2}                     # image channel k = film centre 650/550/450 nm
+    centre_nm = (650.0, 550.0, 450.0)
+    rows, cont, disc, spread = [], np.zeros(3), np.zeros(3), np.zeros(3)
+    for k, (lo, hi) in enumerate(zip(edges[:-1], edges[1:])):
+        nm = 1000 * wl[order[k]]; ch = centre_nm.index(nm)
+        sel = (lam >= lo) & (lam < hi)
+        cont[ch] = float((s[sel] * spd[sel]).sum() / spd[sel].sum())
+        spread[ch] = float((spd[sel] * (s[sel] - cont[ch]) ** 2).sum() / spd[sel].sum())
+        disc[ch] = float(newton_card_positions(sc, [nm])[0])
+    nan = float("nan")
+    for ch, nm in enumerate(centre_nm):
+        lo, hi = {650.0: (600, 750), 550.0: (500, 600), 450.0: (380, 500)}[nm]
+        rows.append(_row(f"{lo}-{hi} nm band centroid across the card (m) vs SF5, lamp spectrum in the bin",
+                         measured[ch], cont[ch], nan, .003, relative=False))
+        info = _row(f"{lo}-{hi} nm band centroid across the card (m) vs SF5 at {nm:.0f} nm (discrete)",
+                    measured[ch], disc[ch], nan, .003, relative=False); info["passed"] = None
+        rows.append(info)
+        for kind, var in (("lamp spectrum in the bin", spread[ch] + slit_var), (f"{nm:.0f} nm alone (discrete)", slit_var)):
+            w = _row(f"{lo}-{hi} nm band width (rms, m) across the card vs SF5, {kind}, plus the slit image and gather disc",
+                     width[ch], float(np.sqrt(var)), nan, .15)
+            if "discrete" in kind: w["passed"] = None
+            rows.append(w)
+    rows.append(_row("blue-red band centroid spread across the card (m) vs SF5",
+                     measured[2] - measured[0], cont[2] - cont[0], nan, .003, relative=False))
     return rows
 
 
@@ -423,6 +535,8 @@ CALIBRATIONS = {
     "glass": (("glass_facet", "glass_exact", "glass_open"), check_glass),
     "prism": (("prism_633", "prism_532", "prism_405"), check_prism),
     "prism_bk7": (("prism_bk7_633", "prism_bk7_532", "prism_bk7_405"), check_prism_bk7),
+    "prism_line": (("prism_line_633", "prism_line_532", "prism_line_405"), check_prism_line),
+    "newton": (("newton_sf5", "newton_sf5_card"), check_newton),
 }
 CONVERGENCE_SPP = (16, 64, 256, 1024)
 

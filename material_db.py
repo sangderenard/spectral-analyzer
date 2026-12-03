@@ -1510,6 +1510,20 @@ class RemissionFeedbackEngine:
                 pbr_chunk[mat_id, 8:11] = rgb
 
 
+DISPERSION_KNOT_RANGE_NM = (380.0, 750.0)
+
+
+def dispersion_knots_hz(grid_hz):
+    """Visible knots appended after the transport bands for dispersive media:
+    evenly spaced in wavelength over DISPERSION_KNOT_RANGE_NM, as many as fit in
+    MAX_SPECTRAL_BANDS (none when the transport grid fills it)."""
+    count = MAX_SPECTRAL_BANDS - int(np.asarray(grid_hz).size)
+    if count < 2:
+        return np.zeros(0)
+    lo, hi = DISPERSION_KNOT_RANGE_NM
+    return 299792458.0 / (np.linspace(lo, hi, count) * 1e-9)
+
+
 class MaterialDatabase:
     """Central registry of materials.
 
@@ -1924,81 +1938,101 @@ class MaterialDatabase:
             if not np.all(np.isfinite(grid)) or np.any(grid <= 0.0):
                 raise ValueError("freq_hz must contain finite positive frequencies")
 
-            resolved = np.zeros_like(spec)
             pbr = tensors['pbr']
             from camera_designer.spectral_sensor_basis import studio_emission_weight
             from camera_designer.spectral_upsampling import reflectance_at
             authored_emission = tensors['authored_emission']
-            for i in range(spec.shape[0]):
-                n_lobes = int(tensors['n_bands'][i])
-                lobes = spec[i, :n_lobes].astype(np.float64, copy=False)
-                for b, frequency in enumerate(grid):
-                    row = resolved[i, b]
-                    row[0] = float(frequency)
-                    if grid.size == 1:
-                        row[1] = float(frequency)
-                    else:
-                        nearest = np.min(np.abs(np.delete(grid, b) - frequency))
-                        row[1] = float(max(nearest, 1.0e-6))
-
-                    if n_lobes:
-                        bandwidth = np.maximum(lobes[:, 1], 1.0e-6)
-                        weight = np.exp(-0.5 * ((frequency - lobes[:, 0]) / bandwidth) ** 2)
-                        reflectance = float(np.sum(lobes[:, 2] * weight))
-                        transmittance = float(np.sum(lobes[:, 3] * weight))
-                        row[2] = np.clip(reflectance, 0.0, 1.0)
-                        row[3] = np.clip(transmittance, 0.0, 1.0 - row[2])
-                        reflected_weight = lobes[:, 2] * weight
-                        reflected_sum = float(np.sum(reflected_weight))
-                        weight_sum = float(np.sum(weight))
-                        if reflected_sum > 1.0e-12:
-                            row[4] = np.clip(
-                                np.sum(lobes[:, 4] * reflected_weight) / reflected_sum,
-                                0.0, 1.0,
-                            )
-                        elif weight_sum > 1.0e-12:
-                            row[4] = np.clip(
-                                np.sum(lobes[:, 4] * weight) / weight_sum, 0.0, 1.0
-                            )
-                        row[5] = max(0.0, float(np.sum(lobes[:, 5] * weight)))
-                        row[6] = np.clip(
-                            float(np.sum(lobes[:, 6] * weight)), 0.0, 1.0
-                        )
-                        if weight_sum > 1.0e-12:
-                            row[7] = max(
-                                1.0e-6, float(np.sum(lobes[:, 7] * weight) / weight_sum)
-                            )
-                            row[8] = max(
-                                0.0, float(np.sum(lobes[:, 8] * weight) / weight_sum)
-                            )
+            def resolve(grid, materials=None):
+                resolved = np.zeros_like(spec)
+                for i in (range(spec.shape[0]) if materials is None else materials):
+                    n_lobes = int(tensors['n_bands'][i])
+                    lobes = spec[i, :n_lobes].astype(np.float64, copy=False)
+                    for b, frequency in enumerate(grid):
+                        row = resolved[i, b]
+                        row[0] = float(frequency)
+                        if grid.size == 1:
+                            row[1] = float(frequency)
                         else:
+                            nearest = np.min(np.abs(np.delete(grid, b) - frequency))
+                            row[1] = float(max(nearest, 1.0e-6))
+
+                        if n_lobes:
+                            bandwidth = np.maximum(lobes[:, 1], 1.0e-6)
+                            weight = np.exp(-0.5 * ((frequency - lobes[:, 0]) / bandwidth) ** 2)
+                            reflectance = float(np.sum(lobes[:, 2] * weight))
+                            transmittance = float(np.sum(lobes[:, 3] * weight))
+                            row[2] = np.clip(reflectance, 0.0, 1.0)
+                            row[3] = np.clip(transmittance, 0.0, 1.0 - row[2])
+                            reflected_weight = lobes[:, 2] * weight
+                            reflected_sum = float(np.sum(reflected_weight))
+                            weight_sum = float(np.sum(weight))
+                            if reflected_sum > 1.0e-12:
+                                row[4] = np.clip(
+                                    np.sum(lobes[:, 4] * reflected_weight) / reflected_sum,
+                                    0.0, 1.0,
+                                )
+                            elif weight_sum > 1.0e-12:
+                                row[4] = np.clip(
+                                    np.sum(lobes[:, 4] * weight) / weight_sum, 0.0, 1.0
+                                )
+                            row[5] = max(0.0, float(np.sum(lobes[:, 5] * weight)))
+                            row[6] = np.clip(
+                                float(np.sum(lobes[:, 6] * weight)), 0.0, 1.0
+                            )
+                            if weight_sum > 1.0e-12:
+                                row[7] = max(
+                                    1.0e-6, float(np.sum(lobes[:, 7] * weight) / weight_sum)
+                                )
+                                row[8] = max(
+                                    0.0, float(np.sum(lobes[:, 8] * weight) / weight_sum)
+                                )
+                            else:
+                                row[7] = max(1.0e-6, float(pbr[i, 6]))
+                        else:
+                            # Legacy/PBR-only material: make its scalar properties
+                            # explicit at every active transport band instead of
+                            # leaving an all-zero material row.
+                            # Colour per band by the camera's own rules, so forward rays and
+                            # the camera agree. 2026-12-02: this was luminance(albedo) and
+                            # luminance(emission) copied into every band: a red (1,0,0) wall
+                            # reflected 0.2126 at 450, 550 and 650 nm (bounce light lost every
+                            # surface colour) and calibration_cyan (0,30,30) emitted 11.94 in
+                            # all three bands (white light into the room, cyan to the camera).
+                            # Conductors (k = 3*metallic > 0.1, the native tracer's own test in
+                            # mat_refl_complex) never read this amplitude; they keep the
+                            # existing law until metal colour has its own step.
+                            wavelength_nm = 299792458.0 / float(frequency) * 1e9
+                            albedo = pbr[i, 0:3].astype(np.float64, copy=False)
+                            row[2] = (float(reflectance_at(albedo, wavelength_nm))
+                                      if float(pbr[i, 4]) * 3.0 <= 0.1 else
+                                      np.clip(0.2126 * albedo[0] + 0.7152 * albedo[1]
+                                              + 0.0722 * albedo[2], 0.0, 1.0))
+                            row[3] = np.clip(pbr[i, 5], 0.0, 1.0 - row[2])
+                            row[4] = np.clip(pbr[i, 3], 0.0, 1.0)
+                            # Authored emission (the camera reads the same values), not the
+                            # profile_to_rgb-resolved pbr columns.
+                            row[5] = studio_emission_weight(authored_emission[i], wavelength_nm)
                             row[7] = max(1.0e-6, float(pbr[i, 6]))
-                    else:
-                        # Legacy/PBR-only material: make its scalar properties
-                        # explicit at every active transport band instead of
-                        # leaving an all-zero material row.
-                        # Colour per band by the camera's own rules, so forward rays and
-                        # the camera agree. 2026-12-02: this was luminance(albedo) and
-                        # luminance(emission) copied into every band: a red (1,0,0) wall
-                        # reflected 0.2126 at 450, 550 and 650 nm (bounce light lost every
-                        # surface colour) and calibration_cyan (0,30,30) emitted 11.94 in
-                        # all three bands (white light into the room, cyan to the camera).
-                        # Conductors (k = 3*metallic > 0.1, the native tracer's own test in
-                        # mat_refl_complex) never read this amplitude; they keep the
-                        # existing law until metal colour has its own step.
-                        wavelength_nm = 299792458.0 / float(frequency) * 1e9
-                        albedo = pbr[i, 0:3].astype(np.float64, copy=False)
-                        row[2] = (float(reflectance_at(albedo, wavelength_nm))
-                                  if float(pbr[i, 4]) * 3.0 <= 0.1 else
-                                  np.clip(0.2126 * albedo[0] + 0.7152 * albedo[1]
-                                          + 0.0722 * albedo[2], 0.0, 1.0))
-                        row[3] = np.clip(pbr[i, 5], 0.0, 1.0 - row[2])
-                        row[4] = np.clip(pbr[i, 3], 0.0, 1.0)
-                        # Authored emission (the camera reads the same values), not the
-                        # profile_to_rgb-resolved pbr columns.
-                        row[5] = studio_emission_weight(authored_emission[i], wavelength_nm)
-                        row[7] = max(1.0e-6, float(pbr[i, 6]))
-                        row[8] = max(0.0, float(pbr[i, 4]) * 3.0)
+                            row[8] = max(0.0, float(pbr[i, 4]) * 3.0)
+                return resolved
+
+            resolved = resolve(grid)
+            # Dispersion knots (2026-12-03, continuous photons): a non-emissive
+            # material whose authored lobes carry more than one ior_real gets its
+            # projection at visible knots in the rows after the transport bands.
+            # Transport rows are unchanged (row b still addresses freq_hz[b]);
+            # fixed-band readers never look past the band count, and the Studio
+            # medium lookup interpolates n/k by a ray's own frequency over every
+            # positive-frequency row (the native mat_field_at_frequency rule).
+            knots = dispersion_knots_hz(grid)
+            if knots.size:
+                dispersive = [i for i in range(spec.shape[0])
+                              if int(tensors['n_bands'][i]) >= 2
+                              and np.ptp(spec[i, :int(tensors['n_bands'][i]), 7]) > 0.0
+                              and not np.any(spec[i, :int(tensors['n_bands'][i]), 5] > 0.0)]
+                if dispersive:
+                    extended = resolve(np.r_[grid, knots], dispersive)
+                    resolved[dispersive, grid.size:grid.size + knots.size] = extended[dispersive, grid.size:grid.size + knots.size]
             spec = resolved
         # Project per-material surface controls into MatBuf pad slots so the
         # C++ tracer and GLSL T3 can sample the same lobes without adding an

@@ -68,6 +68,17 @@ def export_named_emitters():
             'records':[named_emitter(key)[0] for key in KEYS]}
 
 
+def transport_band_edges(wavelengths_um):
+    """(order, edges_nm): the bins fixed transport integrates source power over.
+    order sorts the grid by wavelength; bin k spans edges[k]..edges[k+1] and is
+    band order[k] (fixed:3: 380-500, 500-600, 600-750 nm)."""
+    grid=np.asarray(wavelengths_um,float)*1000
+    if len(grid) not in (1,3,4,8) or len(set(grid))!=len(grid):raise ValueError('named source supports fixed1/fixed3/fixed4/fixed8 transport')
+    order=np.argsort(grid);ordered=grid[order]
+    edges=np.r_[350. if len(grid)==8 else 380.,(ordered[:-1]+ordered[1:])*.5,1000. if len(grid)==8 else 900. if len(grid)==4 else 750.]
+    return order,edges
+
+
 def transport_band_power(record,wavelengths_um,filter_rgb=None):
     """Distribute existing fixed-band source power using original spectral PDF.
 
@@ -76,8 +87,7 @@ def transport_band_power(record,wavelengths_um,filter_rgb=None):
     power budget per scalar gain. No PDF-height dimming or peak normalization.
     """
     grid=np.asarray(wavelengths_um,float)*1000
-    if len(grid) not in (1,3,4,8) or len(set(grid))!=len(grid):raise ValueError('named source supports fixed1/fixed3/fixed4/fixed8 transport')
-    order=np.argsort(grid);ordered=grid[order];edges=np.r_[350. if len(grid)==8 else 380.,(ordered[:-1]+ordered[1:])*.5,1000. if len(grid)==8 else 900. if len(grid)==4 else 750.]
+    order,edges=transport_band_edges(wavelengths_um)
     w=np.asarray(record['wavelengths_nm']);d=np.asarray(record['spectral_power']);energy=[]
     if filter_rgb is not None:
         d=d*filter_transmission(filter_rgb,w)

@@ -21,31 +21,81 @@ import numpy as np
 
 SCENES = ("mirror", "virtual", "direct", "glass_facet", "glass_exact", "glass_open",
           "furnace", "recip_a", "recip_b", "superpose_both", "superpose_led", "superpose_laser",
-          "prism_633", "prism_532", "prism_405", "prism_bk7_633", "prism_bk7_532", "prism_bk7_405")
+          "prism_633", "prism_532", "prism_405", "prism_bk7_633", "prism_bk7_532", "prism_bk7_405",
+          "prism_line_633", "prism_line_532", "prism_line_405", "newton_sf5", "newton_sf5_card")
 
 # Prism scenes: one laser line each, named emitter profiles (studio_named_emitters).
 PRISM_LASERS = {"prism_633": "laser_633nm_HeNe", "prism_532": "laser_532nm_green", "prism_405": "laser_405nm_violet"}
-PRISM_LASERS.update({k.replace("prism_", "prism_bk7_"): v for k, v in list(PRISM_LASERS.items())})
+PRISM_LASERS.update({k.replace("prism_", f"prism_{family}_"): v for family in ("bk7", "line")
+                     for k, v in list(PRISM_LASERS.items())})
 # BK7 knots for the canonical volume document: the glass catalog's Sellmeier law
-# (camera_designer.optical_material, N-BK7), 400-700 nm every 10 nm.
-BK7_KNOTS_NM = tuple(range(400, 701, 10))
+# (camera_designer.optical_material, N-BK7), 31 knots over 380-750 nm (the Studio
+# dispersion-knot range, material_db.DISPERSION_KNOT_RANGE_NM).
+BK7_KNOTS_NM = tuple(float(x) for x in np.linspace(380.0, 750.0, 31))
 
 
-def bk7_volume_document():
-    """A canonical n/k volume material (canonical_material_documents) carrying N-BK7's
-    dispersion as spectral bands; the Studio canonical-volume route projects it onto the
-    transport grid (material_db.build_mat_buf)."""
+def catalog_volume_document(key="BK7"):
+    """A canonical n/k volume material (canonical_material_documents) carrying a glass
+    catalog entry's dispersion (camera_designer.optical_material) as spectral bands; the
+    Studio canonical-volume route projects it onto the transport grid plus the dispersion
+    knots (material_db.build_mat_buf)."""
     from canonical_material_documents import MaterialDocument
     from .optical_material import MATERIAL_CATALOG
-    bk7, c = MATERIAL_CATALOG["BK7"], 299792458.0
-    lines = ["name: parity_bk7", "description: N-BK7 dispersion, glass catalog Sellmeier", "ior: 1.5168",
+    glass, c = MATERIAL_CATALOG[key], 299792458.0
+    name = "parity_" + key.lower().replace("-", "_")
+    lines = [f"name: {name}", f"description: {key} dispersion, glass catalog Sellmeier",
+             f"ior: {float(glass.n_at(0.5875618)):.6f}",
              "opacity: 0.0", "pbr:", "  albedo: [1.0, 1.0, 1.0]", "  roughness: 0.0", "  metallic: 0.0",
              "  transmission: 1.0", "spectral_bands:"]
     for nm in BK7_KNOTS_NM:
-        f = c / (nm * 1e-9); half = c / ((nm - 5) * 1e-9) - f
+        f = c / (nm * 1e-9); half = c / ((nm - 6.0) * 1e-9) - f
         lines += [f"- center_hz: {f!r}", f"  bandwidth_hz: {half!r}", "  reflectance: 0.0",
-                  "  transmittance: 1.0", f"  ior_real: {float(bk7.n_at(nm / 1000)):.6f}", "  ior_imag: 0.0"]
-    return MaterialDocument("parity_bk7", "studio_parity_scenes", ("\n".join(lines) + "\n").encode())
+                  "  transmittance: 1.0", f"  ior_real: {float(glass.n_at(nm / 1000)):.6f}", "  ior_imag: 0.0"]
+    return MaterialDocument(name, "studio_parity_scenes", ("\n".join(lines) + "\n").encode())
+
+
+def bk7_volume_document():
+    return catalog_volume_document("BK7")
+
+
+# White-light spectrum (Newton's experiment): a vertical line lamp behind a black-felt slit,
+# an upright SF5 flint prism turned to minimum deviation at 550 nm, the dispersed fan on a
+# white card standing on a black-felt table, a dim warm overhead fill.  World y is up; the
+# table is y = 0.  Dispersion is in the table plane.
+NEWTON = dict(
+    glass="SF5", prism_side=0.1, prism_height=0.08, prism_turn_deg=27.0,
+    lamp=dict(center=[-0.30, 0.04, 0.0], half_y=0.008, half_z=0.0002),
+    slit=dict(x=-0.15, y=0.04, half_y=0.012, half_z=0.001, plate_half_y=0.3, plate_half_z=0.5),
+    card=dict(distance=0.6, half_width=0.1, height=0.14, albedo=0.9),
+    fill=dict(center=[0.1, 1.0, 0.2], half=0.2, profile="led_cool_white", share=0.025),
+    # newton_sf5: the bench (prism in the foreground, the card beyond); newton_sf5_card: the
+    # card face-on from off the beam, offsets (normal, tangent, up) from the card centre.
+    eye=(-0.10, 0.20, -0.40), target=(0.24, 0.05, 0.36), fov=46.0,
+    card_view=dict(offset=(0.30, 0.12, 0.05), fov=40.0))
+
+
+def newton_prism_xz(turn_deg, side):
+    """Equilateral triangle (x, z) vertices, turned about +y by turn_deg about its centroid at
+    the origin (the orientation newton_spectrum_reference was designed with)."""
+    h = side * np.sqrt(3) / 2
+    p = np.array([[-side / 2, h / 3], [side / 2, h / 3], [0.0, -2 * h / 3]])
+    t = np.radians(turn_deg)
+    R = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
+    return p @ R.T
+
+
+def upright_prism_tris(xz, y0, y1):
+    """Prism with a vertical axis: triangle xz extruded over y0..y1, outward faces."""
+    P = lambda q, y: np.array([q[0], y, q[1]])
+    tris = [[P(xz[0], y0), P(xz[1], y0), P(xz[2], y0)], [P(xz[0], y1), P(xz[2], y1), P(xz[1], y1)]]
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        tris += [[P(xz[a], y0), P(xz[b], y0), P(xz[b], y1)], [P(xz[a], y0), P(xz[b], y1), P(xz[a], y1)]]
+    tris = np.asarray(tris, float); c = np.array([xz[:, 0].mean(), (y0 + y1) / 2, xz[:, 1].mean()])
+    w = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    inward = np.einsum('ij,ij->i', w, tris.mean(1) - c) < 0
+    tris[inward] = tris[inward][:, [0, 2, 1]]
+    return tris
+
 
 LED_COOL_WHITE = {"filter": [1.0, 1.0, 1.0], "gain": 1.0, "profile": "led_cool_white",
                   "revision": "25ec75b6cde0b87163676676daaef4c8b0f7648df99f6520a4b1ce6b0d64066e"}
@@ -214,7 +264,7 @@ def build(name, *, samples_per_output_pixel=256):
         _group(quad((0.0, -5.0, 0.0), (0.01, 0, 0), (0, 0, -0.01)), pbr_row(albedo=(0, 0, 0)), s_verts, s_ids, s_rows)
         eye, target, fov = (-0.15, 0.45, 0.0), (0.2, 0.2, 0.0), 60.0
         cfg["max_bounces"] = 4
-    else:   # prism_633 / prism_532 / prism_405
+    elif name.startswith("prism"):   # prism_633 / prism_532 / prism_405 / prism_bk7_* / prism_line_*
         # A small laser-line lamp behind a black-felt slit; the beam crosses an equilateral prism
         # (n = 1.5 authored) and lands on a white floor.  The spot's floor position per line is
         # the dispersion receipt.
@@ -231,7 +281,10 @@ def build(name, *, samples_per_output_pixel=256):
             _group(quad(c, (0, 0, -hz), (0, hy, 0)), felt, f_verts, f_ids, f_rows)   # faces -x, toward the lamp
         prism, corners = prism_tris((-0.14, 0.3239), 0.12, 0.06)
         _group(prism, pbr_row(albedo=(1, 1, 1), rough=0., ior=1.5, opacity=0.), s_verts, s_ids, s_rows)
-        dispersive = name.startswith("prism_bk7")
+        dispersive = name.startswith(("prism_bk7", "prism_line"))
+        if name.startswith("prism_line"):
+            # Continuous photons: each at its own wavelength inside its band's bin.
+            cfg["caustic_photons"] = {"spectrum": "continuous"}
         if dispersive:
             # The same prism as a tagged boundary (outside air, inside material 0) whose index
             # comes from N-BK7 per transport band: the discrete-dispersion route.
@@ -246,6 +299,51 @@ def build(name, *, samples_per_output_pixel=256):
                         floor_y=-0.3, line_nm=float(PRISM_LASERS[name].split("_")[1][:-2]))
         eye, target, fov = (0.3, 0.6, 0.7), (0.3, -0.3, 0.0), 45.0
         cfg["max_bounces"] = 8
+    elif name.startswith("newton_sf5"):
+        N = NEWTON; felt = pbr_row(albedo=(.012, .012, .013))          # catalog black_felt
+        # Subject: prism (material 0, tagged SF5 volume), black-felt table, white card.
+        xz = newton_prism_xz(N["prism_turn_deg"], N["prism_side"])
+        prism = upright_prism_tris(xz, 0.0, N["prism_height"])
+        _group(prism, pbr_row(albedo=(1, 1, 1), rough=0., ior=1.67, opacity=0.), s_verts, s_ids, s_rows)
+        cfg["boundary_media"] = {"version": 1, "ranges": [
+            {"start": 0, "count": len(prism), "positive": -1, "negative": 0}]}
+        cfg["material_authoring"] = {"version": 1, "records": [
+            {"material": 0, "source": catalog_volume_document(N["glass"]).snapshot(), "overrides": []}]}
+        cfg["canonical_volume_optics"] = {"version": 1, "source": "native_spectral_bands"}
+        _group(quad((0.0, 0.0, 0.1), (0.9, 0, 0), (0, 0, -0.9)), felt, s_verts, s_ids, s_rows)
+        exit_xz, u = newton_spectrum_reference(N)["central_exit"]
+        card_c = np.array([exit_xz[0] + N["card"]["distance"] * u[0], N["card"]["height"] / 2,
+                           exit_xz[1] + N["card"]["distance"] * u[1]])
+        tangent = np.array([-u[1], 0.0, u[0]])          # tangent x up = -dir: the front faces the prism
+        a = N["card"]["albedo"]
+        _group(quad(card_c, tangent * N["card"]["half_width"], (0, N["card"]["height"] / 2, 0)),
+               pbr_row(albedo=(a, a, a)), s_verts, s_ids, s_rows)
+        # Fixtures: line lamp (0), fill panel (1), black-felt slit plate.
+        L = N["lamp"]
+        _group(quad(L["center"], (0, L["half_y"], 0), (0, 0, L["half_z"])), pbr_row(emit=30.), f_verts, f_ids, f_rows)
+        emitters.append((0, "led_cool_white", 1.0))
+        F = N["fill"]
+        _group(quad(F["center"], (F["half"], 0, 0), (0, 0, F["half"])), pbr_row(emit=30.), f_verts, f_ids, f_rows)
+        lamp_area, fill_area = 4 * L["half_y"] * L["half_z"], 4 * F["half"] ** 2
+        emitters.append((1, F["profile"], F["share"] * lamp_area / fill_area))
+        S = N["slit"]; X = S["x"]; hy, hz = S["plate_half_y"], S["plate_half_z"]
+        top = S["y"] + S["half_y"]; bottom = S["y"] - S["half_y"]
+        for c, qy, qz in (((X, (top + hy) / 2, 0.0), (hy - top) / 2, hz),          # above the slit
+                          ((X, bottom / 2, 0.0), bottom / 2, hz),                    # below, down to the table
+                          ((X, S["y"], (S["half_z"] + hz) / 2), S["half_y"], (hz - S["half_z"]) / 2),
+                          ((X, S["y"], -(S["half_z"] + hz) / 2), S["half_y"], (hz - S["half_z"]) / 2)):
+            _group(quad(c, (0, 0, -qz), (0, qy, 0)), felt, f_verts, f_ids, f_rows)
+        geometry.update(newton=N, card=dict(center=card_c.tolist(), tangent=tangent.tolist(),
+                                            normal=[float(-u[0]), 0.0, float(-u[1])], half_width=N["card"]["half_width"]),
+                        beam_y=S["y"])
+        eye, target, fov = N["eye"], N["target"], N["fov"]
+        if name == "newton_sf5_card":
+            o = N["card_view"]["offset"]; nrm = np.array([-u[0], 0.0, -u[1]])
+            eye = tuple(card_c + o[0] * nrm + o[1] * tangent + np.array([0, o[2], 0]))
+            target, fov = tuple(card_c), N["card_view"]["fov"]
+        cfg["max_bounces"] = 8
+        cfg["caustic_photons"] = {"spectrum": "continuous", "rays": 262144, "radius_fraction": 0.0015}
+        cfg["camera"]["resolution"] = 384
     records = []
     for m, profile, gain in emitters:
         r = copy.deepcopy(LED_COOL_WHITE); r.update(material=m, profile=profile, gain=gain)
@@ -261,3 +359,35 @@ def build(name, *, samples_per_output_pixel=256):
     payload = {"vertices": np.asarray(s_verts, np.float32).reshape(-1, 3, 3),
                "material_ids": np.asarray(s_ids, np.int32), "pbr": np.asarray(s_rows, np.float32)}
     return cfg, payload, geometry
+
+
+def newton_spectrum_reference(N=NEWTON, wavelengths_nm=None):
+    """In-plane (x, z) trace of the beam's central ray through the Newton prism: exit point and
+    direction for the 550 nm ray ('central_exit'), and exit points/directions per wavelength.
+    The beam enters along +x at z = 0."""
+    from .optical_material import MATERIAL_CATALOG
+    glass = MATERIAL_CATALOG[N["glass"]]
+    P = newton_prism_xz(N["prism_turn_deg"], N["prism_side"])
+
+    def trace(nm):
+        n = float(glass.n_at(nm / 1000)); o = np.array([-0.5, 0.0]); d = np.array([1.0, 0.0]); inside = False
+        for _ in range(2):
+            best = None
+            for k in range(3):
+                a, b = P[k], P[(k + 1) % 3]; e = b - a
+                m = np.array([[d[0], -e[0]], [d[1], -e[1]]])
+                if abs(np.linalg.det(m)) < 1e-15: continue
+                t, w = np.linalg.solve(m, a - o)
+                if t > 1e-9 and 0 <= w <= 1 and (best is None or t < best[0]): best = (t, a, b)
+            t, a, b = best; p = o + t * d; e = b - a; nn = np.array([e[1], -e[0]]) / np.linalg.norm(e)
+            if nn @ (p - P.mean(0)) < 0: nn = -nn
+            nf, eta = (-nn, n) if inside else (nn, 1 / n)
+            ci = -d @ nf; s2 = eta * eta * (1 - ci * ci)
+            if s2 > 1: raise ValueError("total internal reflection in the Newton prism")
+            d = eta * d + (eta * ci - np.sqrt(1 - s2)) * nf; d /= np.linalg.norm(d); o = p; inside = not inside
+        return o, d
+
+    grid = np.arange(380.0, 751.0, 1.0) if wavelengths_nm is None else np.asarray(wavelengths_nm, float)
+    exits = [trace(nm) for nm in grid]
+    return {"central_exit": trace(550.0), "wavelengths_nm": grid,
+            "exit": np.array([e[0] for e in exits]), "direction": np.array([e[1] for e in exits])}

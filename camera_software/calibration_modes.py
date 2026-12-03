@@ -344,7 +344,27 @@ def _validate_mirror_box() -> CalibrationValidationResult:
     )
 
 
+def _validate_studio_transport_scenes() -> CalibrationValidationResult:
+    """Every transport calibration scene builds a valid Studio photo geometry and work order."""
+    from camera_designer import studio_parity_scenes as scenes
+    from camera_designer import studio_transport_parity as tp
+    from camera_designer.studio_photo_geometry import prepare_photo_geometry
+
+    triangles = 0
+    for name in scenes.SCENES:
+        config, payload, geometry = scenes.build(name)
+        built = prepare_photo_geometry(config, payload["vertices"], payload["material_ids"], payload["pbr"],
+                                       prepare_sources=False)[0]
+        tp.make_order(tp.scene_packet(config, payload, geometry), "studio-glsl")
+        triangles += len(built[3])
+    return CalibrationValidationResult(
+        "studio-transport-scenes", True, {"scenes": float(len(scenes.SCENES)), "triangles": float(triangles)},
+        "each closed-form transport scene prepares as a Studio photo job and a studio-glsl work order",
+    )
+
+
 VALIDATORS: dict[str, Callable[[], CalibrationValidationResult]] = {
+    "studio-transport-scenes": _validate_studio_transport_scenes,
     "color-science-lines": _validate_color_science,
     "bk7-fraunhofer-lines": _validate_bk7_glass,
     "focus-hall-layout": _validate_focus_hall,
@@ -485,6 +505,41 @@ CALIBRATION_MODES: tuple[CalibrationModeSpec, ...] = (
          (), ("ray-photo",), "per-light",
          "solo frames sum to the all-on frame; each light's grey surfaces carry that lamp's colour",
          ("studio-light-additivity", "studio-as-shot-white")),
+    ) + tuple(
+        # Closed-form transport calibrations (2026-12-03): parity scenes rendered as transport
+        # work orders (camera_designer.studio_transport_parity) and checked against laws that do
+        # not come from the renderer (camera_designer.studio_transport_calibrations). Run them
+        # with tests/studio_transport_calibration_check.py; the page has no driver for them yet.
+        (f"studio-transport-{key}", label, description, (), ("ray-photo",), "transport-orders", gate,
+         ("studio-transport-scenes",))
+        for key, label, description, gate in (
+            ("furnace", "White furnace",
+             "A closed, uniformly emitting black box: lossless glass vanishes, a diffuse sphere reads its albedo, "
+             "a mirror its reflectance.",
+             "glass/wall 1, diffuse/wall = albedo, mirror/wall = reflectance, each within 2% or 3 standard errors"),
+            ("reciprocity", "Reciprocity",
+             "Two patches that see each other only through a mirror; swapping the lit one swaps the received power.",
+             "power into B with A lit equals power into A with B lit within 3% or 3 standard errors"),
+            ("superposition", "Superposition",
+             "An LED and a 532 nm laser, together and each alone; the laser stays in its band.",
+             "both-on equals the sum of the solos within 2%; laser band share at least 99%"),
+            ("mirror", "Mirror caustic",
+             "A lamp's reflection in a flat mirror lights a dark floor exactly like the lamp's mirror image.",
+             "reflected / image-lamp light equals the mirror reflectance in every floor zone within 2%"),
+            ("glass", "Glass-sphere caustic",
+             "An n=1.5 glass sphere's caustic on a floor against an independent numpy ray tracer.",
+             "glass/open floor energy by radius and within 48 mm against the reference"),
+            ("prism", "Prism dispersion",
+             "Three laser lines through a prism behind a black-felt slit; spot positions on a white floor.",
+             "spots at the authored index's Snell positions; separation matches BK7 for scientific glass"),
+            ("prism-bk7", "Prism dispersion, N-BK7 glass",
+             "The same prism as a tagged boundary whose index is N-BK7 per transport band (canonical volume "
+             "optics): each line refracts at its band's index; the line's own index is the continuous target.",
+             "spots at BK7's band-centre Snell positions within 3 mm; 405-633 nm separation likewise"),
+            ("convergence", "Convergence and error bars",
+             "The mirror calibration at 16 to 1024 samples per pixel with block standard errors.",
+             "error falls with sample count and stays inside 3 standard errors of the reflectance"),
+        )
     )
 )
 

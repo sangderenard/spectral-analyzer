@@ -137,7 +137,12 @@ def test_marble_studio_modes_round_up_cards_routines_and_gates() -> None:
     studio = calibration_modes_manifest("marble-studio")
     keys = [entry["calibration_mode"] for entry in studio]
     assert keys == ["studio-exposure", "studio-colour", "studio-acuity", "studio-lines",
-                    "studio-focal-plane", "studio-scale", "studio-per-light"]
+                    "studio-focal-plane", "studio-scale", "studio-per-light",
+                    # closed-form transport calibrations (2026-12-03), routine transport-orders
+                    "studio-transport-furnace", "studio-transport-reciprocity", "studio-transport-superposition",
+                    "studio-transport-mirror", "studio-transport-glass", "studio-transport-prism",
+                    "studio-transport-prism-bk7",
+                    "studio-transport-convergence"]
     for entry in studio:
         assert entry["surface"] == "marble-studio" and entry["description"]
         scene = entry["scene"]

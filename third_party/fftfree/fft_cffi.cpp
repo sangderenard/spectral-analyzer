@@ -1524,8 +1524,6 @@ size_t fft_stream_push_pcm(void* handle,
 
     const int W = stream_window(ctx);
     const int H = stream_hop(ctx);
-    fprintf(stderr, "[fft_stream_push_pcm] samples=%zu W=%d H=%d offset=%zu buf_size=%zu\n", 
-            samples, W, H, ctx->streaming_offset, ctx->streaming_buffer.size());
     if (W <= 0 || H <= 0) {
         fprintf(stderr, "[fft_stream_push_pcm] EARLY RETURN: W or H invalid\n");
         return 0;
@@ -1533,10 +1531,8 @@ size_t fft_stream_push_pcm(void* handle,
 
     size_t backlog = stream_backlog(ctx);
     size_t available_frames = stream_available_frames(ctx);
-    fprintf(stderr, "[fft_stream_push_pcm] backlog=%zu available_frames=%zu flush_mode=%d max_frames=%zu\n", 
-            backlog, available_frames, flush_mode, max_frames);
+    (void)flush_mode;
     if (available_frames == 0) {
-        fprintf(stderr, "[fft_stream_push_pcm] EARLY RETURN: no available frames (need %d samples for first frame)\n", W);
         return 0;
     }
 

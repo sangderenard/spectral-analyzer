@@ -46,6 +46,30 @@ upstream had not touched either. The changes are recorded there in
 `docs/streaming_core_2026-12-03.md`. fftfree's five registered tests pass there
 (MSVC Release). Pushed to GitHub (`sangderenard/fftfree`) the same night.
 
+**C API brought to the source repository's head (2026-12-03, owner's
+instruction).** `fft_cffi.hpp`, `fft_cffi.cpp`, `main.cpp`, `README.md`,
+`tests/cffi_stft_compare_test.cpp` and `tests/restore_test_cffi.cpp` now equal
+fftfree `a4bced0` byte for byte (Git blob ids match). Until then only the core
+headers had been carried back and forth; the C API here was still `642dcf4`'s.
+The C API changes it brings:
+
+- `564448b`: the `stft_mode` argument is gone from `fft_init_ex`,
+  `fft_init_full` and the windowed initializer; streaming is always on, with
+  `fft_stream_push_pcm` / `fft_stream_push_spectrum` and their helpers.
+- `7533f05`: the windowed initializer is exported as `fft_init_full_v3` (30
+  arguments). There is no `fft_init_full_v2` any more, so a caller built for the
+  31-argument list fails the symbol lookup instead of passing every argument
+  after `hop` one place late. Nodus's `nodus.fftfree` row asks for v3 only.
+- `fft_init_full` keeps its name with 20 arguments. A caller still passing 21
+  gets the silent shift that v3 was renamed to stop. `audio_reactive_controls.py`
+  here, fftfree's own Python tools (`af771ea`) and amp's native backend
+  (`3b30c0c`, submodule moved to `a4bced0`) were updated; no other caller of
+  either initializer was found in the workspace's repositories.
+- `a4bced0`: `fft_stream_push_pcm` no longer prints two or three diagnostic
+  lines to stderr on every push; its error-path messages stay.
+
+Nothing here was built or run with this sync.
+
 **Further local changes (2026-12-03, night).** These are measured with `bench/`
 against pocketfft C++ and MKL; the method and data are in `bench/README.md`.
 
@@ -89,26 +113,6 @@ against pocketfft C++ and MKL; the method and data are in `bench/README.md`.
   counted it is faster than cuFFT in every cell. Its round-trip error is 5-8e-16. On
   one core it is behind: 1.07-2.04x pocketfft's time and 1.01-1.50x MKL's. c64 on one
   core is also behind at 8 x 4096^2 (1.22x pocketfft's time).
-
-**C API brought to the source repository's head (2026-12-03, owner's
-instruction).** `fft_cffi.hpp`, `fft_cffi.cpp`, `main.cpp`, `README.md`,
-`tests/cffi_stft_compare_test.cpp` and `tests/restore_test_cffi.cpp` now equal
-fftfree `7533f05` byte for byte (Git blob ids match). Before this, only the
-core headers above had been carried back and forth; the C API here was still
-`642dcf4`'s. The C API changes it brings:
-
-- `564448b`: the `stft_mode` argument is gone from `fft_init_ex`,
-  `fft_init_full` and the windowed initializer; streaming is always on, with
-  `fft_stream_push_pcm` / `fft_stream_push_spectrum` and their helpers.
-- `7533f05`: the windowed initializer is exported as `fft_init_full_v3` (30
-  arguments). There is no `fft_init_full_v2` any more, so a caller built for the
-  31-argument list fails the symbol lookup instead of passing every argument
-  after `hop` one place late. Nodus's `nodus.fftfree` row asks for v3 only.
-- `fft_init_full` keeps its name with 20 arguments. A caller still passing 21
-  gets the silent shift that v3 was renamed to stop; `audio_reactive_controls.py`
-  was updated with this sync.
-
-Nothing here was built or run with this sync.
 
 The useful T4-facing capabilities are:
 

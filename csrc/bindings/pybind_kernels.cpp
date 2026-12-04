@@ -691,6 +691,8 @@ struct PyRayTracer
     bool        _gpu_all_stages  = false;
     bool        _gpu_skip_record_readback = false;
     bool        _capture_wave_exit_states = false;
+    int         _caller_queue_bound = 0;
+    int         _wave_cohort_lanes = 32;
     double      _wave_grid_dx_m = 2e-6;
     std::string _shader_dir;
     uint64_t    _gl_display_hglrc = 0;  /* Pygame display HGLRC for WGL object sharing */
@@ -727,6 +729,8 @@ struct PyRayTracer
             cfg.gpu_all_stages              = _gpu_all_stages;
             cfg.gpu_skip_record_readback    = _gpu_skip_record_readback;
             cfg.capture_wave_exit_states    = _capture_wave_exit_states;
+            cfg.caller_queue_bound          = _caller_queue_bound;
+            cfg.wave_cohort_lanes           = _wave_cohort_lanes;
             cfg.wave_grid_dx_m = _wave_grid_dx_m;
             cfg.sensor_mipmap_enabled = _sensor_mipmap_enabled;
             cfg.sensor_mipmap_max_nodes = _sensor_mipmap_max_nodes;
@@ -1808,10 +1812,16 @@ struct PyRayTracer
         bool                 gpu_all_stages  = false,
         std::string          shader_dir      = "",
         bool                 capture_wave_exit_states = false,
-        double               wave_grid_dx_m = 2e-6)
+        double               wave_grid_dx_m = 2e-6,
+        int                  caller_queue_bound = 0,
+        int                  wave_cohort_lanes = 32)
     {
         if (!std::isfinite(wave_grid_dx_m) || wave_grid_dx_m <= 0.0)
             throw std::invalid_argument("wave_grid_dx_m must be finite and positive");
+        if (caller_queue_bound < 0)
+            throw std::invalid_argument("caller_queue_bound must be >= 0");
+        if (wave_cohort_lanes < 1 || wave_cohort_lanes > 32)
+            throw std::invalid_argument("wave_cohort_lanes must be in [1, 32]");
         {
             std::lock_guard<std::mutex> lk(_pipeline_mu);
             if (!_pipeline) {
@@ -1819,6 +1829,8 @@ struct PyRayTracer
                 _use_gpu_compute = use_gpu_compute;
                 _gpu_all_stages  = gpu_all_stages;
                 _capture_wave_exit_states = capture_wave_exit_states;
+                _caller_queue_bound = caller_queue_bound;
+                _wave_cohort_lanes = wave_cohort_lanes;
                 _wave_grid_dx_m = wave_grid_dx_m;
                 if (!shader_dir.empty()) _shader_dir = shader_dir;
             }
@@ -3836,6 +3848,21 @@ struct PyRayTracer
                 reception["shadow_line_bracket_hits"] = r.shadow_line_bracket_hits;
                 reception["shadow_line_offset_sum_m"] = r.shadow_line_offset_sum_m;
                 reception["shadow_line_offset_abs_max_m"] = r.shadow_line_offset_abs_max_m;
+                reception["joined_classes"] = r.joined_classes;
+                reception["join_planes"] = r.join_planes;
+                reception["join_halo_contributions"] = r.join_halo_contributions;
+                reception["join_capacity_overflows"] = r.join_capacity_overflows;
+                reception["join_halo_power"] = r.join_halo_power;
+                reception["join_fill_power"] = r.join_fill_power;
+                reception["join_plane_power"] = r.join_plane_power;
+                reception["join_tail_power"] = r.join_tail_power;
+                reception["join_tail_taken_power"] = r.join_tail_taken_power;
+                reception["join_overcarried_power"] = r.join_overcarried_power;
+                reception["join_forward_cone_max_rad"] = r.join_forward_cone_rad;
+                reception["join_opening_rays"] = r.join_opening_rays;
+                reception["join_opening_refused"] = r.join_opening_refused;
+                reception["join_opening_power"] = r.join_opening_power;
+                reception["join_geometric_excess_power"] = r.join_geometric_excess_power;
                 reception["marched_transverse_momentum"] = py::make_tuple(
                     r.marched_transverse_momentum[0], r.marched_transverse_momentum[1],
                     r.marched_transverse_momentum[2]);
@@ -7417,11 +7444,19 @@ can be bound by tag; the default keeps the Morton tag.)doc")
              py::arg("shader_dir") = "",
              py::arg("capture_wave_exit_states") = false,
              py::arg("wave_grid_dx_m") = 2e-6,
+             py::arg("caller_queue_bound") = 0,
+             py::arg("wave_cohort_lanes") = 32,
 R"doc(Force creation of the persistent ray pipeline without submitting rays.
 Use this on the display thread when the pipeline needs to share with the
 currently-bound OpenGL display context. Set capture_wave_exit_states before
 creation to retain 160-byte Jones companion rows at terminal T4 reductions;
-it is off by default so production wave work pays no capture or queue cost.)doc")
+it is off by default so production wave work pays no capture or queue cost.
+caller_queue_bound > 0 bounds the output-record and wave-exit-state queues:
+a stage writing to a full one blocks until the caller drains it, so set it
+only when draining while rays are in flight (0 keeps them unbounded).
+wave_cohort_lanes is each arena's lane budget (RayPipelineConfig): room for
+wave_cohort_lanes / n_bands rays or coherence classes per march, allocated
+whole at arena build.)doc")
         .def("configure_complex_source_modes",
              &PyRayTracer::configure_complex_source_modes,
              py::arg("ray_tags"),

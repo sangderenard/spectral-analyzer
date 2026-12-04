@@ -10,7 +10,7 @@ measurement that would confirm or refute it. Nothing here is fixed by tolerance.
 | calibration | verdict | what limits it |
 |---|---|---|
 | boundary (30/45/60 deg beams leave the window) | fixed in 1a019de8 | was the unitless sponge: -1.6 dB left; a 20-wavelength graded absorber leaves -77 dB at 60 deg |
-| painted_iris (rays -> waves -> rays at an iris edge) | FAIL | see below |
+| painted_iris (rays -> waves -> rays at an iris edge) | PASS, every form (2026-12-04, late) | the patches leave as one field (the join); see below |
 | point_phase | INCONCLUSIVE | error bar 0.0046 rad against a 0.001 tolerance: needs about 188x the samples; the run that would supply them does not fit in memory (the chunked reducer is deferred) |
 | airy, poisson_spot, rs_on_axis | INCONCLUSIVE | measured within tolerance, but the error bar is the same size as the tolerance: 1.5x to 2.4x the samples would decide them |
 | everything else | PASS / PASS-TOL | |
@@ -18,6 +18,125 @@ measurement that would confirm or refute it. Nothing here is fixed by tolerance.
 The INCONCLUSIVE rows are not physics failures. The verdict needs the error bar below the
 tolerance, and the "samples factor" says how many more samples that takes. Three of them
 are cheap. point_phase is a memory problem, not a physics one.
+
+## painted_iris: the patches leave as one field (2026-12-04, late)
+
+The envelope fault named below ("a field cut off at a patch border diffracts like an
+edge") is confirmed and fixed. The rest of this report, from the next section on, is the
+history that led here; its numbers were measured before the join.
+
+What was wrong, in plain terms. Each patch left on its own. Its window's border cut the
+light off, and a cut diffracts like a blade edge, with tails along the window's axes as
+strong as the real edge's. The Keller split cancelled those tails, but only by cancelling
+the real edge's tail (the 1/theta^2 envelope) as well. So the far field kept the window's
+artefacts and lost the edge's physics: exponent about +0.3 instead of -1.97.
+
+What changed (OPTICAL_TRANSPORT_GRAPH.md, "Joins"):
+- The patches of one iris are one join (`WaveJoinContract`, the `JOIN` trailer). The join is
+  per iris, not per edge: two edges joined apart would each cut the light at the other's
+  corner, and the corner's light would be counted twice.
+- Each patch sees its neighbours' rays near its window (a halo), so its march has no cut
+  inside the band the join reads.
+- The join lays every patch's exit field on one plane, blended across the window borders,
+  with the plain rays' field around them. The plain field is every ray of the iris deposited
+  on that plane and carried across the slab, as each patch does with its own. The plane then
+  has no border but the blades' own edges.
+- The diffracted rays come from that plane's far field: all of it outside the forward cone
+  (the first Airy zero, 1.22 lambda / D), and inside it the Keller remainder.
+- The join's opening (`iris_opening_wave_region`) holds the rays through the open iris away
+  from the patches. Every straight ray, the patches' and the opening's, gives up the one
+  share of the light the diffracted rays carry. Before the opening existed, that share was
+  carried twice: 14.0k of 104k on 6 blades (13%).
+- The straight light that leaves is exactly the plane's forward cone. A patch's window field
+  holds its neighbours' light where windows overlap, and the plane counts it once; the
+  ledger shows that as `join_geometric_excess_power`, taken back with the tail.
+
+Two harness faults found on the way, both in the measurement, not the physics:
+- The contrast row read INCONCLUSIVE with its mean already on the Fourier value (6 blades
+  0.0102 against 0.0101). Its error bar needs a third of the 5% tolerance, which takes about
+  ten million drawn rays per iris. The defaults are now `exit_rays_per_contribution=512`,
+  `max_exit_rays=262144` (the cap per patch had held every run at 4096 per patch).
+- The density-peak locator evaluated one Gaussian per ray at 751 scan points, 201 times:
+  that, not the wave solve, was the 2.5 to 10 minutes per run. It is now a histogram and one
+  convolution (identical peaks on 50 synthetic trials). A 6-blade run at 4x rays took 20 s.
+  The exit states are drained in pieces and reduced to the three columns read, and the
+  picture keeps a histogram, not the rays.
+
+Memory (2026-12-04, late). A run at the default ray counts peaked at 15.8 GB and pushed the
+machine into paging. The join emits an iris's diffracted rays (9.5 million at the defaults) in
+one close, and each left three things behind at once in unbounded queues: its continuation
+queued for T1 (a RayIntent with a heap amplitude vector), a 380-byte output record, and a
+160-byte exit state; the calibration read the exit states only after the run and never read the
+output records.  Every arena also allocated its whole march state at build, 32 cohort lanes (up
+to 512 MB an arena): about 64 MB for each of the 36 patches and 400 MB for the opening, which is
+never marched.  Fixed with the pipeline's own queues as bounded channels:
+- `PipelineQueue::push_bounded` blocks on a condition variable that every removal signals (it
+  polled every 500 us); `push_many_bounded` is its batch form.
+- A wave arena's exit writes its continuations into `Q_intent` bounded at 65 536
+  (`pipeline_spawn_wave_child`): the diffracted rays leave in pieces as T1 takes them.  Only
+  when CPU intersectors exist (they never wait on the wave thread); all-GPU T1 keeps the
+  unbounded push.
+- `caller_queue_bound` (ensure_pipeline, default 0 = unbounded) bounds the output-record and
+  wave-exit-state queues for a caller that drains while rays are in flight; painted_iris drains
+  both in pieces of 65 536 during the run, bound 262 144.  Nothing in the pipeline reads the
+  output records; the diffracted rays themselves still continue through the scene.
+- A join's opening holds no march state; `wave_cohort_lanes` is exposed through
+  ensure_pipeline, and painted_iris declares one lane (one laser mode, one coherence class: a
+  close never seeds more than one class into an arena).
+Measured with every run in a job object with a hard commit cap (an allocation past the cap
+fails in that process, not in the machine): one form at the defaults now peaks at about 5.7 GB,
+of which 2.1 GB is importing the module (torch).  Sampled during a run: `Q_intent` held at its
+bound, 65 536, through the emission; the output queue near 0.  What remains above the floor:
+the pipeline build (0.7 GB), the BDPT side queues (about 150 B per diffracted ray, 1.6 GB at
+9.5 million rays, held for T5 under their declared caps of 10 million vertices), and the
+analysis (the exit-state columns, 24 B per ray, and the Fourier reference).
+
+The Fourier reference was biased.  `_iris_envelope` transformed the float32 opening mask; since
+numpy 2 that is a complex64 FFT, and `np.histogram` summed each angle bin's float32 weights in
+float32, so the outer bins (where the envelope slope is read) carried summation errors of
+percents (the contrast row's `.sum()` is pairwise and was unaffected, 6e-8).  It now takes the
+float64 half-plane transform (rfft2; |F(-k)|^2 = |F(k)|^2, each point's mirror added
+explicitly), the same points as the full plane, and reads only the block inside 0.15 rad.  The
+6-blade Fourier exponent is -1.968, not -1.9746.
+
+Measured 2026-12-04, seed 1, default ray counts, every form (each in its own capped process):
+
+Every row of every form PASSes (spike counts 6 and 10 are PASS-TOL, exact).  Expected
+(float64 Fourier, n = 4096): exponent -1.968 (6 blades), -1.973 (5 blades); contrast 0.01008
+(6), 0.02491 (5); azimuth offset 0 +- 2 deg.  Bound 5% on exponent and contrast; a PASS also
+needs the error bar under a third of the bound (0.000168 for the 6-blade contrast).
+
+| form (planes, obstacle, frame) | 6 bl. exponent | 6 bl. contrast | 5 bl. exponent | 5 bl. contrast | s | peak GB |
+|---|---|---|---|---|---|---|
+| several, analytic, default | -1.9707 +- 0.0014 | 0.01003 +- 0.00011 | -1.9694 +- 0.0012 | 0.02491 +- 0.00015 | 385 | 7.99 |
+| several, analytic, edge | -1.9561 +- 0.0012 | 0.01002 +- 0.00010 | -1.9567 +- 0.0013 | 0.02455 +- 0.00016 | 379 | 8.02 |
+| several, mesh, default | -1.9707 +- 0.0014 | 0.01002 +- 0.00011 | -1.9694 +- 0.0012 | 0.02492 +- 0.00015 | 307 | 8.09 |
+| several, mesh, edge | -1.9561 +- 0.0013 | 0.01002 +- 0.00011 | -1.9567 +- 0.0012 | 0.02454 +- 0.00017 | 306 | 8.10 |
+| one, analytic, default | -1.9783 +- 0.0012 | 0.01000 +- 0.00010 | -1.9782 +- 0.0012 | 0.02513 +- 0.00017 | 361 | 7.98 |
+| one, analytic, edge | -1.9626 +- 0.0015 | 0.01016 +- 0.00011 | -1.9638 +- 0.0011 | 0.02500 +- 0.00015 | 329 | 8.01 |
+| one, mesh, default | -1.9783 +- 0.0014 | 0.01000 +- 0.00009 | -1.9782 +- 0.0014 | 0.02512 +- 0.00015 | 309 | 8.07 |
+| one, mesh, edge | -1.9626 +- 0.0013 | 0.01017 +- 0.00011 | -1.9638 +- 0.0016 | 0.02496 +- 0.00016 | 312 | 8.10 |
+
+Spike azimuths: every spike within 0.11 deg of its edge normal (error bars 0.004 deg).  Each
+form ran in its own process under a 9.5 GB commit cap; "peak" includes the 2.1 GB import floor.
+About 19 million diffracted rays per iris (`max_exit_rays=524288`).  At 262144 per patch every
+row passed but one: the one-plane mesh edge-frame 6-blade contrast, 0.01039 with an error bar of
+0.00018, just over the third (that row's error bar was 0.00013 to 0.00018 across the forms, so
+its verdict turned on the bootstrap's draws); doubling the rays put every error bar under it.
+
+The power ledger, every form: nothing overcarried, no opening ray refused, no failed march,
+and what leaves (straight plus diffracted) within 0.05% of the joined plane's power.
+
+Still open:
+- The azimuth rows pass (2 deg tolerance), but at nineteen million rays their error bars are
+  0.004 deg, and the offsets are up to 0.1 deg (5 blades), about 25 error bars. Whether the
+  Fourier reference itself shows that offset under the same locator has not been measured.
+- `install_optical_graph` does not install joins; painted_iris places the trailers directly.
+- Arenas still allocate their march state whole at build (`wave_cohort_lanes`, default 32
+  lanes, up to 512 MB an arena); painted_iris declares its one lane.  A camera scene with a
+  painted iris at the default holds 36 x 64 MB before a ray arrives.
+- The BDPT side queues hold about 150 B per diffracted ray for T5 (1.6 GB at 9.5 million), up
+  to their declared caps.
 
 ## painted_iris: four problems, two of them fixed today
 

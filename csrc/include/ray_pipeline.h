@@ -448,31 +448,51 @@ public:
         items.clear();
     }
 
-    /* Bounded push: blocks (spin-sleep 500 µs) until size < max_size.
-     * Provides backpressure on the submit thread without busy-spinning the CPU.
-     * max_size <= 0 falls through to unbounded push. */
+    /* Bounded push: a write on a bounded KPN channel.  Blocks until the queue
+     * holds fewer than max_size items, woken by the reader that made room (every
+     * removal signals waiting writers; no polling), and returns false once the
+     * queue is done.  max_size <= 0 is an unbounded push. */
     bool push_bounded(T item, int max_size) {
-        if (max_size > 0) {
-            for (;;) {
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    if (done_) return false;
-                    if ((int)q_.size() < max_size) {
-                        q_.push_back(std::move(item));
-                        cv_.notify_one();
-                        return true;
-                    }
-                }
-                std::this_thread::sleep_for(std::chrono::microseconds(500));
-            }
+        if (max_size <= 0) return push(std::move(item));
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            ++writers_waiting_;
+            space_cv_.wait(lk, [&]{ return done_ || (int)q_.size() < max_size; });
+            --writers_waiting_;
+            if (done_) return false;
+            q_.push_back(std::move(item));
         }
-        return push(std::move(item));
+        cv_.notify_one();
+        return true;
+    }
+
+    /* push_many on a bounded channel: waits as push_bounded does until the queue
+     * holds fewer than max_size items, then appends the whole batch (the queue
+     * exceeds max_size by at most one batch per writer).  Once the queue is
+     * done the batch is cleared, as push_many does, and false is returned.
+     * max_size <= 0: push_many. */
+    bool push_many_bounded(std::vector<T>& items, int max_size) {
+        if (items.empty()) return true;
+        if (max_size <= 0) { push_many(items); return true; }
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            ++writers_waiting_;
+            space_cv_.wait(lk, [&]{ return done_ || (int)q_.size() < max_size; });
+            --writers_waiting_;
+            if (done_) { items.clear(); return false; }
+            for (T& item : items)
+                q_.push_back(std::move(item));
+        }
+        cv_.notify_one();
+        items.clear();
+        return true;
     }
 
     /* Blocking pop.  Brief spin before sleeping — reduces CV overhead on hot queues.
      * Spin count kept small (8) to avoid mutex thrashing when the queue is idle.
      * 512 iterations with a lock/yield per iter caused max-CPU on multi-threaded paths. */
     bool pop(T& out) {
+        RoomOnExit room(*this);
         for (int s = 0; s < 8; ++s) {
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -490,6 +510,7 @@ public:
     /* Blocking batch pop — waits for ≥1 item, takes up to max_n.
      * Appends to out.  Returns count taken; 0 means done+empty. */
     int pop_batch(std::vector<T>& out, int max_n) {
+        RoomOnExit room(*this);
         for (int s = 0; s < 8; ++s) {
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -515,6 +536,7 @@ public:
      * (e.g. a T5 GPU job) and then loop back.  Returns 0 only when done.  */
     int pop_batch_timed(std::vector<T>& out, int max_n,
                         int timeout_ms = 5) {
+        RoomOnExit room(*this);
         for (int s = 0; s < 8; ++s) {
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -541,6 +563,7 @@ public:
     template<typename KeyFn>
     int pop_batch_exclusive_priority(std::vector<T>& out, int max_n, KeyFn key_fn,
                                      float threshold = 1.0f) {
+        RoomOnExit room(*this);
         if (max_n <= 0) return 0;
         for (int s = 0; s < 8; ++s) {
             {
@@ -587,6 +610,7 @@ public:
     template<typename KeyFn>
     int pop_batch_exclusive_priority_timed(std::vector<T>& out, int max_n, KeyFn key_fn,
                                            int timeout_ms = 5, float threshold = 1.0f) {
+        RoomOnExit room(*this);
         if (max_n <= 0) return 0;
         for (int s = 0; s < 8; ++s) {
             {
@@ -637,6 +661,7 @@ public:
     /* Non-blocking drain — takes up to max_n items immediately.
      * Appends to out.  Returns count taken (0 if empty). */
     int drain(std::vector<T>& out, int max_n) {
+        RoomOnExit room(*this);
         std::lock_guard<std::mutex> lk(mu_);
         int n = std::min(max_n, (int)q_.size());
         for (int i = 0; i < n; ++i) { out.push_back(std::move(q_.front())); q_.pop_front(); }
@@ -646,6 +671,7 @@ public:
     template<typename KeyFn>
     int drain_exclusive_priority(std::vector<T>& out, int max_n, KeyFn key_fn,
                                  float threshold = 1.0f) {
+        RoomOnExit room(*this);
         std::lock_guard<std::mutex> lk(mu_);
         if (max_n <= 0 || q_.empty()) return 0;
         const bool has_hi = n_high_priority_ > 0;
@@ -678,6 +704,7 @@ public:
      * Returns count taken; 0 means done+empty. */
     int pop_batch_shuffled(std::vector<T>& out, int max_n, float shuffle_frac,
                            std::mt19937& rng) {
+        RoomOnExit room(*this);
         if (shuffle_frac <= 0.0f)
             return pop_batch(out, max_n);
 
@@ -735,6 +762,7 @@ public:
     template<typename KeyFn>
     int pop_batch_priority(std::vector<T>& out, int max_n, KeyFn key_fn,
                            int oversample = 4) {
+        RoomOnExit room(*this);
         if (max_n <= 0) return 0;
         for (int s = 0; s < 8; ++s) {
             {
@@ -800,6 +828,7 @@ public:
     }
 
     void restore_transaction_state(const TransactionSnapshot& snapshot) {
+        RoomOnExit room(*this);
         std::deque<T> replacement = snapshot.items;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -811,6 +840,7 @@ public:
     }
 
     void restore_transaction_state(TransactionSnapshot&& snapshot) {
+        RoomOnExit room(*this);
         {
             std::lock_guard<std::mutex> lk(mu_);
             q_.swap(snapshot.items);
@@ -833,6 +863,7 @@ public:
             /* DO NOT clear q_ here — see comment above. */
         }
         cv_.notify_all();
+        space_cv_.notify_all();   /* bounded writers return false */
     }
 
 private:
@@ -841,6 +872,18 @@ private:
     std::deque<T>           q_;
     bool                    done_ = false;
     int                     n_high_priority_ = 0;  /* items pushed via push_front */
+    /* Bounded writers wait on space_cv_; a removal wakes them once it has
+     * released the lock (the count is changed under mu_, so no wake is lost). */
+    std::condition_variable space_cv_;
+    std::atomic<int>        writers_waiting_{0};
+    struct RoomOnExit {
+        PipelineQueue& q;
+        explicit RoomOnExit(PipelineQueue& owner) : q(owner) {}
+        ~RoomOnExit() {
+            if (q.writers_waiting_.load(std::memory_order_acquire) > 0)
+                q.space_cv_.notify_all();
+        }
+    };
 };
 
 /* ─── Wave solver arena ─────────────────────────────────────────────────── */
@@ -942,6 +985,23 @@ struct WaveArena {
     int              reception_capacity = 0;
     uint64_t         reception_epoch = 0;
     std::vector<WaveIntent> reception_pending;
+    /* Coherent join (the payload's JOIN trailer): painted patches of one obstacle
+     * that share join_id close together at the quiescent frontier and leave as one
+     * field. Each member deposits its neighbours' samples near its window (a halo,
+     * into its padding as well), so its march sees the light beside it; the join
+     * lays every member's exit field on one plane in the join frame (join_center,
+     * join_frame_x about axis_z), fills the opening around them with the plain
+     * rays' field (every ray of the join deposited on that plane and carried across
+     * the slab, at most join_reach_m from the windows), and draws the diffracted rays
+     * from that plane's far field. join_opening: this arena is the join's opening,
+     * not a patch: it holds the rays that cross the open part of the obstacle outside
+     * every patch, is never marched, and its rays leave straight with the members'
+     * geometric rays, all dimmed by the one share the diffracted rays took. */
+    int              join_id = -1;
+    double           join_reach_m = 0.0;
+    Eigen::Vector3d  join_center = Eigen::Vector3d::Zero();
+    Eigen::Vector3d  join_frame_x = Eigen::Vector3d::UnitX();
+    bool             join_opening = false;
     struct ReceptionLedger {
         uint64_t epochs = 0;
         uint64_t classes = 0;
@@ -972,6 +1032,38 @@ struct WaveArena {
          * e.g. the G-S cross term when G's shadow is not where E's edge is. */
         double marched_transverse_momentum[3] = {0.0, 0.0, 0.0};
         double exit_transverse_momentum[3] = {0.0, 0.0, 0.0};
+        /* Coherent join. Each member books its own halo; a join's plane is booked
+         * on the member that leads it (the lowest arena id of the class).
+         * join_tail_power: the geometric field's far field outside the forward
+         * cone, which the diffracted rays carry and the straight rays carried
+         * too; join_tail_taken_power: the part taken back from the straight rays
+         * (the members' geometric rays and the opening's rays, one share each);
+         * join_overcarried_power: the rest, carried twice (straight light the join
+         * cannot reach: a join without an opening, or plain rays outside it).
+         * join_capacity_overflows: arrivals past capacity, kept (a joined arena
+         * closes only with its join). join_opening_rays / join_opening_power: the
+         * rays an opening held and their power; join_opening_refused: rays routed
+         * to an opening that it could not pool (finished, never marched).
+         * join_geometric_excess_power: the held straight rays' geometric power above
+         * the plane's geometric field (a member's window field holds its neighbours'
+         * light where windows overlap, which the plane counts once); the straight
+         * rays then carry the plane's forward cone exactly, and the excess is
+         * taken with the tail (join_tail_taken_power = tail + excess). */
+        uint64_t joined_classes = 0;
+        uint64_t join_planes = 0;
+        uint64_t join_halo_contributions = 0;
+        uint64_t join_capacity_overflows = 0;
+        uint64_t join_opening_rays = 0;
+        uint64_t join_opening_refused = 0;
+        double join_halo_power = 0.0;
+        double join_fill_power = 0.0;
+        double join_plane_power = 0.0;
+        double join_tail_power = 0.0;
+        double join_tail_taken_power = 0.0;
+        double join_overcarried_power = 0.0;
+        double join_opening_power = 0.0;
+        double join_geometric_excess_power = 0.0;
+        double join_forward_cone_rad = 0.0;
     } reception_ledger;
     wave_t4::Progress       progress;
     wave_t4::AngularSpectrumPlan angular_plan;
@@ -1306,6 +1398,13 @@ struct RayPipelineConfig {
      * T4 reductions. Off by default so ordinary wave work pays neither the
      * component reduction nor the output-queue memory cost. */
     bool        capture_wave_exit_states = false;
+
+    /* Bound on the queues the caller drains (output records and captured wave
+     * exit states), as KPN channels: a stage writing to a full one blocks until
+     * the caller drains it.  Only for a caller that drains while rays are in
+     * flight; 0 (the default) keeps them unbounded for callers that drain once
+     * the pipeline is idle. */
+    int         caller_queue_bound = 0;
 
     /* Sparse recursive sensor mipmap. Axis parity dispatches one of two
      * hard-unrolled kernels: even=2×2, odd=3×3. Disabled until explicitly

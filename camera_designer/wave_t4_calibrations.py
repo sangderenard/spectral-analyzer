@@ -27,6 +27,7 @@ refined grid (``refined`` measures that grid last); ``picture`` draws one calibr
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import time
 
@@ -572,9 +573,15 @@ def iris_scene_tracer(iris, lam, axis=(0.0, 0.0, 1.0), blade_z=0.0, obstacle="an
     return tr, tail
 
 
+# painted_iris drains its run while the rays are in flight: pieces of DRAIN_PIECE records, and
+# the queues it drains bounded at CALLER_QUEUE_BOUND records (about 100 MB of output records).
+DRAIN_PIECE = 1 << 16
+CALLER_QUEUE_BOUND = 1 << 18
+
+
 def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-6, beam_radius_m=None,
-                 ray_pitch_m=1.5e-6, seed=1, rotation_deg=0.0, exit_rays_per_contribution=8.0, declared_tube=True, edge_aligned=False,
-                 obstacle="analytic", blade_planes="several", label=""):
+                 ray_pitch_m=1.5e-6, seed=1, rotation_deg=0.0, exit_rays_per_contribution=512.0, max_exit_rays=524288, declared_tube=True,
+                 edge_aligned=False, obstacle="analytic", blade_planes="several", join=True, label=""):
     """The handoff, rays in -> waves through -> rays out, on an iris painted only along its
     blade edges (``iris_edge_wave_regions``), in the real scene: the iris solid is there
     (``iris_scene_tracer``) and one collimated laser beam lights the whole iris.  The beam is a
@@ -592,14 +599,31 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
     (``WaveReceptionContract``, coherence classes): the rays through a patch are one field, solved
     once, and leave as the geometric continuations of the rays that entered the opening plus rays
     drawn from the edge-diffracted field's angular spectrum (``exit_rays_per_contribution`` per
-    arriving ray, each carrying its share of the diffracted power).  ``declared_tube=False``
+    arriving ray, each carrying its share of the diffracted power, at most ``max_exit_rays`` per patch;
+    the defaults, about 19 million drawn rays per iris, put the contrast row's error bar under a
+    third of its 5%% tolerance in every form, so the row decides; at 4096 per patch it read
+    INCONCLUSIVE with the mean already on the Fourier value, and at 262144 per patch, about 9.5
+    million, its error bar sat on the third (0.00013 to 0.00018 against 0.000168), so the verdict
+    turned on the bootstrap's draws).  ``declared_tube=False``
     drops the declared tube (the field is then estimated from the sample density).
+    ``join`` (default): the patches of the iris are one join (``WaveJoinContract``): each patch
+    deposits its neighbours' rays near its window, and the iris leaves as one field, the
+    patches' exit fields on one plane with the plain rays' field filling the opening between
+    them (reach twice the opening's corner radius, so every open point is filled before the
+    reach's taper begins), its diffracted rays drawn from that plane's far field outside the
+    straight light's forward cone.  The join's opening (``iris_opening_wave_region``) holds the
+    rays through the open iris away from the patches, so every straight ray, the patches' and
+    the opening's, gives up the one share of the light the diffracted rays carry.
+    ``join=False``: every patch leaves on its own and the opening's rays pass plainly (each
+    patch's window border then diffracts as an edge, and its Keller split removes the edge's
+    tail).
     A straight
     edge diffracts perpendicular to itself, so the exit directions (the far field) carry a spike
     along each edge normal, both senses: N spikes for an even blade count, 2N for an odd one;
     geometric optics alone gives none.  Rows: the spike count, and each spike's power-weighted
-    azimuth against its edge normal (error bar: a bootstrap over the edge patches, since the
-    rays through one patch share one wave solve).
+    azimuth against its edge normal (error bar: a bootstrap over the edge patches when they leave
+    on their own, since the rays through one patch share one wave solve; over the rays when they
+    are joined, since every ray is then an independent draw from the one joined far field).
     ``obstacle="mesh"``: each patch's obstacle is the iris solid in the scene (its triangles'
     chords and silhouette, ``iris_scene_tracer``) in place of the analytic pattern; for this
     extruded iris the two are expected to agree.
@@ -611,7 +635,8 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
     The pitch carries angles to asin(lambda / 2 dx) = %.0f deg; the spikes are read within 150 mrad."""
     import time
     from camera_software.optical_transport_graph import (
-        WaveReceptionContract, WaveReceptionPolicy, iris_edge_wave_regions)
+        WaveJoinContract, WaveReceptionContract, WaveReceptionPolicy, iris_edge_wave_regions,
+        iris_opening_wave_region)
     from camera_software.complex_optical_operators import (
         ComplexOperatorStateBlock, ComplexOpticalOperator, ComplexSourceMode, TransverseBasis,
         install_source_mode_block)
@@ -632,19 +657,39 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
         # frontier, after the whole beam has arrived, never part-way through a patch.
         reception = WaveReceptionContract(policy=WaveReceptionPolicy.COHERENCE_CLASSES,
                                           exit_rays_per_contribution=exit_rays_per_contribution,
-                                          capacity=1 << 16)
+                                          max_exit_rays=int(max_exit_rays), capacity=1 << 16)
+        ex, ey, _ez = LivePhysicalAperture.frame(axis)
+        corner = radius   # opening_radius_m is the polygon's corner radius
+        join_contract = WaveJoinContract(join_id=n, reach_m=2.0 * corner, frame_x=tuple(float(v) for v in ex),
+                                         center_m=(0.0, 0.0, blade_z)) if join else None
+        join_tail = join_contract.trailer() if join else ()
         for _key, region in regions:
             # With edge_aligned, each patch's transverse x axis runs along its blade edge
             # (payload version 3), so every edge lies on the march grid.
             payload = np.ascontiguousarray([*iris.wave_payload(axis, center_m=(0.0, 0.0, blade_z),
                                                                frame_x=region.get("aperture_frame_x")),
-                                            *reception.trailer(), *solid_tail], np.float64)
+                                            *reception.trailer(), *solid_tail, *join_tail], np.float64)
             tr.add_scale_context(pos=np.asarray(region["center_m"]), radius=region["radius_m"], scale_type=1,
                                  dt_m=region["longitudinal_step_m"], n_substeps=region["longitudinal_steps"],
                                  n_real=1.0, n_imag=0.0, context_kind=1, payload=payload)
+        if join:
+            # The join's opening: the rays through the open iris away from the edge patches,
+            # held for the join and dimmed with the patches' straight light.
+            _okey, opening = iris_opening_wave_region(iris.key, iris, (0.0, 0.0, 0.0), axis,
+                                                      longitudinal_step_m=1e-6, longitudinal_steps=4)
+            payload = np.ascontiguousarray([*iris.wave_payload(axis, center_m=(0.0, 0.0, blade_z),
+                                                               frame_x=opening["aperture_frame_x"]),
+                                            *reception.trailer(), *solid_tail,
+                                            *dataclasses.replace(join_contract, opening=True).trailer()], np.float64)
+            tr.add_scale_context(pos=np.asarray(opening["center_m"]), radius=opening["radius_m"], scale_type=1,
+                                 dt_m=opening["longitudinal_step_m"], n_substeps=opening["longitudinal_steps"],
+                                 n_real=1.0, n_imag=0.0, context_kind=1, payload=payload)
+        # The queues this calibration drains are bounded (CALLER_QUEUE_BOUND records): a stage
+        # writing to a full one waits until the loop below has drained it.  The beam is one laser
+        # mode (one coherence class), so a close never seeds more than one class into an arena:
+        # each arena's lane budget is that one lane, not the default 32 allocated whole per arena.
         tr.ensure_pipeline(max_children=1, min_amplitude=1e-14, seed=seed, capture_wave_exit_states=True,
-                           wave_grid_dx_m=dx)
-        ex, ey, _ez = LivePhysicalAperture.frame(axis)
+                           wave_grid_dx_m=dx, caller_queue_bound=CALLER_QUEUE_BOUND, wave_cohort_lanes=1)
         rng = np.random.default_rng(seed)
         # The beam: a disk over the whole iris, one ray per pitch-square cell, jittered in it.
         beam = float(beam_radius_m) if beam_radius_m is not None else radius + 2 * patch
@@ -669,8 +714,40 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
         t0 = time.time()
         tr.submit_rays(origins, np.tile([0.0, 0.0, 1.0], (len(origins), 1)),
                        np.ones((len(origins), 1), np.complex128), tags=tags, max_bounces=3, min_amplitude=1e-14)
-        while tr.in_flight_count():
-            time.sleep(.005)
+        # The run's output is consumed while its rays are in flight, in pieces: the exit states,
+        # each piece reduced at once to the columns read here (direction, position, power: 24 of
+        # their 160 bytes), and the output records (the rays' segments, which this calibration
+        # does not read; nothing in the pipeline reads them either).  Both queues are bounded,
+        # and a wave arena's exit writes its diffracted rays into T1 through a bounded queue, so
+        # the ten million diffracted rays pass through in pieces and never sit whole in memory.
+        # Each exit's patch: the region centre nearest its exit position (patches are 2 radii apart).
+        centres = np.asarray([np.asarray(region["center_m"])[:2] for _key, region in regions])
+        d_parts, pid_parts, power_parts = [], [], []
+
+        def take_exit_states():
+            chunk = np.asarray(tr.drain_wave_exit_states(DRAIN_PIECE))
+            if not len(chunk):
+                return 0
+            rec = chunk.reshape(-1, 160).view(np.float32).reshape(-1, 40)
+            d_parts.append(rec[:, 12:15].copy())
+            power_parts.append(np.sum(rec[:, 30:34].astype(np.float64) ** 2, axis=1))
+            at = rec[:, 8:10].astype(np.float64)
+            # One running minimum per ray (not a rays x patches table).
+            near = np.zeros(len(at), np.int32); nearest = np.full(len(at), np.inf)
+            for c, centre in enumerate(centres):
+                d2 = (at[:, 0] - centre[0]) ** 2 + (at[:, 1] - centre[1]) ** 2
+                closer = d2 < nearest
+                near[closer] = c; nearest[closer] = d2[closer]
+            pid_parts.append(near)
+            return len(at)
+
+        while True:
+            busy = tr.in_flight_count()
+            got = take_exit_states() + len(tr.drain_records_raw(DRAIN_PIECE))
+            if not busy and not got:
+                break
+            if not got:
+                time.sleep(.005)
         reception_ledger = {}
         for stats in tr.wave_arena_stats():
             for key, value in stats["reception"].items():
@@ -680,16 +757,15 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
                 elif isinstance(value, tuple):     # world-frame vectors (transverse momentum)
                     reception_ledger[key] = [a + float(b) for a, b in
                                              zip(reception_ledger.get(key, [0.0] * len(value)), value)]
-        floats = np.asarray(tr.drain_wave_exit_states(10 ** 7)).reshape(-1, 160).view(np.float32).reshape(-1, 40)
-        d = floats[:, 12:15].astype(np.float64)
-        # Each exit's patch: the region centre nearest its exit position (patches are 2 radii apart).
-        centres = np.asarray([np.asarray(region["center_m"])[:2] for _key, region in regions])
-        at = floats[:, 8:10].astype(np.float64)
-        patch_of = np.argmin(((at[:, None, :] - centres[None]) ** 2).sum(-1), axis=1)
-        power = np.sum(floats[:, 30:34].astype(np.float64) ** 2, axis=1)
+        d = np.concatenate(d_parts) if d_parts else np.zeros((0, 3), np.float32)
+        patch_of = np.concatenate(pid_parts) if pid_parts else np.zeros(0, np.int32)
+        power = np.concatenate(power_parts) if power_parts else np.zeros(0)
+        exit_records = int(len(power)); del d_parts, pid_parts, power_parts
         slope = np.column_stack([d @ ex, d @ ey]) / np.maximum(d[:, 2:3], 1e-9)
+        del d
         r = np.hypot(slope[:, 0], slope[:, 1])
         diff = (r > 2e-3) & (r < 0.15)
+        del r
         phi = np.degrees(np.arctan2(slope[diff, 1], slope[diff, 0])) % 360; w = power[diff]
         normals = sorted({round((360 / n * (k + .5) + math.degrees(iris.rotation_rad) + s180) % 360, 6)
                           for k in range(n) for s180 in (0, 180)})
@@ -698,29 +774,44 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
         # share one wave solve, so they are not independent samples (a bootstrap over rays, or the
         # weighted spread over the effective ray count, understates the error bar).
         pid = patch_of[diff]
+        spokes = []
+        for e in normals:
+            delta = (phi - e + 180) % 360 - 180; sel = np.abs(delta) < half
+            spokes.append((sel, delta[sel]))
         def offsets_of(weight):
             out = []
-            for e in normals:
-                delta = (phi - e + 180) % 360 - 180; sel = np.abs(delta) < half
+            for sel, delta in spokes:
                 ww = weight[sel]
-                out.append(float((ww * delta[sel]).sum() / ww.sum()) if ww.sum() > 0 else float("nan"))
+                out.append(float((ww * delta).sum() / ww.sum()) if ww.sum() > 0 else float("nan"))
             return np.asarray(out)
         # A direct locator beside the centroid: the maximum of the power-weighted azimuth density
         # (Gaussian kernel 0.5 deg, scanned every 0.02 deg).  If it sits on the normal while the
         # centroid leans, the lean is in the measurement (an asymmetric tail); if both lean, the
         # exit directions themselves are turned.
+        # The density is the scan-grid histogram of the azimuths (each ray on its nearest 0.02 deg
+        # scan point, an error of at most 0.01 deg against the 0.5 deg kernel) convolved with the
+        # kernel, so its cost does not grow as rays x scan points.
         scan = np.arange(-half, half + 1e-9, 0.02)
+        kernel = np.exp(-0.5 * ((np.arange(-(len(scan) - 1), len(scan)) * 0.02) / 0.5) ** 2)
+        wedge = []
+        for e in normals:
+            delta = (phi - e + 180) % 360 - 180; sel = np.abs(delta) < half
+            wedge.append((sel, np.clip(np.rint((delta[sel] + half) / 0.02).astype(np.int64), 0, len(scan) - 1)))
         def peaks_of(weight):
             out = []
-            for e in normals:
-                delta = (phi - e + 180) % 360 - 180; sel = np.abs(delta) < half
-                dens = (weight[sel][None] * np.exp(-0.5 * ((scan[:, None] - delta[sel][None]) / 0.5) ** 2)).sum(1)
+            for sel, slot in wedge:
+                hist = np.bincount(slot, weights=weight[sel], minlength=len(scan))
+                dens = np.convolve(hist, kernel, "full")[len(scan) - 1:2 * len(scan) - 1]
                 out.append(float(scan[np.argmax(dens)]) if dens.max() > 0 else float("nan"))
             return np.asarray(out)
         offsets, peak_offsets = offsets_of(w), peaks_of(w)
         boot_rng = np.random.default_rng(seed + 1000)
         draws, peak_draws = [], []
         for _ in range(200):
+            if join:
+                counts = np.bincount(boot_rng.integers(0, len(w), len(w)), minlength=len(w))
+                draws.append(offsets_of(w * counts)); peak_draws.append(peaks_of(w * counts))
+                continue
             counts = np.bincount(boot_rng.integers(0, len(regions), len(regions)), minlength=len(regions))
             draws.append(offsets_of(w * counts[pid])); peak_draws.append(peaks_of(w * counts[pid]))
         ses = np.nanstd(np.asarray(draws), axis=0, ddof=1)
@@ -730,13 +821,18 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
         smooth = np.convolve(np.r_[hist[-2:], hist, hist[:2]], np.ones(3) / 3, "same")[2:-2]
         peaks = [i for i in range(72) if smooth[i] > .35 * smooth.max()
                  and smooth[i] >= smooth[i - 1] and smooth[i] >= smooth[(i + 1) % 72]]
-        field["blades"][n] = dict(slope=slope[diff], power=w, hist=hist, normals=normals, seconds=time.time() - t0)
+        # The picture's far field as its 201 x 201 histogram, not the rays (ten million of them).
+        image, _, _ = np.histogram2d(slope[diff, 0], slope[diff, 1], bins=201,
+                                     range=[[-0.15, 0.15], [-0.15, 0.15]], weights=w)
+        field["blades"][n] = dict(image=image, image_lim=0.15, hist=hist, normals=normals,
+                                  seconds=time.time() - t0)
         LEDGER.setdefault("painted_iris", {})[f"{prefix}{n} blades"] = {
-            "rays_in": int(len(origins)), "exit_records": int(len(floats)), "exit_power": float(power.sum()),
+            "rays_in": int(len(origins)), "exit_records": exit_records, "exit_power": float(power.sum()),
             "exit_power_per_ray": float(power.sum() / max(len(origins), 1)), "diffracted_power": float(w.sum()),
             "rotation_deg": float(rotation_deg), "dx_m": float(dx), "beam_radius_m": beam, "ray_pitch_m": pitch, "edge_aligned": bool(edge_aligned), "obstacle": str(obstacle),
             "blade_planes": str(blade_planes), "blade_thickness_m": float(thickness), "blade_z_m": float(blade_z),
-            "exit_rays_per_contribution": float(exit_rays_per_contribution), "declared_tube": bool(declared_tube), "reception": reception_ledger,
+            "join": bool(join),
+            "exit_rays_per_contribution": float(exit_rays_per_contribution), "max_exit_rays": int(max_exit_rays), "declared_tube": bool(declared_tube), "reception": reception_ledger,
             "normals_deg": [float(e) for e in normals], "spike_offsets_deg": [float(o) for o in offsets],
             "spike_offset_se_deg": [float(v) for v in ses],
             "spike_peak_offsets_deg": [float(v) for v in peak_offsets],
@@ -793,11 +889,24 @@ def _iris_envelope(iris, lam, phi_deg, w, theta, normals, half_deg, n=4096, dx=0
     relative to on them (20-100 mrad).  Error bars of the W2 values: bootstrap over the rays."""
     R = iris.assembly_radius_m
     mask = area_mask(lambda X, Y: np.asarray(iris.open_mask(X, Y)) & (np.hypot(X, Y) < R), n, dx, oversample=4)
-    F = np.fft.fftshift(np.abs(np.fft.fft2(mask)) ** 2)
+    # The opening is real, so the half plane of rfft2 holds every value of its power spectrum
+    # once (|F(-k)|^2 = |F(k)|^2).  Only the block inside 0.15 rad is read; each of its points
+    # off the kx = 0 and Nyquist columns also stands for its mirror (-kx, -ky), at the same
+    # angle theta and azimuth + 180 deg, added explicitly: the same points as the full plane.
+    F = np.fft.rfft2(mask.astype(np.float64))
     del mask
-    f = np.fft.fftshift(np.fft.fftfreq(n, dx)); FX, FY = np.meshgrid(f, f)
+    fy = np.fft.fftfreq(n, dx); fx = np.fft.rfftfreq(n, dx)
+    rows = np.nonzero(np.abs(lam * fy) < 0.15)[0]; cols = np.nonzero(lam * fx < 0.15)[0]
+    F = np.abs(F[np.ix_(rows, cols)]) ** 2
+    FY, FX = np.meshgrid(fy[rows], fx[cols], indexing="ij")
     th_f = lam * np.hypot(FX, FY); ph_f = np.degrees(np.arctan2(FY, FX)) % 360
+    keep = th_f < 0.15
+    mirror = keep & (FX > 0) & (FX < fx[-1])
     del FX, FY
+    th_k = np.concatenate([th_f[keep], th_f[mirror]])
+    ph_k = np.concatenate([ph_f[keep], (ph_f[mirror] + 180.0) % 360])
+    F_k = np.concatenate([F[keep], F[mirror]])
+    del F, th_f, ph_f, keep, mirror
     normals = np.asarray(normals, float); between = (normals + 180.0 / len(normals)) % 360
     def in_wedge(ph, centres):
         d = (ph[..., None] - centres + 180) % 360 - 180
@@ -812,16 +921,25 @@ def _iris_envelope(iris, lam, phi_deg, w, theta, normals, half_deg, n=4096, dx=0
         band = (th > 20e-3) & (th < 100e-3)
         on = ww[band & in_wedge(ph, normals)].sum(); off = ww[band & in_wedge(ph, between)].sum()
         return float(off / on) if on > 0 else float("nan")
-    keep = th_f < 0.15
-    th_k, ph_k, F_k = th_f[keep], ph_f[keep], F[keep]
-    del F, th_f, ph_f
     p_f = slope_of(th_k, ph_k, F_k); c_f = contrast_of(th_k, ph_k, F_k)
     th_r = np.asarray(theta); ph_r = np.asarray(phi_deg); w_r = np.asarray(w)
     p_w = slope_of(th_r, ph_r, w_r); c_w = contrast_of(th_r, ph_r, w_r)
+    # The bootstrap draws rays with replacement as multinomial counts on each ray's weight, each
+    # ray's wedge and bins found once (the same resampling as indexing the rays, without copying
+    # them per draw).
+    on_r = in_wedge(ph_r, normals); band_r = (th_r > 20e-3) & (th_r < 100e-3)
+    on_band = band_r & on_r; off_band = band_r & in_wedge(ph_r, between)
+    slope_bin = np.digitize(th_r, edges) - 1
+    slope_sel = on_r & (slope_bin >= 0) & (slope_bin < len(mid))
+    def slope_counts(ww):
+        dens = np.bincount(slope_bin[slope_sel], weights=ww[slope_sel], minlength=len(mid))[:len(mid)] / width
+        ok = dens > 0
+        return float(np.polyfit(np.log(mid[ok]), np.log(dens[ok]), 1)[0]) if ok.sum() >= 4 else float("nan")
     rng = np.random.default_rng(seed); ps, cs = [], []
     for _ in range(64):
-        i = rng.integers(0, len(w_r), len(w_r))
-        ps.append(slope_of(th_r[i], ph_r[i], w_r[i])); cs.append(contrast_of(th_r[i], ph_r[i], w_r[i]))
+        ww = w_r * np.bincount(rng.integers(0, len(w_r), len(w_r)), minlength=len(w_r))
+        on = ww[on_band].sum()
+        ps.append(slope_counts(ww)); cs.append(float(ww[off_band].sum() / on) if on > 0 else float("nan"))
     return {"p_fourier": p_f, "p_w2": p_w, "p_w2_se": float(np.nanstd(ps)),
             "contrast_fourier": c_f, "contrast_w2": c_w, "contrast_w2_se": float(np.nanstd(cs))}
 
@@ -1550,9 +1668,8 @@ def _draw_painted_iris(tops, bottoms):
     from scipy.ndimage import gaussian_filter
     lim = 0.15
     for top, bottom, (n, f) in zip(tops, bottoms, sorted(FIELDS["painted_iris"]["blades"].items(), reverse=True)):
-        s, w = f["slope"], f["power"]
-        H, _, _ = np.histogram2d(s[:, 0], s[:, 1], bins=201, range=[[-lim, lim], [-lim, lim]], weights=w)
-        H = gaussian_filter(H, 1.2)
+        lim = f["image_lim"]
+        H = gaussian_filter(f["image"], 1.2)
         top.imshow(np.log10(H.T / max(H.max(), 1e-300) + 1e-5), origin="lower",
                    extent=[-lim * 1e3, lim * 1e3, -lim * 1e3, lim * 1e3], cmap=_field_map(), vmin=-5, vmax=0,
                    interpolation="nearest")

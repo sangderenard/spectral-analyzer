@@ -224,6 +224,60 @@ def wave_solid_trailer(
     )
 
 
+WAVE_JOIN_TRAILER_MAGIC = 1_246_710_094.0  # 0x4A4F494E, "JOIN"
+
+
+@dataclass(frozen=True)
+class WaveJoinContract:
+    """Painted patches of one obstacle that leave as one field (2026-12-04).
+
+    Every arena that declares the same ``join_id`` closes with the others at the
+    quiescent frontier (never at capacity).  Each member deposits its neighbours'
+    samples near its window, into its padding as well, so its march sees the light
+    beside it.  The join then lays every member's exit field on one plane, centred
+    on ``center_m`` projected on the members' exit plane, x axis ``frame_x`` about
+    their common axis, and fills the opening around them with the plain rays'
+    field: every ray of the join (the members' and the opening's) deposited on that
+    plane and carried across the slab, at most ``reach_m`` from the windows
+    (tapered to zero over the outer half of that).  The plane then has no border
+    but the obstacle's own edges, and the diffracted rays are drawn from its far
+    field outside the straight light's forward cone.  Use a reach that covers the
+    part of the opening the source lights.
+
+    ``opening=True`` declares the join's opening instead of a member
+    (``iris_opening_wave_region``): an arena that holds the rays crossing the open
+    part of the obstacle outside every patch, is never marched, and lets them leave
+    straight with the members' geometric rays, every straight ray dimmed by the one
+    share of the light the diffracted rays carry.  Without it the plain rays are
+    not reached, and that share is carried twice (the ledger's
+    ``join_overcarried_power``).
+    """
+
+    join_id: int
+    reach_m: float
+    frame_x: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    center_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    opening: bool = False
+
+    def validate(self) -> None:
+        if int(self.join_id) < 0:
+            raise ValueError("a join id is a non-negative integer")
+        if not (math.isfinite(self.reach_m) and self.reach_m >= 0.0):
+            raise ValueError("a join reach is a non-negative length")
+        for value in (*self.frame_x, *self.center_m):
+            if not math.isfinite(float(value)):
+                raise ValueError("a join frame and centre are finite")
+
+    def trailer(self) -> tuple[float, ...]:
+        """The arena payload's JOIN trailer (ray_tracer.cpp wave_join_trailer)."""
+        self.validate()
+        return (
+            float(int(self.join_id)), float(self.reach_m),
+            *(float(v) for v in self.frame_x), *(float(v) for v in self.center_m),
+            1.0 if self.opening else 0.0, 11.0, WAVE_JOIN_TRAILER_MAGIC,
+        )
+
+
 @dataclass(frozen=True)
 class OpticalNodeSpec:
     key: str
@@ -1437,6 +1491,40 @@ def iris_edge_wave_regions(
     return tuple(regions)
 
 
+def iris_opening_wave_region(
+    key: str,
+    aperture: Any,
+    center_m: Sequence[float],
+    axis: Sequence[float],
+    *,
+    longitudinal_step_m: float,
+    longitudinal_steps: int,
+) -> tuple[str, dict[str, Any]]:
+    """The wave region of an iris's opening, beside its edge patches.
+
+    One square region, in the aperture's frame (``LivePhysicalAperture.frame``),
+    centred on ``center_m`` and wide enough to hold the polygon's corners, with the
+    edge patches' longitudinal extent.  Declared with ``WaveJoinContract(opening=True)``
+    it is the join's opening: it holds the rays that cross the open part of the iris
+    outside every edge patch (rays onto a blade still meet the blade; rays in a patch
+    stay the patch's), and they leave straight with the patches' geometric rays.
+    """
+    edges = aperture.edge_segments()
+    corner = max(float(np.linalg.norm(p)) for segment in edges for p in segment)
+    ex, _ey, ez = type(aperture).frame(axis)
+    centre = np.asarray(center_m, np.float64).reshape(3)
+    return (f"{key}.opening", {
+        "center_m": tuple(float(v) for v in centre),
+        "axis": tuple(float(v) for v in ez),
+        "radius_m": corner,
+        "longitudinal_step_m": float(longitudinal_step_m),
+        "longitudinal_steps": int(longitudinal_steps),
+        "aperture_material": aperture,
+        "aperture_center_m": tuple(float(v) for v in centre),
+        "aperture_frame_x": tuple(float(v) for v in ex),
+    })
+
+
 def compile_compound_lens_graph(
     lens: Any,
     *,
@@ -1672,6 +1760,8 @@ __all__ = [
     "NATIVE_WAVE_BOUNDARY_KIND",
     "WaveReceptionPolicy",
     "WaveReceptionContract",
+    "WaveJoinContract",
+    "WAVE_JOIN_TRAILER_MAGIC",
     "NATIVE_WAVE_RECEPTION_POLICY",
     "OpticalNodeSpec",
     "OpticalLinkSpec",

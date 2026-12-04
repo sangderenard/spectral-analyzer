@@ -207,6 +207,60 @@ on where the edge falls inside a cell (balance -0.59 to +0.46 over a half-cell
 shift), while an oblique edge crosses every phase along its length and gives one
 answer. The default frame stays; see WAVE_T4_CALIBRATION_FAILURES_2026-12-04.md.
 
+### Joins: the patches of one obstacle leave as one field
+
+A patch's window is not an edge of the obstacle, but a field cut off at the
+window's border diffracts as if it were one: its tails run along the window's
+axes, as strong as the blade's own. The Keller split removed them only by also
+removing the blade edge's own far-field tail (the 1/theta^2 envelope). So the
+painted patches of one obstacle leave together (`WaveJoinContract`, the
+payload's `JOIN` trailer, 2026-12-04): every arena that declares the same
+`join_id` closes with the others at the quiescent frontier, never at capacity.
+The join is per obstacle (one iris), not per edge: two edges joined apart would
+each cut the light at the other's corner, and a corner's light would be counted
+in both.
+
+- Each member deposits its neighbours' rays near its window (a halo, 24 cells
+  past the window, into its padding), so its march sees the light beside it,
+  and fits its shadow line and geometric amplitude on its own window.
+- The join lays every member's exit field E and geometric field G on one plane
+  (the join frame: `center_m` projected on the members' exit plane, `frame_x`
+  about their axis). Inside a window it takes the member's fields; across the
+  window's border it blends to the plain rays' field over sqrt(lambda depth).
+  The plain rays' field is every ray of the join, deposited on the plane as a
+  member deposits its own and carried across the slab with the same
+  angular-spectrum step. Beyond the windows it fills only the open part of the
+  obstacle (the nearest member's fitted line) that is joined to a window
+  without crossing the obstacle, at most `reach_m` from the windows (tapered
+  over the outer half of that).
+- The diffracted rays are drawn from that plane's far field: all of it outside
+  the forward cone (the first Airy zero of the lit extent, 1.22 lambda / D), and
+  inside it the plane's field less G (the Keller remainder there).
+- The straight light leaving is G's far field inside the cone. The straight
+  rays the join holds share it by their own geometric power; G's tail outside
+  the cone leaves as diffracted rays.
+
+The join's opening (`WaveJoinContract(opening=True)`,
+`iris_opening_wave_region`) is one more arena over the whole obstacle. It holds
+the rays that cross the open part outside every patch: a ray onto a blade still
+meets the blade, and a patch keeps any ray that enters it within the opening's
+slab. It is never marched. Its rays enter the plain field and leave straight
+with the members' geometric rays, each dimmed by the same share. Without an
+opening the plain rays are not held, and the share they should give up is
+carried twice (`join_overcarried_power`; measured 2026-12-04 at 14.0k of 104k
+on a 6-blade iris). With it, what leaves is the joined plane's power.
+
+Ledger keys (booked on the member that leads the class, the lowest arena id):
+`joined_classes`, `join_planes`, `join_halo_contributions`, `join_halo_power`,
+`join_fill_power` (the plain field's power on the plane), `join_plane_power`,
+`join_tail_power` (G's power outside the cone), `join_tail_taken_power`,
+`join_overcarried_power`, `join_geometric_excess_power` (held straight power
+above G's: a window holds its neighbours' light where windows overlap, which
+the plane counts once; taken with the tail), `join_forward_cone_max_rad`,
+`join_capacity_overflows`, `join_opening_rays`, `join_opening_power`,
+`join_opening_refused` (rays routed to an opening that it could not pool:
+finished, never marched).
+
 ## Ray bundles: what an emitter declares
 
 An emitting mesh (a Studio light panel, a Phong shop light, any emissive
@@ -498,6 +552,10 @@ and illumination-optics modules are the next source-optics layer.
   coordinate maps and per-lane Jones operators. Cold-allocated field fan-out
   is supported. Coherent fan-in, resampling, and cyclic resonator execution are
   still rejected until their accumulation/convergence contracts are installed.
+  The patch join (`JOIN` trailer) is a reception contract between painted
+  patches of one obstacle, placed on their payloads directly (as
+  `painted_iris` does); `install_optical_graph` does not install joins, and its
+  fan-in refusal is unchanged.
 - The live T4 texture is currently staged from CPU-resident production state.
   It is never generated unless requested, but will become a direct GPU resolve
   when the GLSL FFT executor owns the arena state.

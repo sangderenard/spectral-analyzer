@@ -8689,6 +8689,8 @@ struct RayPipelineState {
     }
 
     std::atomic<int>          in_flight{0};
+    /* CPU T1 intersector threads started (0 when every T1 stage is on the GPU). */
+    std::atomic<int>          cpu_intersectors{0};
     /* Rays held in coherent reception pools (a subset of in_flight), and the
      * latch that keeps at most one closure credit queued. */
     std::atomic<int>          reception_pooled{0};
@@ -14809,7 +14811,7 @@ public:
                 }
 
                 if (!strike_batch.empty())
-                    ps.Q_out.push_many(strike_batch);
+                    ps.Q_out.push_many_bounded(strike_batch, ps.cfg.caller_queue_bound);
             }
         }
         if (t3_post_diag) {
@@ -15179,6 +15181,14 @@ public:
                             wave_handled[j] = 1u;
                     }
                     if (wave_handled[wi_index]) continue;
+                }
+                if (arena.join_opening) {
+                    /* An opening is never marched: a ray it could not pool finishes,
+                     * counted. */
+                    ++arena.reception_ledger.join_opening_refused;
+                    wave_handled[wi_index] = 1u;
+                    pipeline_finish_ray(ps, wi.ray.color_flag);
+                    continue;
                 }
                 if (wi.ray.spectral_resolved && wi.ray.spectral_frequency_hz > 0.0) {
                     std::array<WaveIntent*, 32> cohort{};
@@ -15926,6 +15936,47 @@ static int wave_solid_trailer(const RtScaleContext& ctx, WaveSolidContract* out)
     return (count - length) * static_cast<int>(sizeof(double));
 }
 
+/* The arena's declared join, a fourth end-of-payload trailer:
+ *   [..., join_id, reach_m, frame_x (3), center (3), role, record_length (11), JOIN]
+ * role 0: a member (a painted patch); role 1: the join's opening (WaveArena::
+ * join_opening), which holds the plain rays through the open part of the obstacle.
+ * Arenas that share join_id are painted patches of one obstacle whose exit is one
+ * field (WaveArena::join_*). center and frame_x place the join plane: its origin
+ * is center projected on the members' exit plane, its x axis frame_x about the
+ * members' common axis. reach_m bounds how far the plain rays' field is continued
+ * from the members' windows. */
+struct WaveJoinContract {
+    bool declared = false;
+    int join_id = -1;
+    double reach_m = 0.0;
+    V3d frame_x = V3d::UnitX();
+    V3d center = V3d::Zero();
+    bool opening = false;
+};
+
+static int wave_join_trailer(const RtScaleContext& ctx, WaveJoinContract* out)
+{
+    constexpr double join_magic = 1246710094.0; /* "JOIN" */
+    const int count = ctx.payload
+        ? ctx.payload_size_bytes / static_cast<int>(sizeof(double)) : 0;
+    if (count < 11) return ctx.payload_size_bytes;
+    const double* p = static_cast<const double*>(ctx.payload);
+    if (p[count - 1] != join_magic || p[count - 2] != 11.0)
+        return ctx.payload_size_bytes;
+    const double* r = p + (count - 11);
+    if (!(r[0] >= 0.0) || !(r[1] >= 0.0)) return ctx.payload_size_bytes;
+    if (r[8] != 0.0 && r[8] != 1.0) return ctx.payload_size_bytes;
+    for (int i = 2; i < 8; ++i)
+        if (!std::isfinite(r[i])) return ctx.payload_size_bytes;
+    out->declared = true;
+    out->join_id = static_cast<int>(r[0]);
+    out->reach_m = r[1];
+    out->frame_x = V3d(r[2], r[3], r[4]);
+    out->center = V3d(r[5], r[6], r[7]);
+    out->opening = r[8] == 1.0;
+    return (count - 11) * static_cast<int>(sizeof(double));
+}
+
 static bool wave_arena_build(
     WaveArena&               arena,
     int                      id,
@@ -15936,15 +15987,25 @@ static bool wave_arena_build(
     WaveBoundaryContract boundary_contract;
     WaveReceptionContract reception_contract;
     WaveSolidContract solid_contract;
+    WaveJoinContract join_contract;
     RtScaleContext ctx = declared_ctx;
-    for (int trailer = 0; trailer < 3; ++trailer) {
+    for (int trailer = 0; trailer < 4; ++trailer) {
         int stripped = wave_boundary_trailer(ctx, &boundary_contract);
         if (stripped == ctx.payload_size_bytes)
             stripped = wave_reception_trailer(ctx, &reception_contract);
         if (stripped == ctx.payload_size_bytes)
             stripped = wave_solid_trailer(ctx, &solid_contract);
+        if (stripped == ctx.payload_size_bytes)
+            stripped = wave_join_trailer(ctx, &join_contract);
         if (stripped == ctx.payload_size_bytes) break;
         ctx.payload_size_bytes = stripped;
+    }
+    if (join_contract.declared) {
+        arena.join_id = join_contract.join_id;
+        arena.join_reach_m = join_contract.reach_m;
+        arena.join_center = join_contract.center;
+        arena.join_frame_x = join_contract.frame_x;
+        arena.join_opening = join_contract.opening;
     }
     if (reception_contract.declared) {
         arena.reception_policy = reception_contract.policy;
@@ -16200,8 +16261,10 @@ static bool wave_arena_build(
         cohort_lanes -= arena.n_bands;
     arena.cohort_lanes = cohort_lanes;
     arena.active_lanes = arena.n_bands;
-    arena.plane_size = static_cast<size_t>(arena.cohort_lanes)
-                     * arena.fft_ny * arena.fft_nx;
+    /* A join's opening is never marched (its rays wait for the join's plane, then
+     * continue straight), so it holds no march state. */
+    arena.plane_size = arena.join_opening ? 0
+                     : static_cast<size_t>(arena.cohort_lanes) * arena.fft_ny * arena.fft_nx;
     size_t cursor = 0;
     for (int field = 0; field < wave_t4::kFieldCount; ++field) {
         arena.re_offsets[static_cast<size_t>(field)] = cursor;
@@ -16290,6 +16353,12 @@ static bool wave_arena_painted_edge(const WaveArena& a)
 {
     return (a.has_solid_obstacle && a.solid_painted)
         || (!a.has_solid_obstacle && a.aperture_painted && a.has_aperture_material);
+}
+
+/* An arena that closes with its join: a painted member, or the join's opening. */
+static bool wave_arena_joined(const WaveArena& a)
+{
+    return a.join_id >= 0 && (a.join_opening || wave_arena_painted_edge(a));
 }
 
 static double wave_arena_open_distance(const WaveArena& a, double x_m, double y_m)
@@ -17578,6 +17647,31 @@ static void pipeline_spawn_child(RayPipelineState& ps, RayIntent child)
         ps.Q_intent.push(std::move(child));
 }
 
+/* Intents queued for T1 above which a wave arena's exit waits (about 25 MB). */
+static constexpr int WAVE_EXIT_INTENT_BOUND = 1 << 16;
+
+/* A wave arena's continuation into T1.  An arena's exit is the one producer that
+ * can emit far more rays than arrived (a reception's diffracted rays: millions from
+ * one close), so it writes to Q_intent as a bounded KPN channel: it blocks, without
+ * polling, until T1 has taken the queue below WAVE_EXIT_INTENT_BOUND, and the rays
+ * leave in pieces as T1 consumes them instead of all at once.  The wave thread is
+ * never a CPU T1 intersector and the intersectors never wait on it, so the wait
+ * always ends.  With every T1 stage on the GPU there is no CPU intersector to make
+ * room, and the push stays unbounded. */
+static void pipeline_spawn_wave_child(RayPipelineState& ps, RayIntent child)
+{
+    if (child.priority > 1.0f
+        || ps.cpu_intersectors.load(std::memory_order_acquire) <= 0) {
+        pipeline_spawn_child(ps, std::move(child));
+        return;
+    }
+    const uint8_t cf = child.color_flag;
+    ++ps.in_flight;
+    bdpt_family_spawn(ps, cf);
+    if (!ps.Q_intent.push_bounded(std::move(child), WAVE_EXIT_INTENT_BOUND))
+        pipeline_finish_ray(ps, cf);   /* the pipeline is stopping */
+}
+
 /* Follow cold-compiled compatible field links while retaining the complete
  * persistent vector field.  Every recursive frame owns the destination lock;
  * graph validation prevents branching and the depth guard prevents a malformed
@@ -17655,8 +17749,9 @@ static void wave_arena_publish_terminal(
     int exit_record_count)
 {
     for (int index = 0; index < exit_record_count; ++index)
-        ps.Q_wave_exit_states.push(
-            std::move((*exit_records)[static_cast<size_t>(index)]));
+        ps.Q_wave_exit_states.push_bounded(
+            std::move((*exit_records)[static_cast<size_t>(index)]),
+            ps.cfg.caller_queue_bound);
 
     RayRecord rec;
     rec.kind       = RayRecordKind::FIELD;
@@ -17688,13 +17783,13 @@ static void wave_arena_publish_terminal(
         rec.amp_im[band] =
             static_cast<float>(child.intent.amp[band].imag());
     }
-    ps.Q_out.push(std::move(rec));
+    ps.Q_out.push_bounded(std::move(rec), ps.cfg.caller_queue_bound);
 
     double max_abs = 0.0;
     for (int band = 0; band < static_cast<int>(child.intent.amp.size()); ++band)
         max_abs = std::max(max_abs, std::abs(child.intent.amp[band]));
     if (max_abs >= wi.ray.min_amplitude && child.intent.bounces_left > 0)
-        pipeline_spawn_child(ps, std::move(child.intent));
+        pipeline_spawn_wave_child(ps, std::move(child.intent));
 }
 
 template <class PublishTerminal>
@@ -17961,28 +18056,45 @@ static int reception_source_slot(const RayIntent& ray, int b, bool continuous)
     return std::min<int>(ray.spectral_lane_id, static_cast<int>(ray.amp.size()) - 1);
 }
 
-/* Deposit class samples [begin, end) of `items` into lanes [lane0, lane0 +
- * width) of the given S/P planes (each lane npix floats), adding to what is
- * there.
- * the weights still come from every sample of the class. */
-static void reception_deposit(
+/* One sample of a class field: the ray and its source Jones resolved in the
+ * receiving arena's frame (S along axis_x, P along +-axis_y). */
+struct DepositSample {
+    const RayIntent* ray = nullptr;
+    ResolvedSourceJones jones;
+};
+
+/* Deposit class samples into lanes [lane0, lane0 + width) of the given S/P planes
+ * (each lane npix floats), adding to what is there. With into_pad the samples'
+ * footprints reach into the arena's padding as well as its window (a joined
+ * member's halo: the light beside its window enters its march). */
+static void reception_deposit_samples(
     const WaveArena& arena,
-    const std::vector<WaveIntent>& pending,
-    const std::vector<ReceptionItem>& items,
-    int begin, int end, int lane0, int width, bool continuous,
-    float* s_re, float* s_im, float* p_re, float* p_im)
+    const std::vector<DepositSample>& samples,
+    int lane0, int width, bool continuous, bool into_pad,
+    float* s_re, float* s_im, float* p_re, float* p_im, int only_b = -1)
 {
-    const int m = end - begin;
+    /* only_b >= 0: deposit class lane only_b alone, into planes s_re.. as lane 0
+     * (a join plane holds one lane at a time). */
+    const int m = static_cast<int>(samples.size());
     const int nx = arena.nx, ny = arena.ny;
     const size_t npix = static_cast<size_t>(arena.fft_nx) * arena.fft_ny;
     const double ox = ((nx - 1) * 0.5) * arena.dx;
     const double oy = ((ny - 1) * 0.5) * arena.dx;
+    /* The deposit's cell range, in window cell indices (inclusive). */
+    const int x_lo = into_pad ? -arena.pad_x : 0;
+    const int y_lo = into_pad ? -arena.pad_y : 0;
+    const int x_hi = into_pad ? arena.fft_nx - arena.pad_x - 1 : nx - 1;
+    const int y_hi = into_pad ? arena.fft_ny - arena.pad_y - 1 : ny - 1;
+    const int cover_w = x_hi - x_lo + 1;
+    const int cover_h = y_hi - y_lo + 1;
+    auto cover_at = [&](int ix, int iy) {
+        return static_cast<size_t>(iy - y_lo) * cover_w + static_cast<size_t>(ix - x_lo);
+    };
     thread_local std::vector<double> px, py, cover, areas;
     px.assign(static_cast<size_t>(m), 0.0);
     py.assign(static_cast<size_t>(m), 0.0);
     for (int i = 0; i < m; ++i) {
-        const RayIntent& ray =
-            pending[static_cast<size_t>(items[static_cast<size_t>(begin + i)].index)].ray;
+        const RayIntent& ray = *samples[static_cast<size_t>(i)].ray;
         const V3d local = wave_arena_to_local(arena, ray.pos);
         px[static_cast<size_t>(i)] = (local.x() + ox) / arena.dx;
         py[static_cast<size_t>(i)] = (local.y() + oy) / arena.dx;
@@ -17998,9 +18110,9 @@ static void reception_deposit(
     bool all_declared = m > 0;
     double declared_mean = 0.0;
     for (int i = 0; i < m && all_declared; ++i) {
-        const ReceptionItem& item = items[static_cast<size_t>(begin + i)];
-        const RayIntent& ray = pending[static_cast<size_t>(item.index)].ray;
-        const double a0 = item.jones.tube_area_m2, w = item.jones.tube_solid_angle_sr;
+        const DepositSample& sample = samples[static_cast<size_t>(i)];
+        const RayIntent& ray = *sample.ray;
+        const double a0 = sample.jones.tube_area_m2, w = sample.jones.tube_solid_angle_sr;
         const double obliquity = std::abs(ray.dir.dot(arena.axis_z));
         if (!(a0 > 0.0 || w > 0.0) || !(obliquity > 1.0e-6)) { all_declared = false; break; }
         const double L = std::max(0.0, ray.path_len);
@@ -18029,13 +18141,13 @@ static void reception_deposit(
     const int reach = static_cast<int>(std::ceil(4.0 * sigma));
     const double inv2s2 = 1.0 / (2.0 * sigma * sigma);
     constexpr double floor_weight = 0.1353352832366127;   /* e^-2 */
-    cover.assign(static_cast<size_t>(nx) * ny, 0.0);
+    cover.assign(static_cast<size_t>(cover_w) * cover_h, 0.0);
     auto visit = [&](int i, auto&& fn) {
         const double cx = px[static_cast<size_t>(i)], cy = py[static_cast<size_t>(i)];
-        const int x0 = std::max(0, static_cast<int>(std::floor(cx)) - reach);
-        const int x1 = std::min(nx - 1, static_cast<int>(std::ceil(cx)) + reach);
-        const int y0 = std::max(0, static_cast<int>(std::floor(cy)) - reach);
-        const int y1 = std::min(ny - 1, static_cast<int>(std::ceil(cy)) + reach);
+        const int x0 = std::max(x_lo, static_cast<int>(std::floor(cx)) - reach);
+        const int x1 = std::min(x_hi, static_cast<int>(std::ceil(cx)) + reach);
+        const int y0 = std::max(y_lo, static_cast<int>(std::floor(cy)) - reach);
+        const int y1 = std::min(y_hi, static_cast<int>(std::ceil(cy)) + reach);
         for (int iy = y0; iy <= y1; ++iy)
             for (int ix = x0; ix <= x1; ++ix) {
                 const double ddx = ix - cx, ddy = iy - cy;
@@ -18044,40 +18156,41 @@ static void reception_deposit(
     };
     for (int i = 0; i < m; ++i)
         visit(i, [&](int ix, int iy, double w, double, double) {
-            cover[static_cast<size_t>(iy) * nx + ix] += w;
+            cover[cover_at(ix, iy)] += w;
         });
     areas.assign(static_cast<size_t>(m), 0.0);
     if (all_declared)
         areas = declared;
     else for (int i = 0; i < m; ++i)
         visit(i, [&](int ix, int iy, double w, double, double) {
-            const double c = cover[static_cast<size_t>(iy) * nx + ix];
+            const double c = cover[cover_at(ix, iy)];
             const double d = std::max(c, floor_weight);
             areas[static_cast<size_t>(i)] += (w / d) * (c / d);
         });
     for (int i = 0; i < m; ++i) {
-        const ReceptionItem& item = items[static_cast<size_t>(begin + i)];
-        const RayIntent& ray = pending[static_cast<size_t>(item.index)].ray;
+        const DepositSample& sample = samples[static_cast<size_t>(i)];
+        const RayIntent& ray = *sample.ray;
         const double area = areas[static_cast<size_t>(i)];
         if (!(area > 0.0)) continue;
         const double scale = 1.0 / std::sqrt(area);
         for (int b = 0; b < width; ++b) {
+            if (only_b >= 0 && b != only_b) continue;
             const int lane = lane0 + b;
+            const int plane_lane = only_b >= 0 ? 0 : lane;
             const int source = reception_source_slot(ray, b, continuous);
             if (source < 0) continue;
             const cd a = ray.amp[source];
-            const cd as = a * item.jones.s * scale, ap = a * item.jones.p * scale;
+            const cd as = a * sample.jones.s * scale, ap = a * sample.jones.p * scale;
             if (std::norm(as) + std::norm(ap) <= 0.0) continue;
             const double k0 = reception_k(arena, lane);
             const double kx = k0 * ray.dir.dot(arena.axis_x) * arena.dx;
             const double ky = k0 * ray.dir.dot(arena.axis_y) * arena.dx;
-            float* sr = s_re + static_cast<size_t>(lane) * npix;
-            float* si = s_im + static_cast<size_t>(lane) * npix;
-            float* pr = p_re + static_cast<size_t>(lane) * npix;
-            float* pi = p_im + static_cast<size_t>(lane) * npix;
+            float* sr = s_re + static_cast<size_t>(plane_lane) * npix;
+            float* si = s_im + static_cast<size_t>(plane_lane) * npix;
+            float* pr = p_re + static_cast<size_t>(plane_lane) * npix;
+            float* pi = p_im + static_cast<size_t>(plane_lane) * npix;
             visit(i, [&](int ix, int iy, double w, double ddx, double ddy) {
-                const double phi =
-                    w / std::max(cover[static_cast<size_t>(iy) * nx + ix], floor_weight);
+                const double phi = w / std::max(cover[cover_at(ix, iy)], floor_weight);
                 const cd carrier = std::polar(phi, kx * ddx + ky * ddy);
                 const size_t p = static_cast<size_t>(iy + arena.pad_y) * arena.fft_nx
                                + static_cast<size_t>(ix + arena.pad_x);
@@ -18089,6 +18202,33 @@ static void reception_deposit(
             });
         }
     }
+    /* A join plane's cover is far larger than a patch's: not kept per thread. */
+    if (cover.capacity() > (static_cast<size_t>(1) << 22)) std::vector<double>().swap(cover);
+}
+
+/* Deposit class samples [begin, end) of `items` (the arena's own pending rays)
+ * into lanes [lane0, lane0 + width), plus `halo` (neighbours' samples resolved in
+ * this arena's frame, a joined member's) with the footprints into the padding. */
+static void reception_deposit(
+    const WaveArena& arena,
+    const std::vector<WaveIntent>& pending,
+    const std::vector<ReceptionItem>& items,
+    int begin, int end, int lane0, int width, bool continuous,
+    float* s_re, float* s_im, float* p_re, float* p_im,
+    const std::vector<DepositSample>* halo = nullptr)
+{
+    thread_local std::vector<DepositSample> samples;
+    samples.clear();
+    for (int i = begin; i < end; ++i) {
+        const ReceptionItem& item = items[static_cast<size_t>(i)];
+        DepositSample sample;
+        sample.ray = &pending[static_cast<size_t>(item.index)].ray;
+        sample.jones = item.jones;
+        samples.push_back(sample);
+    }
+    if (halo) samples.insert(samples.end(), halo->begin(), halo->end());
+    reception_deposit_samples(arena, samples, lane0, width, continuous, halo != nullptr,
+                              s_re, s_im, p_re, p_im);
 }
 
 static void reception_record(
@@ -18143,8 +18283,268 @@ static void reception_record(
     (*records)[static_cast<size_t>((*count)++)] = record;
 }
 
+/* A child ray leaving a reception arena at exit_point along dir: lineage's
+ * identity, its path to the entry plus the straight path through the arena. */
+static ChildRay reception_make_child(
+    const WaveArena& arena, const RayIntent& lineage, const V3d& exit_point, const V3d& dir,
+    const V3d& entry, double entry_path, bool continuous, int width)
+{
+    ChildRay child;
+    child.intent = lineage;
+    child.intent.dir = dir.normalized();
+    child.intent.pos = exit_point + child.intent.dir * (EPS * 200.0);
+    child.intent.path_len = entry_path
+        + (exit_point - entry).norm() * arena.n_real_by_lane[0];
+    child.intent.bounce += 1;
+    child.intent.bounces_left = std::max(0, lineage.bounces_left - 1);
+    if (child.intent.bdpt_vertex < 0xFFFFu) child.intent.bdpt_vertex += 1u;
+    child.intent.amp_n_bands = 0;
+    child.intent.amp = VXcd::Zero(continuous
+        ? std::max<int>(static_cast<int>(lineage.amp.size()), 1) : width);
+    return child;
+}
+
+/* An exit field's lanes as planes: lane b's S plane at s_re/s_im + b * lane_stride,
+ * window cell (ix, iy) at (iy + origin_y) * stride + ix + origin_x. */
+struct ExitFieldView {
+    const float* s_re = nullptr;
+    const float* s_im = nullptr;
+    const float* p_re = nullptr;
+    const float* p_im = nullptr;
+    size_t lane_stride = 0;
+    int stride = 0;
+    int origin_x = 0;
+    int origin_y = 0;
+};
+
+/* Geometric continuations of a Keller class: each ray whose own line leaves through
+ * the opening as G has it (inside the fitted line of its lane), on that line, with
+ * its share of |G|^2 by lane times scale[b] (1 unless a join took part of G's
+ * power back for the diffracted rays that carry its far-field tail). */
+static void reception_emit_geometric(
+    RayPipelineState& ps, WaveArena& arena, std::vector<WaveIntent>& pending,
+    const ReceptionItem* class_items, int count, int width, bool continuous,
+    wave_t4::Direction direction, double sign,
+    const std::array<std::array<cd, 2>, 32>& alpha,
+    const std::array<double, 32>& shadow_line,
+    const std::array<double, 32>& geo_lane,
+    const std::array<double, 32>& scale,
+    const ExitFieldView& field,
+    std::array<WaveExitStateRecord, 32>* records,
+    int lane_base)
+{
+    auto& ledger = arena.reception_ledger;
+    const double ox = ((arena.nx - 1) * 0.5) * arena.dx;
+    const double oy = ((arena.ny - 1) * 0.5) * arena.dx;
+    auto exit_open_distance = [&](const RayIntent& ray, double* distance) {
+        const V3d local = wave_arena_to_local(arena, ray.pos);
+        const double dir_z = ray.dir.dot(arena.axis_z);
+        if (std::abs(dir_z) <= 1.0e-12) return false;
+        const V3d at = wave_arena_to_local(
+            arena, ray.pos + ray.dir * ((sign * arena.half_depth - local.z()) / dir_z));
+        *distance = wave_arena_open_distance(arena, at.x(), at.y());
+        return true;
+    };
+    std::array<double, 32> open_share{};
+    for (int i = 0; i < count; ++i) {
+        const ReceptionItem& item = class_items[i];
+        const RayIntent& ray = pending[static_cast<size_t>(item.index)].ray;
+        double distance = 0.0;
+        if (!exit_open_distance(ray, &distance)) continue;
+        for (int b = 0; b < width; ++b) {
+            if (distance < shadow_line[static_cast<size_t>(b)]) continue;
+            const int source = reception_source_slot(ray, b, continuous);
+            if (source < 0) continue;
+            open_share[static_cast<size_t>(b)] +=
+                std::norm(alpha[static_cast<size_t>(b)][0] * ray.amp[source] * item.jones.s)
+              + std::norm(alpha[static_cast<size_t>(b)][1] * ray.amp[source] * item.jones.p);
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        const ReceptionItem& item = class_items[i];
+        WaveIntent& wi = pending[static_cast<size_t>(item.index)];
+        const RayIntent& ray = wi.ray;
+        double distance = 0.0;
+        if (!exit_open_distance(ray, &distance)) continue;
+        const V3d local = wave_arena_to_local(arena, ray.pos);
+        const double dir_z = ray.dir.dot(arena.axis_z);
+        if (std::abs(dir_z) <= 1.0e-12) continue;
+        const double t = (sign * arena.half_depth - local.z()) / dir_z;
+        const V3d exit_point = ray.pos + ray.dir * t;
+        ChildRay child = reception_make_child(arena, ray, exit_point, ray.dir, ray.pos,
+                                              ray.path_len, continuous, width);
+        const V3d at = wave_arena_to_local(arena, exit_point);
+        const int ix = std::max(0, std::min(arena.nx - 1,
+            static_cast<int>(std::lround((at.x() + ox) / arena.dx))));
+        const int iy = std::max(0, std::min(arena.ny - 1,
+            static_cast<int>(std::lround((at.y() + oy) / arena.dx))));
+        const size_t pix = static_cast<size_t>(iy + field.origin_y) * field.stride
+                         + static_cast<size_t>(ix + field.origin_x);
+        int record_count = 0;
+        double out_power = 0.0;
+        for (int b = 0; b < width; ++b) {
+            if (!(open_share[static_cast<size_t>(b)] > 0.0)) continue;
+            if (distance < shadow_line[static_cast<size_t>(b)]) continue;
+            const int source = reception_source_slot(ray, b, continuous);
+            if (source < 0) continue;
+            const double g = std::sqrt(scale[static_cast<size_t>(b)]
+                                       * geo_lane[static_cast<size_t>(b)]
+                                       / open_share[static_cast<size_t>(b)]);
+            const cd gs = g * alpha[static_cast<size_t>(b)][0] * ray.amp[source] * item.jones.s;
+            const cd gp = g * alpha[static_cast<size_t>(b)][1] * ray.amp[source] * item.jones.p;
+            const size_t lane_off = static_cast<size_t>(b) * field.lane_stride;
+            const cd es(field.s_re[lane_off + pix], field.s_im[lane_off + pix]);
+            const cd ep(field.p_re[lane_off + pix], field.p_im[lane_off + pix]);
+            const double phase = std::arg(std::norm(ep) > std::norm(es) ? ep : es);
+            const double power = std::norm(gs) + std::norm(gp);
+            const int slot = continuous ? source : b;
+            child.intent.amp[slot] = std::polar(std::sqrt(power), phase);
+            out_power += power;
+            reception_record(arena, child, direction, lane_base + b, slot,
+                             continuous, gs, gp, records, &record_count);
+        }
+        if (out_power <= 0.0) continue;
+        ledger.geometric_power += out_power;
+        ++ledger.geometric_rays;
+        const V3d tdir = child.intent.dir - arena.axis_z * child.intent.dir.dot(arena.axis_z);
+        for (int a = 0; a < 3; ++a) ledger.exit_transverse_momentum[a] += out_power * tdir[a];
+        wave_arena_publish_terminal(ps, wi, child, arena.id, records, record_count);
+    }
+}
+
+/* A joined member's class between the passes of a joined close: what its exit needs
+ * once the join's plane is known. Lanes are stored from 0 (lane b = class lane b).
+ * e_* hold the marched exit field and g_* the free field cut by the fitted shadow
+ * (before alpha) on the window plus `margin` cells of padding on each side. */
+struct JoinClassStage {
+    WaveArena* arena = nullptr;
+    bool opening = false;            /* the join's opening: items and lanes only;
+                                      * geo_lane is its rays' power by lane */
+    std::vector<ReceptionItem> items;
+    int width = 0;
+    bool continuous = false;
+    wave_t4::Direction direction = wave_t4::Direction::Forward;
+    double sign = 1.0;
+    std::array<wave_t4::SpectralLane, 32> lanes{};
+    std::array<double, 32> wavelengths{};
+    std::array<std::array<cd, 2>, 32> alpha{};
+    std::array<double, 32> shadow_line{};
+    std::array<double, 32> geo_lane{};
+    V3d mean_dir = V3d::Zero();
+    V3d mean_entry = V3d::Zero();
+    double mean_path = 0.0;
+    double weight = 0.0;
+    int margin = 0;
+    int blend = 0;
+    int region_w = 0, region_h = 0;
+    std::vector<float> e_sr, e_si, e_pr, e_pi;
+    std::vector<float> g_sr, g_si, g_pr, g_pi;
+};
+
+static bool join_same_class(const ReceptionItem& a, const ReceptionItem& b)
+{
+    return reception_same_class(a, b);
+}
+
+/* The halo of a joined member's class: every pooled ray of its join's other members,
+ * of the same class, whose footprint can reach this arena's padded plane; each with
+ * its source Jones resolved in this arena's frame. */
+static void join_gather_halo(
+    RayPipelineState& ps, const WaveArena& arena, const ReceptionItem& key,
+    const ComplexSourceStateBlock& source_state, int width, bool continuous,
+    std::vector<DepositSample>* halo, double* halo_power)
+{
+    halo->clear();
+    *halo_power = 0.0;
+    /* The join reads a member over its window and blend band (a few cells); the
+     * halo covers that band and the edge zone beyond it, 24 cells past the window (a band, plus a 4-sigma footprint),
+     * so the field the join reads has no cut inside a footprint and a march edge
+     * zone of it. */
+    const double half_x = (0.5 * (arena.nx - 1) + 24.0) * arena.dx;
+    const double half_y = (0.5 * (arena.ny - 1) + 24.0) * arena.dx;
+    for (WaveArena& other : ps.arenas) {
+        if (&other == &arena || other.join_id != arena.join_id || other.reception_policy != 1)
+            continue;
+        for (const WaveIntent& wi : other.reception_pending) {
+            const RayIntent& ray = wi.ray;
+            const V3d local = wave_arena_to_local(arena, ray.pos);
+            if (std::abs(local.x()) > half_x || std::abs(local.y()) > half_y) continue;
+            ReceptionItem item;
+            const auto direction = wave_arena_direction(arena, ray);
+            item.direction = static_cast<int>(direction);
+            item.continuous = (ray.spectral_resolved && ray.spectral_frequency_hz > 0.0) ? 1 : 0;
+            item.frequency_hz = item.continuous ? ray.spectral_frequency_hz : 0.0;
+            item.color_flag = ray.color_flag;
+            item.jones = pipeline_source_jones(source_state, arena, direction, ray);
+            item.coherence = item.jones.coherence_id;
+            if (!join_same_class(item, key)) continue;
+            DepositSample sample;
+            sample.ray = &ray;
+            sample.jones = item.jones;
+            halo->push_back(sample);
+            const double jones = std::norm(item.jones.s) + std::norm(item.jones.p);
+            for (int b = 0; b < width; ++b) {
+                const int source = reception_source_slot(ray, b, continuous);
+                if (source >= 0) *halo_power += std::norm(ray.amp[source]) * jones;
+            }
+        }
+    }
+}
+
+/* An opening's rays leaving its join: each continues straight across the slab to
+ * the exit plane, with its own phase advanced by k L in the medium and its power
+ * times scale[b] (the share of the straight light the join's diffracted rays did
+ * not take). */
+static void join_emit_opening(RayPipelineState& ps, JoinClassStage& h,
+                              const std::array<double, 32>& scale,
+                              std::array<WaveExitStateRecord, 32>* records)
+{
+    WaveArena& arena = *h.arena;
+    auto& ledger = arena.reception_ledger;
+    for (int b = 0; b < h.width; ++b) {
+        arena.spectral_lanes[static_cast<size_t>(b)] = h.lanes[static_cast<size_t>(b)];
+        arena.wavelengths_m[b] = h.wavelengths[static_cast<size_t>(b)];
+    }
+    for (const ReceptionItem& item : h.items) {
+        WaveIntent& wi = arena.reception_pending[static_cast<size_t>(item.index)];
+        const RayIntent& ray = wi.ray;
+        const V3d local = wave_arena_to_local(arena, ray.pos);
+        const double dir_z = ray.dir.dot(arena.axis_z);
+        if (std::abs(dir_z) <= 1.0e-12) continue;
+        const V3d exit_point = ray.pos + ray.dir * ((h.sign * arena.half_depth - local.z()) / dir_z);
+        const double path = (exit_point - ray.pos).norm();
+        ChildRay child = reception_make_child(arena, ray, exit_point, ray.dir, ray.pos,
+                                              ray.path_len, h.continuous, h.width);
+        int record_count = 0;
+        double out_power = 0.0;
+        for (int b = 0; b < h.width; ++b) {
+            const int source = reception_source_slot(ray, b, h.continuous);
+            if (source < 0) continue;
+            const double wavelength = h.wavelengths[static_cast<size_t>(b)];
+            const double phase = wavelength > 0.0 ? TWO_PI / wavelength * path : 0.0;
+            const cd a = ray.amp[source] * std::sqrt(std::max(0.0, scale[static_cast<size_t>(b)]))
+                       * std::polar(1.0, phase);
+            const cd gs = a * item.jones.s, gp = a * item.jones.p;
+            const double power = std::norm(gs) + std::norm(gp);
+            if (!(power > 0.0)) continue;
+            const int slot = h.continuous ? source : b;
+            child.intent.amp[slot] = std::polar(std::sqrt(power), std::arg(a));
+            out_power += power;
+            reception_record(arena, child, h.direction, b, slot, h.continuous, gs, gp,
+                             records, &record_count);
+        }
+        if (!(out_power > 0.0)) continue;
+        ledger.geometric_power += out_power;
+        ++ledger.geometric_rays;
+        const V3d tdir = child.intent.dir - arena.axis_z * child.intent.dir.dot(arena.axis_z);
+        for (int a = 0; a < 3; ++a) ledger.exit_transverse_momentum[a] += out_power * tdir[a];
+        wave_arena_publish_terminal(ps, wi, child, arena.id, records, record_count);
+    }
+}
+
 /* Close one arena's open epoch. The arena is claimed by the caller. */
-static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
+static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena,
+                                       std::vector<JoinClassStage>* stage = nullptr)
 {
     auto& pending = arena.reception_pending;
     const int n = static_cast<int>(pending.size());
@@ -18182,6 +18582,80 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
     }
     ledger.classes += classes.size();
     ledger.contributions += static_cast<uint64_t>(n);
+    /* A joined member (a painted patch whose join closes it): its classes are held
+     * for the join's plane, not emitted here; its rays finish with the join. */
+    const bool joined = stage != nullptr && wave_arena_joined(arena);
+    if (arena.join_opening) {
+        /* The join's opening: no march; each class waits for its join's plane, then
+         * continues straight (join_emit_opening). Closed without its join (no join
+         * pass), its rays continue straight, undimmed. */
+        std::array<WaveExitStateRecord, 32> opening_records{};
+        auto* opening_record_ptr = ps.cfg.capture_wave_exit_states ? &opening_records : nullptr;
+        for (const auto& cls : classes) {
+            const ReceptionItem& head = items[static_cast<size_t>(cls.first)];
+            JoinClassStage held;
+            held.arena = &arena;
+            held.opening = true;
+            held.items.assign(items.begin() + cls.first, items.begin() + cls.second);
+            held.continuous = head.continuous != 0;
+            held.width = held.continuous ? 1 : arena.n_bands;
+            held.direction = static_cast<wave_t4::Direction>(head.direction);
+            held.sign = held.direction == wave_t4::Direction::Forward ? 1.0 : -1.0;
+            const RayIntent& rep = pending[static_cast<size_t>(head.index)].ray;
+            for (int b = 0; b < held.width; ++b) {
+                wave_t4::SpectralLane lane = arena.spectral_lanes[static_cast<size_t>(b)];
+                if (held.continuous) {
+                    lane.frequency_hz = rep.spectral_frequency_hz;
+                    lane.wavelength_m = (arena.speed_m_s / lane.frequency_hz) / arena.n_real_by_lane[b];
+                    lane.pdf = std::max(rep.spectral_pdf, 1.0e-30f);
+                } else {
+                    lane.wavelength_m = arena.fixed_wavelengths_m[b];
+                    lane.frequency_hz = arena.speed_m_s
+                        / (arena.fixed_wavelengths_m[b] * arena.n_real_by_lane[b]);
+                    lane.pdf = 1.0f;
+                }
+                lane.coherence_id = head.coherence;
+                lane.active = 1u;
+                held.lanes[static_cast<size_t>(b)] = lane;
+                held.wavelengths[static_cast<size_t>(b)] = lane.wavelength_m;
+            }
+            for (const ReceptionItem& item : held.items) {
+                const RayIntent& ray = pending[static_cast<size_t>(item.index)].ray;
+                const double jones = std::norm(item.jones.s) + std::norm(item.jones.p);
+                for (int b = 0; b < held.width; ++b) {
+                    const int source = reception_source_slot(ray, b, held.continuous);
+                    if (source < 0) continue;
+                    const double power = std::norm(ray.amp[source]) * jones;
+                    held.geo_lane[static_cast<size_t>(b)] += power;
+                    ledger.carried_power += power;
+                    ledger.join_opening_power += power;
+                }
+            }
+            ledger.join_opening_rays += held.items.size();
+            if (joined) {
+                stage->push_back(std::move(held));
+            } else {
+                std::array<double, 32> unit{};
+                unit.fill(1.0);
+                join_emit_opening(ps, held, unit, opening_record_ptr);
+            }
+        }
+        if (!joined) {
+            for (size_t i = 0; i < pending.size(); ++i) {
+                ps.reception_pooled.fetch_sub(1, std::memory_order_acq_rel);
+                pipeline_finish_ray(ps, pending[i].ray.color_flag);
+            }
+            pending.clear();
+        }
+        return;
+    }
+    thread_local std::vector<std::vector<DepositSample>> halos;
+    auto in_window = [&](size_t q) {
+        const int jx = static_cast<int>(q % static_cast<size_t>(arena.fft_nx));
+        const int jy = static_cast<int>(q / static_cast<size_t>(arena.fft_nx));
+        return jx >= arena.pad_x && jx < arena.pad_x + arena.nx
+            && jy >= arena.pad_y && jy < arena.pad_y + arena.ny;
+    };
 
     const size_t npix = static_cast<size_t>(arena.fft_nx) * arena.fft_ny;
     const int nb = arena.n_bands;
@@ -18256,8 +18730,19 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                     if (source >= 0) ledger.carried_power += std::norm(ray.amp[source]) * jones;
                 }
             }
+            const std::vector<DepositSample>* halo = nullptr;
+            if (joined) {
+                const size_t h = c - c0;
+                if (halos.size() <= h) halos.resize(h + 1);
+                double halo_power = 0.0;
+                join_gather_halo(ps, arena, first, *source_state, width, continuous,
+                                 &halos[h], &halo_power);
+                ledger.join_halo_contributions += halos[h].size();
+                ledger.join_halo_power += halo_power;
+                halo = &halos[h];
+            }
             reception_deposit(arena, pending, items, classes[c].first, classes[c].second,
-                              lane0, width, continuous, s_re, s_im, p_re, p_im);
+                              lane0, width, continuous, s_re, s_im, p_re, p_im, halo);
         }
         arena.progress = {};
         wave_arena_measure_all(arena);
@@ -18335,7 +18820,8 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                 /* The class's lanes land at [0, width) of scratch. */
                 const ptrdiff_t shift = static_cast<ptrdiff_t>(lane0) * static_cast<ptrdiff_t>(npix);
                 reception_deposit(arena, pending, items, begin, end, lane0, width, continuous,
-                                  f_sr - shift, f_si - shift, f_pr - shift, f_pi - shift);
+                                  f_sr - shift, f_si - shift, f_pr - shift, f_pi - shift,
+                                  joined ? &halos[c - c0] : nullptr);
                 /* The shadow line is fitted, not drawn. A blade the march cuts at more
                  * than one plane (a thick blade: every slice it occupies) has its wave
                  * edge inside the geometric line, by an amount the march decides; with
@@ -18398,7 +18884,8 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                         f_pr + off, f_pi + off);
                     const size_t lane_off = static_cast<size_t>(lane0 + b) * npix;
                     /* Projection sums: the open cells' part is fixed; the crossed cells'
-                     * part follows the line. */
+                     * part follows the line. A joined member projects on its own window:
+                     * the field in its padding is its neighbours' (the halo). */
                     std::array<cd, 2> open_overlap{};
                     std::array<double, 2> open_norm{};
                     crossed_overlap.assign(2 * crossed.size(), cd(0.0, 0.0));
@@ -18410,12 +18897,14 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                         const float* ei = (comp == 0 ? s_im : p_im) + lane_off;
                         for (size_t q = 0; q < plane_cells; ++q) {
                             if (cell_kind[q] != 1u) continue;
+                            if (joined && !in_window(q)) continue;
                             const cd f(fr[q], fi[q]);
                             open_norm[static_cast<size_t>(comp)] += std::norm(f);
                             open_overlap[static_cast<size_t>(comp)] += std::conj(f) * cd(er[q], ei[q]);
                         }
                         for (size_t k = 0; k < crossed.size(); ++k) {
                             const size_t q = crossed[k];
+                            if (joined && !in_window(q)) continue;
                             const cd f(fr[q], fi[q]);
                             crossed_norm[2 * k + comp] = std::norm(f);
                             crossed_overlap[2 * k + comp] = std::conj(f) * cd(er[q], ei[q]);
@@ -18482,6 +18971,7 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                         double norm = 0.0;
                         cd overlap(0.0, 0.0);
                         for (size_t q = 0; q < npix; ++q) {
+                            if (joined && !in_window(q)) continue;
                             const cd f(fr[q], fi[q]);
                             norm += std::norm(f);
                             overlap += std::conj(f) * cd(er[q], ei[q]);
@@ -18492,6 +18982,72 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                     }
                     p_geo += geo_lane[static_cast<size_t>(b)];
                 }
+            }
+            if (joined) {
+                /* Hold the class for the join: its fields on the window plus the blend
+                 * band (the march's edge zone, sqrt(lambda depth), in cells) and the
+                 * bicubic sampler's reach. */
+                JoinClassStage held;
+                held.arena = &arena;
+                held.items.assign(items.begin() + begin, items.begin() + end);
+                held.width = width;
+                held.continuous = continuous;
+                held.direction = direction;
+                held.sign = sign;
+                double longest = 0.0;
+                for (int b = 0; b < width; ++b) {
+                    held.lanes[static_cast<size_t>(b)] = arena.spectral_lanes[static_cast<size_t>(lane0 + b)];
+                    held.wavelengths[static_cast<size_t>(b)] = arena.wavelengths_m[lane0 + b];
+                    longest = std::max(longest, arena.wavelengths_m[lane0 + b]);
+                }
+                held.alpha = alpha;
+                held.shadow_line = shadow_line;
+                held.geo_lane = geo_lane;
+                V3d dir_sum(0.0, 0.0, 0.0), entry_sum(0.0, 0.0, 0.0);
+                double path_sum = 0.0, weight = 0.0;
+                for (int i = begin; i < end; ++i) {
+                    const RayIntent& ray =
+                        pending[static_cast<size_t>(items[static_cast<size_t>(i)].index)].ray;
+                    double w = 0.0;
+                    for (int q = 0; q < static_cast<int>(ray.amp.size()); ++q) w += std::norm(ray.amp[q]);
+                    dir_sum += w * ray.dir;
+                    entry_sum += w * ray.pos;
+                    path_sum += w * ray.path_len;
+                    weight += w;
+                }
+                held.weight = weight;
+                held.mean_dir = dir_sum.norm() > 0.0 ? V3d(dir_sum.normalized()) : arena.axis_z;
+                held.mean_entry = weight > 0.0 ? V3d(entry_sum / weight) : rep.ray.pos;
+                held.mean_path = weight > 0.0 ? path_sum / weight : rep.ray.path_len;
+                held.blend = std::max(1, static_cast<int>(std::ceil(
+                    std::sqrt(longest * 2.0 * arena.half_depth) / arena.dx)));
+                held.margin = std::min(std::min(arena.pad_x, arena.pad_y), held.blend + 3);
+                held.region_w = arena.nx + 2 * held.margin;
+                held.region_h = arena.ny + 2 * held.margin;
+                const size_t rp = static_cast<size_t>(held.region_w) * held.region_h;
+                for (auto* v : {&held.e_sr, &held.e_si, &held.e_pr, &held.e_pi,
+                                &held.g_sr, &held.g_si, &held.g_pr, &held.g_pi})
+                    v->assign(static_cast<size_t>(width) * rp, 0.0f);
+                for (int b = 0; b < width; ++b) {
+                    const size_t off = static_cast<size_t>(b) * npix;
+                    const size_t lane_off = static_cast<size_t>(lane0 + b) * npix;
+                    for (int ry = 0; ry < held.region_h; ++ry) {
+                        const int jy = ry - held.margin + arena.pad_y;
+                        for (int rx = 0; rx < held.region_w; ++rx) {
+                            const int jx = rx - held.margin + arena.pad_x;
+                            const size_t q = static_cast<size_t>(jy) * arena.fft_nx + jx;
+                            const size_t r = static_cast<size_t>(b) * rp
+                                           + static_cast<size_t>(ry) * held.region_w + rx;
+                            held.e_sr[r] = s_re[lane_off + q]; held.e_si[r] = s_im[lane_off + q];
+                            held.e_pr[r] = p_re[lane_off + q]; held.e_pi[r] = p_im[lane_off + q];
+                            held.g_sr[r] = f_sr[off + q]; held.g_si[r] = f_si[off + q];
+                            held.g_pr[r] = f_pr[off + q]; held.g_pi[r] = f_pi[off + q];
+                        }
+                    }
+                }
+                ++ledger.joined_classes;
+                stage->push_back(std::move(held));
+                continue;
             }
             /* S = E - alpha F in scratch; |S|^2 over the window is the position law. */
             const size_t plane = static_cast<size_t>(arena.nx) * arena.ny;
@@ -18575,96 +19131,25 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
             else { mean_path = rep.ray.path_len; mean_entry = rep.ray.pos; }
             auto make_child = [&](const RayIntent& lineage, const V3d& exit_point, const V3d& dir,
                                   const V3d& entry, double entry_path) {
-                ChildRay child;
-                child.intent = lineage;
-                child.intent.dir = dir.normalized();
-                child.intent.pos = exit_point + child.intent.dir * (EPS * 200.0);
-                child.intent.path_len = entry_path
-                    + (exit_point - entry).norm() * arena.n_real_by_lane[0];
-                child.intent.bounce += 1;
-                child.intent.bounces_left = std::max(0, lineage.bounces_left - 1);
-                if (child.intent.bdpt_vertex < 0xFFFFu) child.intent.bdpt_vertex += 1u;
-                child.intent.amp_n_bands = 0;
-                child.intent.amp = VXcd::Zero(continuous
-                    ? std::max<int>(static_cast<int>(lineage.amp.size()), 1) : width);
-                return child;
-            };
-
-            /* Geometric continuations: each ray whose own line leaves through the
-             * opening as G has it (inside the fitted line of its lane), on that
-             * line, with its share of |G|^2 by lane. */
-            auto exit_open_distance = [&](const RayIntent& ray, double* distance) {
-                const V3d local = wave_arena_to_local(arena, ray.pos);
-                const double dir_z = ray.dir.dot(arena.axis_z);
-                if (std::abs(dir_z) <= 1.0e-12) return false;
-                const V3d at = wave_arena_to_local(
-                    arena, ray.pos + ray.dir * ((sign * arena.half_depth - local.z()) / dir_z));
-                *distance = wave_arena_open_distance(arena, at.x(), at.y());
-                return true;
+                return reception_make_child(arena, lineage, exit_point, dir, entry, entry_path,
+                                            continuous, width);
             };
             if (keller && p_geo > 0.0) {
-                std::array<double, 32> open_share{};
-                for (int i = begin; i < end; ++i) {
-                    const ReceptionItem& item = items[static_cast<size_t>(i)];
-                    const RayIntent& ray = pending[static_cast<size_t>(item.index)].ray;
-                    double distance = 0.0;
-                    if (!exit_open_distance(ray, &distance)) continue;
-                    for (int b = 0; b < width; ++b) {
-                        if (distance < shadow_line[static_cast<size_t>(b)]) continue;
-                        const int source = reception_source_slot(ray, b, continuous);
-                        if (source < 0) continue;
-                        open_share[static_cast<size_t>(b)] +=
-                            std::norm(alpha[static_cast<size_t>(b)][0] * ray.amp[source] * item.jones.s)
-                          + std::norm(alpha[static_cast<size_t>(b)][1] * ray.amp[source] * item.jones.p);
-                    }
-                }
-                for (int i = begin; i < end; ++i) {
-                    const ReceptionItem& item = items[static_cast<size_t>(i)];
-                    WaveIntent& wi = pending[static_cast<size_t>(item.index)];
-                    const RayIntent& ray = wi.ray;
-                    double distance = 0.0;
-                    if (!exit_open_distance(ray, &distance)) continue;
-                    const V3d local = wave_arena_to_local(arena, ray.pos);
-                    const double dir_z = ray.dir.dot(arena.axis_z);
-                    if (std::abs(dir_z) <= 1.0e-12) continue;
-                    const double t = (sign * arena.half_depth - local.z()) / dir_z;
-                    const V3d exit_point = ray.pos + ray.dir * t;
-                    ChildRay child = make_child(ray, exit_point, ray.dir, ray.pos, ray.path_len);
-                    const V3d at = wave_arena_to_local(arena, exit_point);
-                    const int ix = std::max(0, std::min(arena.nx - 1,
-                        static_cast<int>(std::lround((at.x() + ox) / arena.dx))));
-                    const int iy = std::max(0, std::min(arena.ny - 1,
-                        static_cast<int>(std::lround((at.y() + oy) / arena.dx))));
-                    const size_t pix = static_cast<size_t>(iy + arena.pad_y) * arena.fft_nx
-                                     + static_cast<size_t>(ix + arena.pad_x);
-                    int record_count = 0;
-                    double out_power = 0.0;
-                    for (int b = 0; b < width; ++b) {
-                        if (!(open_share[static_cast<size_t>(b)] > 0.0)) continue;
-                        if (distance < shadow_line[static_cast<size_t>(b)]) continue;
-                        const int source = reception_source_slot(ray, b, continuous);
-                        if (source < 0) continue;
-                        const double g = std::sqrt(geo_lane[static_cast<size_t>(b)]
-                                                   / open_share[static_cast<size_t>(b)]);
-                        const cd gs = g * alpha[static_cast<size_t>(b)][0] * ray.amp[source] * item.jones.s;
-                        const cd gp = g * alpha[static_cast<size_t>(b)][1] * ray.amp[source] * item.jones.p;
-                        const size_t lane_off = static_cast<size_t>(lane0 + b) * npix;
-                        const cd es(s_re[lane_off + pix], s_im[lane_off + pix]);
-                        const cd ep(p_re[lane_off + pix], p_im[lane_off + pix]);
-                        const double phase = std::arg(std::norm(ep) > std::norm(es) ? ep : es);
-                        const double power = std::norm(gs) + std::norm(gp);
-                        const int slot = continuous ? source : b;
-                        child.intent.amp[slot] = std::polar(std::sqrt(power), phase);
-                        out_power += power;
-                        reception_record(arena, child, direction, lane0 + b, slot,
-                                         continuous, gs, gp, records, &record_count);
-                    }
-                    if (out_power <= 0.0) continue;
-                    ledger.geometric_power += out_power;
-                    ++ledger.geometric_rays;
-                    book_exit_momentum(child.intent.dir, out_power);
-                    wave_arena_publish_terminal(ps, wi, child, arena.id, records, record_count);
-                }
+                ExitFieldView view;
+                view.s_re = s_re + static_cast<size_t>(lane0) * npix;
+                view.s_im = s_im + static_cast<size_t>(lane0) * npix;
+                view.p_re = p_re + static_cast<size_t>(lane0) * npix;
+                view.p_im = p_im + static_cast<size_t>(lane0) * npix;
+                view.lane_stride = npix;
+                view.stride = arena.fft_nx;
+                view.origin_x = arena.pad_x;
+                view.origin_y = arena.pad_y;
+                std::array<double, 32> unit{};
+                unit.fill(1.0);
+                /* Lanes are recorded by their class lane: the class sits at lane0. */
+                reception_emit_geometric(ps, arena, pending, items.data() + begin, m, width,
+                                         continuous, direction, sign, alpha, shadow_line,
+                                         geo_lane, unit, view, records, lane0);
             }
 
             /* Spectrum-drawn exits of S. */
@@ -18732,6 +19217,7 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
         }
         c0 = c1;
     }
+    if (joined) return;
     /* Every contribution of the epoch is reduced: its ray finishes. */
     for (int i = 0; i < n; ++i) {
         const uint8_t color = pending[static_cast<size_t>(i)].ray.color_flag;
@@ -18739,6 +19225,718 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
         pipeline_finish_ray(ps, color);
     }
     pending.clear();
+}
+
+/* ── Coherent join: the second pass of a joined close ────────────────────────
+ * Every member of a join has marched its classes and holds them (pass 1, in
+ * wave_reception_close_arena). Per class, the join lays its members' exit
+ * fields on one plane in the join frame and fills the rest of the opening with
+ * the plain rays' field, so the plane has no border but the obstacle's own edges:
+ *   J = sum_j w_j E_j + (1 - sum_j w_j) H,   G_J = sum_j w_j alpha_j G_j + (1 - sum_j w_j) H.
+ * E_j is member j's marched field, G_j its free field cut by its fitted shadow line,
+ * both sampled bicubically on the member's window plus its blend band. w_j ramps
+ * from 0 to 1 across the window border over the march's edge zone (sqrt(lambda
+ * depth)): neighbours' fields agree there because each member deposited its
+ * neighbours' samples (the halo). Where the weights sum past 1 they are
+ * normalized. H is the plain rays' field: each member's free field as a plane
+ * wave (alpha_j times its fitted amplitude, along the member's mean direction),
+ * blended across members by inverse squared distance, cut by the opening at the
+ * nearest member's shadow line (cell open fraction on a 4 x 4 lattice), within
+ * join_reach_m of a member window and tapered to zero over the outer half of it.
+ * The straight light is the forward cone W about the class's mean direction:
+ * 1.22 * 2 pi / D (the lit plane's first dark ring, D its widest extent). The
+ * diffracted field is
+ *   D(k) = FFT J(k)                 outside W,
+ *   D(k) = FFT J(k) - FFT G_J(k)    inside W,
+ * the plane's whole far field except the straight light, whose cone keeps only
+ * the Keller remainder. Its rays: a bin by power, a direction uniform in the bin,
+ * a position from |J - G_J|^2 (the Keller remainder) plus |grad G_J|^2 scaled to
+ * the rest of D's power (G_J's edges, where its far-field tail is born), each ray
+ * carrying P_D / N, lineage from the member nearest its position. G_J's power
+ * outside W, its tail, was carried by the straight rays as well: the members'
+ * geometric rays give back their share (their part of |G_J|^2), and the plain
+ * rays' share, which no member holds, is reported as overcarried. */
+
+static inline void join_cubic_weights(double t, double w[4])
+{
+    auto kernel = [](double x) {
+        constexpr double a = -0.5;   /* Keys */
+        x = std::abs(x);
+        if (x <= 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+        if (x < 2.0) return ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a;
+        return 0.0;
+    };
+    w[0] = kernel(1.0 + t); w[1] = kernel(t); w[2] = kernel(1.0 - t); w[3] = kernel(2.0 - t);
+}
+
+/* A held plane (lane b) at fractional region cell (fx, fy); false off its support. */
+static bool join_sample(const JoinClassStage& h, const std::vector<float>& re,
+                        const std::vector<float>& im, int b, double fx, double fy, cd* out)
+{
+    const int x0 = static_cast<int>(std::floor(fx)), y0 = static_cast<int>(std::floor(fy));
+    if (x0 < 1 || y0 < 1 || x0 + 2 >= h.region_w || y0 + 2 >= h.region_h) return false;
+    double wx[4], wy[4];
+    join_cubic_weights(fx - x0, wx);
+    join_cubic_weights(fy - y0, wy);
+    const size_t base = static_cast<size_t>(b) * h.region_w * h.region_h;
+    cd sum(0.0, 0.0);
+    for (int j = 0; j < 4; ++j) {
+        const size_t row = base + static_cast<size_t>(y0 - 1 + j) * h.region_w
+                         + static_cast<size_t>(x0 - 1);
+        cd r(0.0, 0.0);
+        for (int i = 0; i < 4; ++i) r += wx[i] * cd(re[row + i], im[row + i]);
+        sum += wy[j] * r;
+    }
+    *out = sum;
+    return true;
+}
+
+static void wave_reception_join_class(RayPipelineState& ps, std::vector<JoinClassStage>& stage,
+                                      const std::vector<size_t>& group)
+{
+    /* The join's lead is its first member (an opening holds plain rays, no window);
+     * a class held only by an opening continues straight. */
+    size_t lead_at = group.size();
+    for (size_t g = 0; g < group.size(); ++g)
+        if (!stage[group[g]].opening) { lead_at = g; break; }
+    if (lead_at == group.size()) {
+        std::array<WaveExitStateRecord, 32> opening_records{};
+        std::array<double, 32> unit{};
+        unit.fill(1.0);
+        for (size_t gi : group)
+            join_emit_opening(ps, stage[gi], unit,
+                              ps.cfg.capture_wave_exit_states ? &opening_records : nullptr);
+        return;
+    }
+    JoinClassStage& lead = stage[group[lead_at]];
+    WaveArena& leader = *lead.arena;
+    auto& lead_ledger = leader.reception_ledger;
+    const int width = lead.width;
+    const bool continuous = lead.continuous;
+    const wave_t4::Direction direction = lead.direction;
+    const double sign = lead.sign;
+    const double dx = leader.dx;
+    const V3d z = leader.axis_z;
+    V3d ux = leader.join_frame_x - z * leader.join_frame_x.dot(z);
+    if (ux.norm() < 1.0e-6) ux = leader.axis_x;
+    ux.normalize();
+    const V3d uy = z.cross(ux).normalized();
+    const V3d pj = direction == wave_t4::Direction::Forward ? uy : V3d(-uy);
+    const V3d exit_point = leader.center + z * (sign * leader.half_depth);
+    const V3d origin = leader.join_center + z * (exit_point - leader.join_center).dot(z);
+
+    /* Members in the join frame. */
+    struct Member {
+        JoinClassStage* h;
+        WaveArena* a;
+        V3d ax, ay, pm;
+        double ox, oy;           /* window centre offsets (m) */
+        double cx, cy;           /* window centre in join coordinates (m) */
+        double lx0, lxx, lxy, ly0, lyx, lyy;   /* local = l0 + x * lx + y * ly */
+        double half_x, half_y;   /* window half extents (m), cell centres */
+        double r11, r12, r21, r22;   /* (S, P) -> (J1, J2) */
+        bool analytic;
+    };
+    std::vector<Member> members;
+    std::vector<JoinClassStage*> openings;
+    V3d dir_sum(0.0, 0.0, 0.0);
+    double contributions = 0.0, ray_cap = 0.0;
+    for (size_t gi : group) {
+        JoinClassStage& h = stage[gi];
+        WaveArena& a = *h.arena;
+        if (h.opening) {
+            /* The opening's rays enter the plain field and its straight light; the
+             * diffracted rays' budget is the members' (their contributions, their caps). */
+            openings.push_back(&h);
+            continue;
+        }
+        Member m;
+        m.h = &h;
+        m.a = &a;
+        m.ax = a.axis_x; m.ay = a.axis_y;
+        m.pm = direction == wave_t4::Direction::Forward ? a.axis_y : V3d(-a.axis_y);
+        m.ox = ((a.nx - 1) * 0.5) * dx;
+        m.oy = ((a.ny - 1) * 0.5) * dx;
+        const V3d rel = origin - a.center;
+        m.lx0 = rel.dot(m.ax); m.lxx = ux.dot(m.ax); m.lxy = uy.dot(m.ax);
+        m.ly0 = rel.dot(m.ay); m.lyx = ux.dot(m.ay); m.lyy = uy.dot(m.ay);
+        m.cx = (a.center - origin).dot(ux);
+        m.cy = (a.center - origin).dot(uy);
+        m.half_x = m.ox; m.half_y = m.oy;
+        m.r11 = m.ax.dot(ux); m.r12 = m.pm.dot(ux);
+        m.r21 = m.ax.dot(pj); m.r22 = m.pm.dot(pj);
+        m.analytic = a.has_aperture_material;
+        members.push_back(m);
+        dir_sum += h.weight * h.mean_dir;
+        contributions += static_cast<double>(h.items.size());
+        ray_cap += static_cast<double>(a.reception_max_exit_rays);
+        /* The member's lanes as the class had them (records read them). */
+        for (int b = 0; b < width; ++b) {
+            a.spectral_lanes[static_cast<size_t>(b)] = h.lanes[static_cast<size_t>(b)];
+            a.wavelengths_m[b] = h.wavelengths[static_cast<size_t>(b)];
+        }
+    }
+    const V3d mean_dir = dir_sum.norm() > 0.0 ? V3d(dir_sum.normalized()) : z;
+    const double reach = leader.join_reach_m;
+    auto local_of = [](const Member& m, double x, double y, double* lx, double* ly) {
+        *lx = m.lx0 + x * m.lxx + y * m.lxy;
+        *ly = m.ly0 + x * m.lyx + y * m.lyy;
+    };
+    /* Distance (m) from a member's local point to its window (0 inside). */
+    auto window_distance = [](const Member& m, double lx, double ly) {
+        const double ex = std::max(0.0, std::abs(lx) - m.half_x);
+        const double ey = std::max(0.0, std::abs(ly) - m.half_y);
+        return std::sqrt(ex * ex + ey * ey);
+    };
+    /* The opening at a plane point, as the nearest member's obstacle has it: the
+     * analytic aperture holds the whole obstacle; a solid holds only the triangles
+     * near its own box, so beyond that box it says nothing (shut). */
+    auto open_distance = [&](const Member& m, double lx, double ly, bool* known) {
+        *known = true;
+        if (m.analytic) return wave_t4::aperture_open_distance(m.a->aperture_material, lx, ly);
+        if (std::abs(lx) > 0.5 * m.a->fft_nx * dx || std::abs(ly) > 0.5 * m.a->fft_ny * dx) {
+            *known = false;
+            return -1.0;
+        }
+        return wave_arena_open_distance(*m.a, lx, ly);
+    };
+    auto nearest_member = [&](double x, double y) {
+        size_t best = 0;
+        double best_d = std::numeric_limits<double>::infinity();
+        for (size_t j = 0; j < members.size(); ++j) {
+            const double ddx = x - members[j].cx, ddy = y - members[j].cy;
+            const double d = ddx * ddx + ddy * ddy;
+            if (d < best_d) { best_d = d; best = j; }
+        }
+        return best;
+    };
+
+    /* The plane's extent: every member window plus its blend band, and every open
+     * point within reach of a window (scanned on a 4-cell lattice). D, the widest
+     * extent of the lit part, sets the forward cone. */
+    double xmin = std::numeric_limits<double>::infinity(), xmax = -xmin;
+    double ymin = xmin, ymax = -xmin;
+    double lit_xmin = xmin, lit_xmax = -xmin, lit_ymin = xmin, lit_ymax = -xmin;
+    for (const Member& m : members) {
+        const double band = (m.h->margin) * dx;
+        for (int corner = 0; corner < 4; ++corner) {
+            const double lx = (corner & 1 ? 1.0 : -1.0) * (m.half_x + band);
+            const double ly = (corner & 2 ? 1.0 : -1.0) * (m.half_y + band);
+            const double x = m.cx + lx * m.ax.dot(ux) + ly * m.ay.dot(ux);
+            const double y = m.cy + lx * m.ax.dot(uy) + ly * m.ay.dot(uy);
+            xmin = std::min(xmin, x); xmax = std::max(xmax, x);
+            ymin = std::min(ymin, y); ymax = std::max(ymax, y);
+        }
+    }
+    /* The plain rays' region: the open points within reach of a window that are
+     * joined to a member's open cells without crossing the obstacle (a flood fill on
+     * a 4-cell lattice). Light beyond the obstacle (outside an iris's blades) is not
+     * the plain rays' beside these windows. */
+    const double coarse_step = 4.0 * dx;
+    const double cx0 = xmin - reach, cy0 = ymin - reach;
+    const int coarse_w = static_cast<int>(std::ceil((xmax + reach - cx0) / coarse_step)) + 1;
+    const int coarse_h = static_cast<int>(std::ceil((ymax + reach - cy0) / coarse_step)) + 1;
+    std::vector<uint8_t> coarse(static_cast<size_t>(coarse_w) * coarse_h, 0u);   /* 1 open, 2 lit */
+    {
+        std::vector<size_t> frontier;
+        for (int cy = 0; cy < coarse_h; ++cy)
+            for (int cx = 0; cx < coarse_w; ++cx) {
+                const double x = cx0 + cx * coarse_step, y = cy0 + cy * coarse_step;
+                bool inside = false;
+                double d_win = std::numeric_limits<double>::infinity();
+                for (const Member& m : members) {
+                    double lx, ly;
+                    local_of(m, x, y, &lx, &ly);
+                    const double d = window_distance(m, lx, ly);
+                    d_win = std::min(d_win, d);
+                    if (d <= 0.0) inside = true;
+                }
+                if (d_win > reach) continue;
+                const Member& m = members[nearest_member(x, y)];
+                double lx, ly;
+                local_of(m, x, y, &lx, &ly);
+                bool known = false;
+                if (!(open_distance(m, lx, ly, &known) > 0.0) || !known) continue;
+                const size_t c = static_cast<size_t>(cy) * coarse_w + cx;
+                coarse[c] = 1u;
+                if (inside) { coarse[c] = 2u; frontier.push_back(c); }
+            }
+        while (!frontier.empty()) {
+            const size_t c = frontier.back();
+            frontier.pop_back();
+            const int cx = static_cast<int>(c % coarse_w), cy = static_cast<int>(c / coarse_w);
+            const int nbr[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (const auto& d : nbr) {
+                const int nx2 = cx + d[0], ny2 = cy + d[1];
+                if (nx2 < 0 || ny2 < 0 || nx2 >= coarse_w || ny2 >= coarse_h) continue;
+                const size_t n2 = static_cast<size_t>(ny2) * coarse_w + nx2;
+                if (coarse[n2] != 1u) continue;
+                coarse[n2] = 2u;
+                frontier.push_back(n2);
+            }
+        }
+        for (int cy = 0; cy < coarse_h; ++cy)
+            for (int cx = 0; cx < coarse_w; ++cx) {
+                if (coarse[static_cast<size_t>(cy) * coarse_w + cx] != 2u) continue;
+                const double x = cx0 + cx * coarse_step, y = cy0 + cy * coarse_step;
+                xmin = std::min(xmin, x - coarse_step); xmax = std::max(xmax, x + coarse_step);
+                ymin = std::min(ymin, y - coarse_step); ymax = std::max(ymax, y + coarse_step);
+                lit_xmin = std::min(lit_xmin, x); lit_xmax = std::max(lit_xmax, x);
+                lit_ymin = std::min(lit_ymin, y); lit_ymax = std::max(lit_ymax, y);
+            }
+    }
+    /* A plane point is in the plain rays' region when a lattice point beside it is. */
+    auto in_region = [&](double x, double y) {
+        const int cx = static_cast<int>(std::floor((x - cx0) / coarse_step));
+        const int cy = static_cast<int>(std::floor((y - cy0) / coarse_step));
+        for (int oy = 0; oy <= 1; ++oy)
+            for (int ox2 = 0; ox2 <= 1; ++ox2) {
+                const int ax2 = cx + ox2, ay2 = cy + oy;
+                if (ax2 < 0 || ay2 < 0 || ax2 >= coarse_w || ay2 >= coarse_h) continue;
+                if (coarse[static_cast<size_t>(ay2) * coarse_w + ax2] == 2u) return true;
+            }
+        return false;
+    };
+    auto pow2 = [](int v) { int p = 1; while (p < v) p <<= 1; return p; };
+    const int Nx = pow2(static_cast<int>(std::ceil((xmax - xmin) / dx)) + 8);
+    const int Ny = pow2(static_cast<int>(std::ceil((ymax - ymin) / dx)) + 8);
+    if (Nx > 8192 || Ny > 8192) {
+        ++lead_ledger.failed_marches;
+        return;
+    }
+    const double x0 = 0.5 * (xmin + xmax) - 0.5 * (Nx - 1) * dx;
+    const double y0 = 0.5 * (ymin + ymax) - 0.5 * (Ny - 1) * dx;
+    const double lit_extent = std::max(dx, std::max(lit_xmax - lit_xmin, lit_ymax - lit_ymin) + 4.0 * dx);
+    const double cone_k = 1.22 * TWO_PI / lit_extent;
+    const size_t plane = static_cast<size_t>(Nx) * Ny;
+    wave_t4::AngularSpectrumPlan plan;
+    if (!wave_t4::build_angular_spectrum_plan(Nx, Ny, &plan)) {
+        ++lead_ledger.failed_marches;
+        return;
+    }
+    ++lead_ledger.join_planes;
+
+    /* The join plane as a deposit grid: cell (ix, iy) at x0 + ix dx, y0 + iy dy in the
+     * join frame; S along ux and P along +-uy, the join's components. Every ray of
+     * the class, the members' and the opening's, is a sample of the plain rays'
+     * field, deposited as each member deposits its own. */
+    auto geo = std::make_unique<WaveArena>();
+    geo->axis_x = ux;
+    geo->axis_y = uy;
+    geo->axis_z = z;
+    geo->dx = dx;
+    geo->nx = geo->fft_nx = Nx;
+    geo->ny = geo->fft_ny = Ny;
+    geo->pad_x = geo->pad_y = 0;
+    geo->center = origin + ux * (x0 + 0.5 * (Nx - 1) * dx) + uy * (y0 + 0.5 * (Ny - 1) * dx);
+    for (int b = 0; b < width; ++b) geo->wavelengths_m[b] = lead.wavelengths[static_cast<size_t>(b)];
+    const auto plain_source_state =
+        std::atomic_load_explicit(&ps.complex_source_state, std::memory_order_acquire);
+    std::vector<DepositSample> plain;
+    for (size_t gi : group) {
+        JoinClassStage& h = stage[gi];
+        for (const ReceptionItem& item : h.items) {
+            DepositSample sample;
+            sample.ray = &h.arena->reception_pending[static_cast<size_t>(item.index)].ray;
+            sample.jones = pipeline_source_jones(*plain_source_state, *geo, direction, *sample.ray);
+            plain.push_back(sample);
+        }
+    }
+    std::vector<float> h1r, h1i, h2r, h2i;
+    std::vector<float> j1r, j1i, j2r, j2i, res, edge;
+    std::vector<double> cdf;
+    std::vector<double> lane_power(static_cast<size_t>(width), 0.0);
+    std::vector<int> lane_rays(static_cast<size_t>(width), 0);
+    const double want = std::ceil(leader.reception_exit_rays_per_contribution * contributions);
+    const int total_rays = static_cast<int>(std::max(1.0, std::min(want, std::max(1.0, ray_cap))));
+    std::array<double, 32> scale{};
+    scale.fill(1.0);
+    uint64_t seed = rt_splitmix64(
+        static_cast<uint64_t>(leader.join_id + 1) ^ rt_splitmix64(leader.reception_epoch)
+        ^ rt_splitmix64(lead.items.front().coherence
+                        ^ (static_cast<uint64_t>(lead.items.front().color_flag) << 56))
+        ^ rt_splitmix64(static_cast<uint64_t>(lead.items.front().direction) + 0x4A4F494Eull));
+    auto uniform = [&]() {
+        seed = rt_splitmix64(seed);
+        return (seed >> 11) * (1.0 / 9007199254740992.0);
+    };
+    std::array<WaveExitStateRecord, 32> record_scratch{};
+    auto* records = ps.cfg.capture_wave_exit_states ? &record_scratch : nullptr;
+
+    /* Sweep 0 (several lanes): each lane's diffracted power, to share the rays.
+     * Sweep 1: build, transform and draw each lane. */
+    for (int sweep = width > 1 ? 0 : 1; sweep < 2; ++sweep) {
+        if (sweep == 1 && width > 1) {
+            double total = 0.0;
+            for (double v : lane_power) total += v;
+            int given = 0;
+            std::vector<std::pair<double, int>> remainder;
+            for (int b = 0; b < width; ++b) {
+                const double share = total > 0.0 ? total_rays * lane_power[static_cast<size_t>(b)] / total : 0.0;
+                lane_rays[static_cast<size_t>(b)] = static_cast<int>(std::floor(share));
+                given += lane_rays[static_cast<size_t>(b)];
+                remainder.emplace_back(share - std::floor(share), b);
+            }
+            std::sort(remainder.begin(), remainder.end(), std::greater<>());
+            for (size_t r = 0; given < total_rays && r < remainder.size(); ++r, ++given)
+                ++lane_rays[static_cast<size_t>(remainder[r].second)];
+        } else if (sweep == 1) {
+            lane_rays[0] = total_rays;
+        }
+        for (int b = 0; b < width; ++b) {
+            const double wavelength = lead.wavelengths[static_cast<size_t>(b)];
+            if (!(wavelength > 0.0)) continue;
+            if (sweep == 1 && lane_rays[static_cast<size_t>(b)] <= 0) continue;
+            const double k = TWO_PI / wavelength;
+            const double kin_x = k * mean_dir.dot(ux), kin_y = k * mean_dir.dot(uy);
+            /* The forward cone's bins. */
+            struct ConeBin { int jx, jy; cd g1, g2; cd step_x, row_phase, step_y; };
+            std::vector<ConeBin> cone;
+            {
+                const int rx = static_cast<int>(std::ceil(cone_k * Nx * dx / TWO_PI)) + 1;
+                const int ry = static_cast<int>(std::ceil(cone_k * Ny * dx / TWO_PI)) + 1;
+                const int cx = static_cast<int>(std::lround(kin_x * Nx * dx / TWO_PI));
+                const int cy = static_cast<int>(std::lround(kin_y * Ny * dx / TWO_PI));
+                for (int my = cy - ry; my <= cy + ry; ++my)
+                    for (int mx = cx - rx; mx <= cx + rx; ++mx) {
+                        const double kx = TWO_PI * mx / (Nx * dx), ky = TWO_PI * my / (Ny * dx);
+                        if (std::hypot(kx - kin_x, ky - kin_y) >= cone_k) continue;
+                        ConeBin bin;
+                        bin.jx = ((mx % Nx) + Nx) % Nx;
+                        bin.jy = ((my % Ny) + Ny) % Ny;
+                        bin.g1 = bin.g2 = cd(0.0, 0.0);
+                        bin.step_x = std::polar(1.0, -TWO_PI * mx / Nx);
+                        bin.step_y = std::polar(1.0, -TWO_PI * my / Ny);
+                        bin.row_phase = cd(1.0, 0.0);
+                        cone.push_back(bin);
+                    }
+            }
+            j1r.assign(plane, 0.0f); j1i.assign(plane, 0.0f);
+            j2r.assign(plane, 0.0f); j2i.assign(plane, 0.0f);
+            if (sweep == 1) { res.assign(plane, 0.0f); edge.assign(plane, 0.0f); }
+            std::vector<cd> prev_g1(static_cast<size_t>(Nx)), prev_g2(static_cast<size_t>(Nx));
+            double plane_power = 0.0, g_power = 0.0, res_power = 0.0, fill_power = 0.0, edge_total = 0.0;
+            /* The plain rays' field on the plane for this lane, carried across the
+             * slab as each member's free field is (one angular-spectrum step over
+             * the arena depth). */
+            h1r.assign(plane, 0.0f); h1i.assign(plane, 0.0f);
+            h2r.assign(plane, 0.0f); h2i.assign(plane, 0.0f);
+            reception_deposit_samples(*geo, plain, 0, width, continuous, false,
+                                      h1r.data(), h1i.data(), h2r.data(), h2i.data(), b);
+            {
+                double step_wavelength = wavelength;
+                const int step_sign = direction == wave_t4::Direction::Forward ? 1 : -1;
+                wave_t4::angular_spectrum_step(1, Nx, Ny, dx, 2.0 * leader.half_depth,
+                    &step_wavelength, step_sign, &plan, h1r.data(), h1i.data());
+                wave_t4::angular_spectrum_step(1, Nx, Ny, dx, 2.0 * leader.half_depth,
+                    &step_wavelength, step_sign, &plan, h2r.data(), h2i.data());
+            }
+            for (int iy = 0; iy < Ny; ++iy) {
+                const double y = y0 + iy * dx;
+                for (ConeBin& bin : cone)
+                    bin.row_phase = std::polar(1.0, -TWO_PI * static_cast<double>(bin.jy) * iy / Ny);
+                std::vector<cd> phase(cone.size());
+                for (size_t c = 0; c < cone.size(); ++c) phase[c] = cone[c].row_phase;
+                for (int ix = 0; ix < Nx; ++ix) {
+                    const double x = x0 + ix * dx;
+                    cd e1(0.0, 0.0), e2(0.0, 0.0), g1(0.0, 0.0), g2(0.0, 0.0);
+                    double wsum = 0.0, d_win = std::numeric_limits<double>::infinity();
+                    double nearest = std::numeric_limits<double>::infinity();
+                    size_t near_j = 0;
+                    for (size_t j = 0; j < members.size(); ++j) {
+                        const Member& m = members[j];
+                        double lx, ly;
+                        local_of(m, x, y, &lx, &ly);
+                        const double d_rect = window_distance(m, lx, ly);
+                        d_win = std::min(d_win, d_rect);
+                        const double r2 = lx * lx + ly * ly;
+                        if (r2 < nearest) { nearest = r2; near_j = j; }
+                        /* The member's own fields, across its window border's blend band. */
+                        const double inside = std::min(m.half_x - std::abs(lx), m.half_y - std::abs(ly));
+                        const double band = m.h->blend * dx;
+                        const double w = std::max(0.0, std::min(1.0, (inside + band) / (2.0 * band)));
+                        if (!(w > 0.0)) continue;
+                        const double fx = (lx + m.ox) / dx + m.h->margin;
+                        const double fy = (ly + m.oy) / dx + m.h->margin;
+                        cd es, ep, gs, gp;
+                        if (!join_sample(*m.h, m.h->e_sr, m.h->e_si, b, fx, fy, &es)
+                            || !join_sample(*m.h, m.h->e_pr, m.h->e_pi, b, fx, fy, &ep)
+                            || !join_sample(*m.h, m.h->g_sr, m.h->g_si, b, fx, fy, &gs)
+                            || !join_sample(*m.h, m.h->g_pr, m.h->g_pi, b, fx, fy, &gp))
+                            continue;
+                        gs *= m.h->alpha[static_cast<size_t>(b)][0];
+                        gp *= m.h->alpha[static_cast<size_t>(b)][1];
+                        e1 += w * (m.r11 * es + m.r12 * ep);
+                        e2 += w * (m.r21 * es + m.r22 * ep);
+                        g1 += w * (m.r11 * gs + m.r12 * gp);
+                        g2 += w * (m.r21 * gs + m.r22 * gp);
+                        wsum += w;
+                    }
+                    double fill_weight = 0.0;
+                    if (wsum > 1.0) {
+                        e1 /= wsum; e2 /= wsum; g1 /= wsum; g2 /= wsum;
+                    } else {
+                        fill_weight = 1.0 - wsum;
+                    }
+                    if (fill_weight > 0.0 && d_win < reach && in_region(x, y)) {
+                        const double taper = d_win <= 0.5 * reach ? 1.0
+                            : 0.5 + 0.5 * std::cos(0.5 * TWO_PI * (d_win - 0.5 * reach) / (0.5 * reach));
+                        const Member& m = members[near_j];
+                        double lx, ly;
+                        local_of(m, x, y, &lx, &ly);
+                        const double line = m.h->shadow_line[static_cast<size_t>(b)];
+                        bool known = false;
+                        const double centre = open_distance(m, lx, ly, &known) - line;
+                        double open = 0.0;
+                        if (known) {
+                            if (centre > dx) open = 1.0;
+                            else if (centre > -dx) {
+                                int count = 0;
+                                for (int sy = 0; sy < 4; ++sy)
+                                    for (int sx = 0; sx < 4; ++sx) {
+                                        bool k2 = false;
+                                        const double d = open_distance(m,
+                                            lx + ((sx + 0.5) / 4.0 - 0.5) * dx * m.lxx
+                                               + ((sy + 0.5) / 4.0 - 0.5) * dx * m.lxy,
+                                            ly + ((sx + 0.5) / 4.0 - 0.5) * dx * m.lyx
+                                               + ((sy + 0.5) / 4.0 - 0.5) * dx * m.lyy, &k2);
+                                        if (k2 && d >= line) ++count;
+                                    }
+                                open = count / 16.0;
+                            }
+                        }
+                        const size_t hq = static_cast<size_t>(iy) * Nx + ix;
+                        const double f = fill_weight * open * taper;
+                        const cd f1 = f * cd(h1r[hq], h1i[hq]), f2 = f * cd(h2r[hq], h2i[hq]);
+                        e1 += f1; e2 += f2; g1 += f1; g2 += f2;
+                        fill_power += std::norm(f1) + std::norm(f2);
+                    }
+                    const size_t q = static_cast<size_t>(iy) * Nx + ix;
+                    j1r[q] = static_cast<float>(e1.real()); j1i[q] = static_cast<float>(e1.imag());
+                    j2r[q] = static_cast<float>(e2.real()); j2i[q] = static_cast<float>(e2.imag());
+                    plane_power += std::norm(e1) + std::norm(e2);
+                    g_power += std::norm(g1) + std::norm(g2);
+                    const double r = std::norm(e1 - g1) + std::norm(e2 - g2);
+                    res_power += r;
+                    if (sweep == 1) {
+                        res[q] = static_cast<float>(r);
+                        /* |grad G_J|^2 dx^2: prev_g* holds the row above at ix, and
+                         * this row's left neighbour at ix - 1 (already replaced). */
+                        double ed = 0.0;
+                        if (iy > 0)
+                            ed += std::norm(g1 - prev_g1[static_cast<size_t>(ix)])
+                                + std::norm(g2 - prev_g2[static_cast<size_t>(ix)]);
+                        if (ix > 0)
+                            ed += std::norm(g1 - prev_g1[static_cast<size_t>(ix - 1)])
+                                + std::norm(g2 - prev_g2[static_cast<size_t>(ix - 1)]);
+                        edge[q] = static_cast<float>(ed);
+                    }
+                    for (size_t c = 0; c < cone.size(); ++c) {
+                        cone[c].g1 += g1 * phase[c];
+                        cone[c].g2 += g2 * phase[c];
+                        phase[c] *= cone[c].step_x;
+                    }
+                    prev_g1[static_cast<size_t>(ix)] = g1;
+                    prev_g2[static_cast<size_t>(ix)] = g2;
+                }
+            }
+            (void)edge_total;
+            /* The plane's far field; the cone keeps only the Keller remainder. */
+            wave_t4::forward_spectrum(1, Nx, Ny, &plan, j1r.data(), j1i.data());
+            wave_t4::forward_spectrum(1, Nx, Ny, &plan, j2r.data(), j2i.data());
+            const double inv_n = 1.0 / static_cast<double>(plane);
+            double cone_g = 0.0;
+            for (const ConeBin& bin : cone) {
+                const size_t q = static_cast<size_t>(bin.jy) * Nx + bin.jx;
+                cone_g += (std::norm(bin.g1) + std::norm(bin.g2)) * inv_n;
+                j1r[q] -= static_cast<float>(bin.g1.real()); j1i[q] -= static_cast<float>(bin.g1.imag());
+                j2r[q] -= static_cast<float>(bin.g2.real()); j2i[q] -= static_cast<float>(bin.g2.imag());
+            }
+            double p_d = 0.0, evanescent = 0.0;
+            for (int jy = 0; jy < Ny; ++jy) {
+                const int my = jy < Ny / 2 ? jy : jy - Ny;
+                const double ky = TWO_PI * my / (Ny * dx);
+                for (int jx = 0; jx < Nx; ++jx) {
+                    const int mx = jx < Nx / 2 ? jx : jx - Nx;
+                    const double kx = TWO_PI * mx / (Nx * dx);
+                    const size_t q = static_cast<size_t>(jy) * Nx + jx;
+                    const double w = inv_n * (
+                        static_cast<double>(j1r[q]) * j1r[q] + static_cast<double>(j1i[q]) * j1i[q]
+                      + static_cast<double>(j2r[q]) * j2r[q] + static_cast<double>(j2i[q]) * j2i[q]);
+                    if (kx * kx + ky * ky < k * k) p_d += w; else evanescent += w;
+                }
+            }
+            if (sweep == 0) { lane_power[static_cast<size_t>(b)] = p_d; continue; }
+
+            /* The straight light leaving the join is the plane's geometric field inside
+             * the forward cone (cone_g); its tail outside the cone leaves as diffracted
+             * rays. The straight rays the join holds (the members' and the opening's)
+             * share cone_g by their own geometric power. That power can exceed the
+             * plane's (a member's window field holds its neighbours' light where windows
+             * overlap, which the plane counts once): then they carry cone_g exactly.
+             * It falls short when plain rays are not held (no opening): then each held
+             * ray gives up the share the plane's field gave up, and the rest is
+             * overcarried. */
+            const double tail = std::max(0.0, g_power - cone_g);
+            double held_geo = 0.0;
+            for (const Member& m : members) held_geo += m.h->geo_lane[static_cast<size_t>(b)];
+            for (const JoinClassStage* o : openings) held_geo += o->geo_lane[static_cast<size_t>(b)];
+            const double straight_base = std::max(g_power, held_geo);
+            scale[static_cast<size_t>(b)] = straight_base > 0.0
+                ? std::max(0.0, std::min(1.0, cone_g / straight_base)) : 1.0;
+            const double taken = held_geo * (1.0 - scale[static_cast<size_t>(b)]);
+            lead_ledger.join_geometric_excess_power += std::max(0.0, held_geo - g_power);
+            lead_ledger.join_plane_power += plane_power;
+            lead_ledger.join_fill_power += fill_power;
+            lead_ledger.join_tail_power += tail;
+            lead_ledger.join_tail_taken_power += taken;
+            lead_ledger.join_overcarried_power += std::max(0.0, tail - taken);
+            lead_ledger.join_forward_cone_rad = std::max(lead_ledger.join_forward_cone_rad, cone_k / k);
+            lead_ledger.evanescent_power += evanescent;
+            const int count = lane_rays[static_cast<size_t>(b)];
+            if (!(p_d > 0.0) || count <= 0) continue;
+
+            /* Positions: the Keller remainder |J - G_J|^2, and G_J's edges scaled to
+             * the rest of D's power. */
+            for (size_t q = 0; q < plane; ++q) edge_total += edge[q];
+            const double edge_scale = edge_total > 0.0
+                ? std::max(0.0, p_d - res_power) / edge_total : 0.0;
+            cdf.assign(plane, 0.0);
+            double run = 0.0;
+            for (size_t q = 0; q < plane; ++q) {
+                run += static_cast<double>(res[q]) + edge_scale * edge[q];
+                cdf[q] = run;
+            }
+            std::vector<size_t> picks(static_cast<size_t>(count));
+            for (int r = 0; r < count; ++r) {
+                const size_t found = static_cast<size_t>(
+                    std::upper_bound(cdf.begin(), cdf.end(), uniform() * run) - cdf.begin());
+                picks[static_cast<size_t>(r)] = std::min(found, plane - 1);
+            }
+            /* Directions: the propagating bins by power. */
+            run = 0.0;
+            for (int jy = 0; jy < Ny; ++jy) {
+                const int my = jy < Ny / 2 ? jy : jy - Ny;
+                const double ky = TWO_PI * my / (Ny * dx);
+                for (int jx = 0; jx < Nx; ++jx) {
+                    const int mx = jx < Nx / 2 ? jx : jx - Nx;
+                    const double kx = TWO_PI * mx / (Nx * dx);
+                    const size_t q = static_cast<size_t>(jy) * Nx + jx;
+                    if (kx * kx + ky * ky < k * k)
+                        run += inv_n * (
+                            static_cast<double>(j1r[q]) * j1r[q] + static_cast<double>(j1i[q]) * j1i[q]
+                          + static_cast<double>(j2r[q]) * j2r[q] + static_cast<double>(j2i[q]) * j2i[q]);
+                    cdf[q] = run;
+                }
+            }
+            const double each = std::sqrt(p_d / count);
+            for (int r = 0; r < count; ++r) {
+                const size_t found = static_cast<size_t>(
+                    std::upper_bound(cdf.begin(), cdf.end(), uniform() * run) - cdf.begin());
+                const size_t q = std::min(found, plane - 1);
+                const int jy = static_cast<int>(q / Nx), jx = static_cast<int>(q % Nx);
+                const int mx = jx < Nx / 2 ? jx : jx - Nx;
+                const int my = jy < Ny / 2 ? jy : jy - Ny;
+                double sx = TWO_PI * (mx + uniform() - 0.5) / (Nx * dx) / k;
+                double sy = TWO_PI * (my + uniform() - 0.5) / (Ny * dx) / k;
+                const double t2 = sx * sx + sy * sy;
+                if (t2 >= 1.0) {
+                    const double shrink = (1.0 - 1.0e-12) / std::sqrt(t2);
+                    sx *= shrink; sy *= shrink;
+                }
+                const V3d dir = ux * sx + uy * sy
+                    + z * (sign * std::sqrt(std::max(0.0, 1.0 - sx * sx - sy * sy)));
+                const size_t at = picks[static_cast<size_t>(r)];
+                const double px = x0 + static_cast<double>(at % Nx) * dx;
+                const double py = y0 + static_cast<double>(at / Nx) * dx;
+                const V3d exit_at = origin + ux * px + uy * py;
+                Member& m = members[nearest_member(px, py)];
+                WaveArena& arena = *m.a;
+                WaveIntent& lineage = arena.reception_pending[static_cast<size_t>(m.h->items.front().index)];
+                ChildRay child = reception_make_child(arena, lineage.ray, exit_at, dir,
+                                                      m.h->mean_entry, m.h->mean_path, continuous, width);
+                const cd v1(j1r[q], j1i[q]), v2(j2r[q], j2i[q]);
+                /* Join components back to the member's S and P. */
+                const cd vs = m.r11 * v1 + m.r21 * v2;
+                const cd vp = m.r12 * v1 + m.r22 * v2;
+                const double mag = std::sqrt(std::norm(vs) + std::norm(vp));
+                const cd js = mag > 0.0 ? vs / mag : cd(1.0, 0.0);
+                const cd jp = mag > 0.0 ? vp / mag : cd(0.0, 0.0);
+                const double phase = std::arg(std::norm(vp) > std::norm(vs) ? vp : vs);
+                const int slot = continuous
+                    ? std::min<int>(lineage.ray.spectral_lane_id, static_cast<int>(child.intent.amp.size()) - 1)
+                    : b;
+                child.intent.amp[slot] = std::polar(each, phase);
+                int record_count = 0;
+                reception_record(arena, child, direction, b, slot, continuous,
+                                 each * js, each * jp, records, &record_count);
+                auto& ledger = arena.reception_ledger;
+                ledger.diffracted_power += each * each;
+                ++ledger.diffracted_rays;
+                const V3d tdir = dir - arena.axis_z * dir.dot(arena.axis_z);
+                for (int a = 0; a < 3; ++a) ledger.exit_transverse_momentum[a] += each * each * tdir[a];
+                wave_arena_publish_terminal(ps, lineage, child, arena.id, records, record_count);
+            }
+        }
+    }
+    /* The members' geometric rays, less the tail their straight light gave up. */
+    for (Member& m : members) {
+        JoinClassStage& h = *m.h;
+        ExitFieldView view;
+        view.s_re = h.e_sr.data(); view.s_im = h.e_si.data();
+        view.p_re = h.e_pr.data(); view.p_im = h.e_pi.data();
+        view.lane_stride = static_cast<size_t>(h.region_w) * h.region_h;
+        view.stride = h.region_w;
+        view.origin_x = h.margin;
+        view.origin_y = h.margin;
+        double p_geo = 0.0;
+        for (int b = 0; b < width; ++b) p_geo += h.geo_lane[static_cast<size_t>(b)];
+        if (!(p_geo > 0.0)) continue;
+        reception_emit_geometric(ps, *m.a, m.a->reception_pending, h.items.data(),
+                                 static_cast<int>(h.items.size()), width, continuous, direction,
+                                 sign, h.alpha, h.shadow_line, h.geo_lane, scale, view, records, 0);
+    }
+    /* The opening's rays, less the same share. */
+    for (JoinClassStage* o : openings) join_emit_opening(ps, *o, scale, records);
+}
+
+/* The second pass of a joined close: every held class joined with its join's other
+ * members of the same class, then every joined member's rays finish. */
+static void wave_reception_close_joins(RayPipelineState& ps, std::vector<JoinClassStage>& stage,
+                                       const std::vector<WaveArena*>& joined)
+{
+    std::vector<size_t> order(stage.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    auto key_less = [&](size_t a, size_t b) {
+        const JoinClassStage& x = stage[a];
+        const JoinClassStage& y = stage[b];
+        if (x.arena->join_id != y.arena->join_id) return x.arena->join_id < y.arena->join_id;
+        const ReceptionItem& p = x.items.front();
+        const ReceptionItem& q = y.items.front();
+        if (!reception_same_class(p, q)) return reception_item_less(p, q);
+        return x.arena->id < y.arena->id;
+    };
+    std::sort(order.begin(), order.end(), key_less);
+    for (size_t i = 0; i < order.size();) {
+        size_t j = i + 1;
+        while (j < order.size()
+               && stage[order[j]].arena->join_id == stage[order[i]].arena->join_id
+               && reception_same_class(stage[order[j]].items.front(), stage[order[i]].items.front())
+               && stage[order[j]].width == stage[order[i]].width)
+            ++j;
+        std::vector<size_t> group(order.begin() + static_cast<ptrdiff_t>(i),
+                                  order.begin() + static_cast<ptrdiff_t>(j));
+        wave_reception_join_class(ps, stage, group);
+        i = j;
+    }
+    for (WaveArena* arena : joined) {
+        auto& pending = arena->reception_pending;
+        for (size_t i = 0; i < pending.size(); ++i) {
+            ps.reception_pooled.fetch_sub(1, std::memory_order_acq_rel);
+            pipeline_finish_ray(ps, pending[i].ray.color_flag);
+        }
+        pending.clear();
+    }
 }
 
 /* Pool a ray at a reception arena (claimed by the caller). False: not pooled,
@@ -18761,8 +19959,13 @@ static bool wave_reception_accept(RayPipelineState& ps, WaveArena& arena, WaveIn
     arena.reception_pending.push_back(std::move(wi));
     ps.reception_pooled.fetch_add(1, std::memory_order_acq_rel);
     if (static_cast<int>(arena.reception_pending.size()) >= arena.reception_capacity) {
-        ++arena.reception_ledger.capacity_closures;
-        wave_reception_close_arena(ps, arena);
+        if (wave_arena_joined(arena)) {
+            /* A joined arena closes only with its join, at the quiescent frontier. */
+            ++arena.reception_ledger.join_capacity_overflows;
+        } else {
+            ++arena.reception_ledger.capacity_closures;
+            wave_reception_close_arena(ps, arena);
+        }
     }
     wave_reception_request_closure(ps);
     return true;
@@ -18800,11 +20003,16 @@ static bool wave_reception_close_epoch(RayPipelineState& ps)
         ps.reception_close_requested.store(true, std::memory_order_release);
         return false;
     }
+    std::vector<JoinClassStage> stage;
+    std::vector<WaveArena*> joined;
     for (size_t id = 0; id < ps.arenas.size(); ++id) {
         WaveArena& arena = ps.arenas[id];
-        if (arena.reception_policy == 1 && !arena.reception_pending.empty())
-            wave_reception_close_arena(ps, arena);
+        if (arena.reception_policy != 1 || arena.reception_pending.empty()) continue;
+        const bool joins = wave_arena_joined(arena);
+        wave_reception_close_arena(ps, arena, joins ? &stage : nullptr);
+        if (joins) joined.push_back(&arena);
     }
+    if (!joined.empty()) wave_reception_close_joins(ps, stage, joined);
     for (auto* claim : claimed) claim->store(0u, std::memory_order_release);
     return true;
 }
@@ -18882,13 +20090,39 @@ static void pipeline_intersector(RayPipelineState& ps)
              * numerical propagation describe the same physical distance. */
             int wave_id = -1;
             double t_wave = 1e18;
+            int open_id = -1;
+            double t_open = 1e18;
             for (int ai = 0; ai < (int)ps.arenas.size(); ++ai) {
                 const WaveArena& arena = ps.arenas[static_cast<size_t>(ai)];
                 double candidate = 0.0;
+                if (arena.join_opening) {
+                    /* A join's opening holds a ray only where it crosses the open
+                     * part of the obstacle: a ray onto a blade meets the blade. */
+                    if (wave_arena_entry_distance(
+                            arena, pos0, dir, std::min(t_open, t_hit), candidate)) {
+                        const V3d at = wave_arena_to_local(arena, pos0 + candidate * dir);
+                        if (wave_arena_open_distance(arena, at.x(), at.y()) > 0.0) {
+                            t_open = candidate;
+                            open_id = ai;
+                        }
+                    }
+                    continue;
+                }
                 if (wave_arena_entry_distance(
                         arena, pos0, dir, std::min(t_wave, t_hit), candidate)) {
                     t_wave = candidate;
                     wave_id = ai;
+                }
+            }
+            /* A patch keeps the rays it holds: the opening yields to any arena the
+             * ray enters within the opening's own slab. */
+            if (open_id >= 0) {
+                const WaveArena& opening = ps.arenas[static_cast<size_t>(open_id)];
+                const double dz = std::abs(dir.dot(opening.axis_z));
+                const double slab = dz > 1.0e-12 ? 2.0 * opening.half_depth / dz : 1e18;
+                if (wave_id < 0 || t_wave > t_open + slab) {
+                    wave_id = open_id;
+                    t_wave = t_open;
                 }
             }
 
@@ -19138,7 +20372,7 @@ static void pipeline_intersector(RayPipelineState& ps)
             hit_batch.push_back(std::move(hr));
         }
 
-        ps.Q_out.push_many(out_batch);
+        ps.Q_out.push_many_bounded(out_batch, ps.cfg.caller_queue_bound);
         ps.Q_wave.push_many(wave_batch);
         ps.Q_hit.push_many(hit_batch);
         for (int i = 0; i < finish_count; ++i)
@@ -20060,7 +21294,7 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
 
         ps.push_bdpt_pdf_many(bdpt_pdf_batch);
         ps.push_bdpt_spectral_many(bdpt_spectral_batch);
-        ps.Q_out.push_many(out_batch);
+        ps.Q_out.push_many_bounded(out_batch, ps.cfg.caller_queue_bound);
         ps.Q_intent.push_many_priority(
             child_batch,
             [](const RayIntent& ri) { return ri.priority; },
@@ -20145,6 +21379,14 @@ static int pipeline_wave_solver_process_one_batch(RayPipelineState& ps,
                         handled[static_cast<size_t>(j)] = 1u;
                 }
                 if (handled[static_cast<size_t>(wi_index)]) continue;
+            }
+            if (arena.join_opening) {
+                /* An opening is never marched: a ray it could not pool finishes,
+                 * counted. */
+                ++arena.reception_ledger.join_opening_refused;
+                handled[static_cast<size_t>(wi_index)] = 1u;
+                pipeline_finish_ray(ps, wi.ray.color_flag);
+                continue;
             }
             {
                 if (wi.ray.spectral_resolved && wi.ray.spectral_frequency_hz > 0.0) {
@@ -20557,6 +21799,7 @@ RayPipelineState* ray_pipeline_create(
     const bool defer_cpu = ps->cfg.use_gpu_compute && ps->cfg.gpu_all_stages;
 
     auto spawn_cpu_stages = [&]() {
+        ps->cpu_intersectors.store(n_t1, std::memory_order_release);
         for (int i = 0; i < n_t1; ++i)
             ps->workers.emplace_back([ps](){ pipeline_intersector(*ps); });
         ps->workers.emplace_back([ps](){ pipeline_refiner(*ps); });

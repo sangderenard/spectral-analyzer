@@ -15772,13 +15772,67 @@ public:
 
 /* ── Wave arena helpers ──────────────────────────────────────────────────────────────── */
 
+/* The arena's declared boundary condition, carried as a trailer at the END of
+ * its payload so the APTR / WAVE prefixes keep their layouts:
+ *   [..., kind, thickness_m, min_cells, attenuation_db, design_angle_rad,
+ *    profile_power, L, wall_n_real[L], wall_n_imag[L], record_length, BNDY]
+ * record_length counts every value of the record, itself and the magic
+ * included (9 + 2L). Kinds are wave_t4::BoundaryKind. Returns the payload
+ * byte count without the trailer (the whole payload when there is none). */
+struct WaveBoundaryContract {
+    bool declared = false;
+    wave_t4::BoundaryKind kind = wave_t4::BoundaryKind::GradedAbsorber;
+    double thickness_m = 0.0;   /* 0: the default, 20 vacuum wavelengths */
+    int min_cells = 12;
+    double attenuation_db = 60.0;
+    double design_angle_rad = 1.0471975511965976;   /* 60 deg */
+    int profile_power = 2;
+    int lanes = 0;
+    std::array<double, 32> wall_n_real{};
+    std::array<double, 32> wall_n_imag{};
+};
+
+static int wave_boundary_trailer(const RtScaleContext& ctx, WaveBoundaryContract* out)
+{
+    constexpr double boundary_magic = 1112425561.0; /* "BNDY" */
+    const int count = ctx.payload
+        ? ctx.payload_size_bytes / static_cast<int>(sizeof(double)) : 0;
+    if (count < 9) return ctx.payload_size_bytes;
+    const double* p = static_cast<const double*>(ctx.payload);
+    if (p[count - 1] != boundary_magic) return ctx.payload_size_bytes;
+    const int length = static_cast<int>(p[count - 2]);
+    if (length < 9 || length > count) return ctx.payload_size_bytes;
+    const double* r = p + (count - length);
+    const int lanes = static_cast<int>(r[6]);
+    const int kind = static_cast<int>(r[0]);
+    if (lanes < 0 || lanes > 32 || length != 9 + 2*lanes
+        || kind < 0 || kind > static_cast<int>(wave_t4::BoundaryKind::MaterialWall))
+        return ctx.payload_size_bytes;
+    out->declared = true;
+    out->kind = static_cast<wave_t4::BoundaryKind>(kind);
+    out->thickness_m = std::max(0.0, r[1]);
+    out->min_cells = std::max(1, static_cast<int>(r[2]));
+    out->attenuation_db = r[3];
+    out->design_angle_rad = r[4];
+    out->profile_power = std::max(0, static_cast<int>(r[5]));
+    out->lanes = lanes;
+    for (int b = 0; b < lanes; ++b) {
+        out->wall_n_real[static_cast<size_t>(b)] = r[7 + b];
+        out->wall_n_imag[static_cast<size_t>(b)] = r[7 + lanes + b];
+    }
+    return (count - length) * static_cast<int>(sizeof(double));
+}
+
 static bool wave_arena_build(
     WaveArena&               arena,
     int                      id,
-    const RtScaleContext&    ctx,
+    const RtScaleContext&    declared_ctx,
     const RayPipelineConfig& cfg,
     const RayTracerState&    st)
 {
+    WaveBoundaryContract boundary_contract;
+    RtScaleContext ctx = declared_ctx;
+    ctx.payload_size_bytes = wave_boundary_trailer(declared_ctx, &boundary_contract);
     arena.id     = id;
     arena.context_id = ctx.context_id;
     arena.center = V3d(ctx.center[0], ctx.center[1], ctx.center[2]);
@@ -15921,6 +15975,49 @@ static bool wave_arena_build(
         while (result < value) result <<= 1;
         return result;
     };
+    /* The declared boundary (BNDY trailer); with none declared, the contract's
+     * default `padded-absorbing`: a graded coating 20 vacuum wavelengths deep
+     * (at least 12 cells), sized to remove 60 dB of a 60 deg beam in one
+     * crossing. It lies in the padding, outside the authored window. */
+    {
+        arena.boundary.kind = boundary_contract.kind;
+        arena.boundary.profile_power = boundary_contract.profile_power;
+        arena.boundary.background_n_real = arena.n_real;
+        std::array<double, 32> vacuum{};
+        double longest = 0.0;
+        for (int b = 0; b < arena.n_bands; ++b) {
+            vacuum[static_cast<size_t>(b)] =
+                arena.wavelengths_m[b] * arena.n_real_by_lane[b];
+            longest = std::max(longest, vacuum[static_cast<size_t>(b)]);
+        }
+        if (boundary_contract.kind == wave_t4::BoundaryKind::GradedAbsorber) {
+            const double thickness = boundary_contract.thickness_m > 0.0
+                ? boundary_contract.thickness_m : 20.0 * longest;
+            if (!wave_t4::configure_graded_absorber(
+                    &arena.boundary, arena.n_bands, vacuum.data(), arena.dx,
+                    thickness, boundary_contract.min_cells,
+                    boundary_contract.attenuation_db,
+                    boundary_contract.design_angle_rad)) {
+                fprintf(stderr, "[T4] arena %d: invalid padded-absorbing contract\n", id);
+                fflush(stderr);
+                return false;
+            }
+        } else if (boundary_contract.kind == wave_t4::BoundaryKind::MaterialWall) {
+            if (boundary_contract.lanes != arena.n_bands
+                || !(boundary_contract.thickness_m > 0.0)) {
+                fprintf(stderr, "[T4] arena %d: material wall needs a thickness and "
+                                "n, kappa for each of its %d lanes\n", id, arena.n_bands);
+                fflush(stderr);
+                return false;
+            }
+            arena.boundary.absorber_cells = std::max(boundary_contract.min_cells,
+                static_cast<int>(std::ceil(boundary_contract.thickness_m / arena.dx - 1.0e-9)));
+            arena.boundary.wall_n_real = boundary_contract.wall_n_real;
+            arena.boundary.wall_n_imag = boundary_contract.wall_n_imag;
+        } else if (boundary_contract.kind == wave_t4::BoundaryKind::Periodic) {
+            arena.boundary.absorber_cells = 0;
+        }
+    }
     const int guard = std::max(
         arena.boundary.guard_cells, arena.boundary.absorber_cells);
     arena.fft_nx = next_power_of_two(arena.nx + 2 * guard);
@@ -16644,12 +16741,18 @@ static bool wave_arena_tick(WaveArena& arena)
             for (int lane0 = 0; lane0 < active;
                  lane0 += arena.n_bands) {
                 wave_t4::Progress field_progress{};
-                wave_t4::apply_absorbing_border(
+                std::array<double, 32> vacuum{};
+                for (int b = 0; b < arena.n_bands; ++b)
+                    vacuum[static_cast<size_t>(b)] =
+                        arena.wavelengths_m[lane0 + b] * arena.n_real_by_lane[b];
+                wave_t4::apply_boundary(
                     arena.n_bands, arena.fft_nx, arena.fft_ny,
-                    arena.boundary, step_fraction,
+                    arena.boundary, arena.dz, vacuum.data(), step_fraction,
                     re + static_cast<size_t>(lane0) * npix,
                     im + static_cast<size_t>(lane0) * npix,
                     &field_progress);
+                arena.progress.material_absorbed_power +=
+                    field_progress.material_absorbed_power;
                 arena.progress.absorbed_power +=
                     field_progress.absorbed_power;
                 arena.progress.numerical_border_absorbed_power +=

@@ -12,11 +12,11 @@ The graph is never interpreted node-by-node in a ray shader hot loop.
 """
 from __future__ import annotations
 
+import dataclasses
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Mapping, Sequence
-
-import math
 
 import numpy as np
 
@@ -71,6 +71,79 @@ class WaveBoundaryStyle(str, Enum):
     OPEN_MODAL = "open-modal"
     REFLECTIVE = "reflective"
     PERIODIC = "periodic"
+    MATERIAL_WALL = "material-wall"
+
+
+# The boundary styles the native T4 arena implements, as wave_t4::BoundaryKind
+# values (csrc/include/wave_t4.h). Declared styles without a native kind are
+# refused at install, never substituted.
+NATIVE_WAVE_BOUNDARY_KIND: dict[WaveBoundaryStyle, int] = {
+    WaveBoundaryStyle.PERIODIC: 0,
+    WaveBoundaryStyle.PADDED_ABSORBING: 2,
+    WaveBoundaryStyle.MATERIAL_WALL: 3,
+}
+WAVE_BOUNDARY_TRAILER_MAGIC = 1_112_425_561.0  # 0x424E4459, "BNDY"
+
+
+@dataclass(frozen=True)
+class WaveBoundaryContract:
+    """The physical terms of a T4 window boundary (2026-12-04).
+
+    ``padded-absorbing``: a graded black coating in the padding, extinction
+    kappa(u) = kappa_max u^profile_power, Beer-Lambert per metre.  It is at least
+    ``thickness_m`` deep (0: 20 vacuum wavelengths of the longest lane) and
+    ``min_cells`` cells, and kappa_max removes ``attenuation_db`` of a beam
+    crossing it once at ``design_angle_rad``.  Steeper beams are absorbed less.
+    ``material-wall``: a real material ``thickness_m`` deep with complex index
+    ``wall_n_real + i wall_n_imag`` per lane, starting abruptly; T4 marches forward
+    only, so its Fresnel reflection is reported, not simulated.
+    """
+
+    thickness_m: float = 0.0
+    min_cells: int = 12
+    attenuation_db: float = 60.0
+    design_angle_rad: float = math.pi / 3.0
+    profile_power: int = 2
+    wall_n_real: tuple[float, ...] = ()
+    wall_n_imag: tuple[float, ...] = ()
+
+    def trailer(self, style: WaveBoundaryStyle, lane_count: int) -> tuple[float, ...]:
+        """The arena payload's BNDY trailer (ray_tracer.cpp wave_boundary_trailer)."""
+        kind = NATIVE_WAVE_BOUNDARY_KIND.get(style)
+        if kind is None:
+            raise RuntimeError(
+                f"native T4 does not implement the {style.value!r} boundary; "
+                "refusing a scientifically false substitution"
+            )
+        walls = style is WaveBoundaryStyle.MATERIAL_WALL
+        lanes = lane_count if walls else 0
+        record = (
+            float(kind), float(self.thickness_m), float(self.min_cells),
+            float(self.attenuation_db), float(self.design_angle_rad),
+            float(self.profile_power), float(lanes),
+            *(self.wall_n_real if walls else ()),
+            *(self.wall_n_imag if walls else ()),
+        )
+        return (*record, float(len(record) + 2), WAVE_BOUNDARY_TRAILER_MAGIC)
+
+    def validate(self, style: WaveBoundaryStyle, lane_count: int) -> None:
+        if not (math.isfinite(self.thickness_m) and self.thickness_m >= 0.0):
+            raise ValueError("boundary thickness_m must be finite and non-negative")
+        if int(self.min_cells) < 1 or int(self.profile_power) < 0:
+            raise ValueError("boundary min_cells must be >= 1 and profile_power >= 0")
+        if not (math.isfinite(self.attenuation_db) and self.attenuation_db > 0.0):
+            raise ValueError("boundary attenuation_db must be positive")
+        if not 0.0 < self.design_angle_rad < math.pi / 2.0:
+            raise ValueError("boundary design_angle_rad must lie in (0, pi/2)")
+        if style is WaveBoundaryStyle.MATERIAL_WALL:
+            n = np.asarray(self.wall_n_real, np.float64)
+            k = np.asarray(self.wall_n_imag, np.float64)
+            if (n.size != lane_count or k.size != lane_count
+                    or np.any(~np.isfinite(n)) or np.any(n <= 0.0)
+                    or np.any(~np.isfinite(k)) or np.any(k < 0.0)):
+                raise ValueError("a material wall needs n > 0 and kappa >= 0 for every lane")
+            if not self.thickness_m > 0.0:
+                raise ValueError("a material wall needs a thickness")
 
 
 @dataclass(frozen=True)
@@ -428,6 +501,7 @@ def wave_context_nodes(
     propagation: WavePropagationStyle = WavePropagationStyle.ANGULAR_SPECTRUM_FFT,
     boundary: WaveBoundaryStyle = WaveBoundaryStyle.PADDED_ABSORBING,
     periodic_explicit: bool = False,
+    boundary_contract: WaveBoundaryContract | None = None,
     center_m: Sequence[float] | None = None,
     axis: Sequence[float] = (0.0, 0.0, 1.0),
     radius_m: float | None = None,
@@ -445,6 +519,8 @@ def wave_context_nodes(
 
     if boundary is WaveBoundaryStyle.PERIODIC and not periodic_explicit:
         raise ValueError("periodic FFT boundaries must be explicitly authored")
+    contract = boundary_contract or WaveBoundaryContract()
+    contract.validate(boundary, lane_count)
     prefix = str(key)
     entry = OpticalNodeSpec(
         key=f"{prefix}.entry",
@@ -568,6 +644,7 @@ def wave_context_nodes(
         parameters={
             "propagation": propagation.value,
             "boundary": boundary.value,
+            "boundary_contract": dataclasses.asdict(contract),
             "state_layout": "solid-contiguous-state-block",
             "allocation": "cold-only",
             "medium_n_real": float(medium_n_real),
@@ -717,6 +794,15 @@ def install_optical_graph(
             payload = np.ascontiguousarray([
                 *payload, *descriptor["medium_n_imag_by_lane"],
             ], np.float64)
+        style = WaveBoundaryStyle(descriptor.get(
+            "boundary", WaveBoundaryStyle.PADDED_ABSORBING.value))
+        contract = WaveBoundaryContract(**{
+            key: tuple(value) if isinstance(value, list) else value
+            for key, value in dict(descriptor.get("boundary_contract", {})).items()
+        })
+        payload = np.ascontiguousarray(
+            [*payload, *contract.trailer(style, node.lane_count)], np.float64
+        )
         payloads.append(payload)
         context_id = int(add_context(
             pos=np.ascontiguousarray(center, np.float64),
@@ -1389,6 +1475,9 @@ def compile_compound_lens_graph(
             )
         if "boundary" in parameters:
             parameters["boundary"] = WaveBoundaryStyle(parameters["boundary"])
+        if isinstance(parameters.get("boundary_contract"), Mapping):
+            parameters["boundary_contract"] = WaveBoundaryContract(
+                **parameters["boundary_contract"])
         wave_nodes, wave_links = wave_context_nodes(
             str(region_key),
             lane_count,
@@ -1445,6 +1534,8 @@ __all__ = [
     "OpticalRepresentation",
     "WavePropagationStyle",
     "WaveBoundaryStyle",
+    "WaveBoundaryContract",
+    "NATIVE_WAVE_BOUNDARY_KIND",
     "OpticalNodeSpec",
     "OpticalLinkSpec",
     "OpticalTransportGraphSpec",

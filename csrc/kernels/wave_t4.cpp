@@ -645,6 +645,92 @@ bool absorb_exact(int nx,
     return measure_exact<B>(nx, ny, config, re, im, progress);
 }
 
+/* The physical boundary kinds (GradedAbsorber, MaterialWall): one complex
+ * factor per lane and depth, Beer-Lambert per metre of the step, so the
+ * result does not depend on how a march is divided into steps. Only border
+ * pixels are visited. */
+template <int B>
+bool boundary_exact(int nx,
+                    int ny,
+                    const BoundaryConfig& config,
+                    double dz,
+                    const double* vacuum_wavelengths_m,
+                    float* re,
+                    float* im,
+                    Progress* progress) noexcept
+{
+    if (!re || !im || !progress || !vacuum_wavelengths_m || nx <= 0 || ny <= 0)
+        return false;
+    const int edge = std::max(0, std::min(config.absorber_cells,
+                                          std::min(nx, ny) / 2));
+    const double length = std::abs(dz);
+    if (edge == 0 || !(length > 0.0))
+        return measure_exact<B>(nx, ny, config, re, im, progress);
+    const bool wall = config.kind == BoundaryKind::MaterialWall;
+    constexpr double two_pi = 6.283185307179586476925286766559;
+    thread_local std::vector<std::complex<float>> factor;
+    thread_local std::vector<float> keep;
+    try {
+        factor.resize(static_cast<std::size_t>(B) * edge);
+        keep.resize(static_cast<std::size_t>(B) * edge);
+    } catch (...) {
+        return false;
+    }
+    for (int b = 0; b < B; ++b) {
+        const double lam = vacuum_wavelengths_m[b];
+        for (int depth = 0; depth < edge; ++depth) {
+            const std::size_t k = static_cast<std::size_t>(b) * edge + depth;
+            if (!(lam > 0.0)) { factor[k] = {1.0f, 0.0f}; keep[k] = 1.0f; continue; }
+            double kappa = 0.0, phase = 0.0;
+            if (wall) {
+                kappa = std::max(0.0, config.wall_n_imag[static_cast<std::size_t>(b)]);
+                phase = two_pi * (config.wall_n_real[static_cast<std::size_t>(b)]
+                                  - config.background_n_real) * length / lam;
+            } else {
+                const double u = static_cast<double>(edge - depth) / edge;
+                kappa = std::max(0.0, config.extinction_max[static_cast<std::size_t>(b)])
+                      * std::pow(u, std::max(0, config.profile_power));
+            }
+            const double amplitude = std::exp(-two_pi * kappa * length / lam);
+            factor[k] = std::complex<float>(std::polar(amplitude, phase));
+            keep[k] = static_cast<float>(amplitude * amplitude);
+        }
+    }
+    const std::size_t plane = static_cast<std::size_t>(nx) * ny;
+    double removed = 0.0;
+    auto apply = [&](int x, int y, int depth) {
+        for (int b = 0; b < B; ++b) {
+            const std::size_t k = static_cast<std::size_t>(b) * edge + depth;
+            const std::size_t i = static_cast<std::size_t>(b) * plane
+                                + static_cast<std::size_t>(y) * nx + x;
+            const std::complex<float> v(re[i], im[i]);
+            removed += static_cast<double>(std::norm(v)) * (1.0 - keep[k]);
+            const std::complex<float> w = v * factor[k];
+            re[i] = w.real();
+            im[i] = w.imag();
+        }
+    };
+    for (int y = 0; y < ny; ++y) {
+        const int dy = std::min(y, ny - 1 - y);
+        if (dy < edge) {
+            for (int x = 0; x < nx; ++x)
+                apply(x, y, std::min(dy, std::min(x, nx - 1 - x)));
+        } else {
+            for (int x = 0; x < edge; ++x) {
+                apply(x, y, x);
+                apply(nx - 1 - x, y, x);
+            }
+        }
+    }
+    progress->absorbed_power += removed;
+    if (wall)
+        progress->material_absorbed_power += removed;
+    else
+        progress->numerical_border_absorbed_power += removed;
+    ++progress->completed_steps;
+    return measure_exact<B>(nx, ny, config, re, im, progress);
+}
+
 /* Per-pixel aperture test with everything that is constant across an entire
  * aperture_material_exact() call precomputed once. IrisPolygon in particular
  * was calling cos/sin ~4 times per edge inside aperture_open() for *every
@@ -899,6 +985,81 @@ bool apply_absorbing_border(int bands,
         case 32: return absorb_exact<32>(nx, ny, config, step_fraction, re, im, progress);
         default: return false;
     }
+}
+
+bool apply_boundary(int bands,
+                    int nx,
+                    int ny,
+                    const BoundaryConfig& config,
+                    double dz,
+                    const double* vacuum_wavelengths_m,
+                    float step_fraction,
+                    float* re,
+                    float* im,
+                    Progress* progress) noexcept
+{
+    switch (config.kind) {
+    case BoundaryKind::Periodic:
+        return measure(bands, nx, ny, config, re, im, progress);
+    case BoundaryKind::NumericalSponge:
+        return apply_absorbing_border(
+            bands, nx, ny, config, step_fraction, re, im, progress);
+    case BoundaryKind::GradedAbsorber:
+    case BoundaryKind::MaterialWall:
+        switch (bands) {
+        case 1:  return boundary_exact<1>(nx, ny, config, dz, vacuum_wavelengths_m, re, im, progress);
+        case 3:  return boundary_exact<3>(nx, ny, config, dz, vacuum_wavelengths_m, re, im, progress);
+        case 4:  return boundary_exact<4>(nx, ny, config, dz, vacuum_wavelengths_m, re, im, progress);
+        case 8:  return boundary_exact<8>(nx, ny, config, dz, vacuum_wavelengths_m, re, im, progress);
+        case 16: return boundary_exact<16>(nx, ny, config, dz, vacuum_wavelengths_m, re, im, progress);
+        case 32: return boundary_exact<32>(nx, ny, config, dz, vacuum_wavelengths_m, re, im, progress);
+        default: return false;
+        }
+    }
+    return false;
+}
+
+bool configure_graded_absorber(BoundaryConfig* config,
+                               int bands,
+                               const double* vacuum_wavelengths_m,
+                               double dx,
+                               double thickness_m,
+                               int min_cells,
+                               double attenuation_db,
+                               double design_angle_rad) noexcept
+{
+    constexpr double half_pi = 1.5707963267948966192313216916398;
+    constexpr double two_pi = 6.283185307179586476925286766559;
+    if (!config || !vacuum_wavelengths_m || bands < 1 || bands > 32
+        || !(dx > 0.0) || !(thickness_m >= 0.0) || min_cells < 1
+        || !(attenuation_db > 0.0)
+        || !(design_angle_rad > 0.0 && design_angle_rad < half_pi))
+        return false;
+    const double cells_needed = std::ceil(thickness_m / dx - 1.0e-9);
+    if (!(cells_needed < 1.0e6)) return false;
+    const int cells = std::max(min_cells, static_cast<int>(cells_needed));
+    config->kind = BoundaryKind::GradedAbsorber;
+    config->absorber_cells = cells;
+    /* A beam at angle theta crosses the coating's depth w over an axial
+     * length w / tan(theta); the ramp kappa_max u^p averages kappa_max/(p+1)
+     * over it. Power falls by exp(-2 k0 kappa_max L / (p+1)) in one crossing. */
+    const double axial = cells * dx / std::tan(design_angle_rad);
+    const double nepers = attenuation_db * std::log(10.0) / 10.0;
+    const int p = std::max(0, config->profile_power);
+    config->extinction_max.fill(0.0);
+    for (int b = 0; b < bands; ++b) {
+        const double lam = vacuum_wavelengths_m[b];
+        if (!(lam > 0.0)) continue;
+        config->extinction_max[static_cast<std::size_t>(b)] =
+            nepers * (p + 1) / (2.0 * (two_pi / lam) * axial);
+    }
+    return true;
+}
+
+double wall_fresnel_reflectance(double n1, double n2, double k2) noexcept
+{
+    const std::complex<double> wall(n2, k2);
+    return std::norm((n1 - wall) / (n1 + wall));
 }
 
 bool measure(int bands,

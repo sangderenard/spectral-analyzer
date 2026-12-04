@@ -5169,6 +5169,88 @@ struct PyRayTracer
         return result;
     }
 
+    /* The declared boundary condition (wave_t4::BoundaryKind) after one step
+     * of dz metres: the same operator a wave arena applies. */
+    py::dict t4_apply_boundary(
+        int n_bands,
+        int w,
+        int h,
+        int kind,
+        double dx,
+        double dz,
+        py::array_t<double, py::array::c_style> vacuum_wavelengths_arr,
+        py::array_t<float, py::array::c_style> re_arr,
+        py::array_t<float, py::array::c_style> im_arr,
+        double thickness_m,
+        int min_cells,
+        double attenuation_db,
+        double design_angle_rad,
+        int profile_power,
+        py::object wall_n_real,
+        py::object wall_n_imag,
+        double background_n_real,
+        int absorber_cells,
+        float absorber_strength,
+        float step_fraction)
+    {
+        auto re = re_arr.request();
+        auto im = im_arr.request();
+        auto lam = vacuum_wavelengths_arr.request();
+        const py::ssize_t expected =
+            static_cast<py::ssize_t>(n_bands) * w * h;
+        if (re.size != expected || im.size != expected || lam.size != n_bands
+            || n_bands < 1 || n_bands > 32
+            || kind < 0 || kind > static_cast<int>(wave_t4::BoundaryKind::MaterialWall))
+            throw std::invalid_argument("T4 boundary dimensions or kind are invalid");
+        const double* wavelengths = static_cast<const double*>(lam.ptr);
+        wave_t4::BoundaryConfig boundary;
+        boundary.guard_cells = 0;
+        boundary.kind = static_cast<wave_t4::BoundaryKind>(kind);
+        boundary.absorber_cells = absorber_cells;
+        boundary.absorber_strength = absorber_strength;
+        boundary.profile_power = profile_power;
+        boundary.background_n_real = background_n_real;
+        py::list wall_reflectance;
+        if (boundary.kind == wave_t4::BoundaryKind::GradedAbsorber) {
+            if (!wave_t4::configure_graded_absorber(
+                    &boundary, n_bands, wavelengths, dx, thickness_m, min_cells,
+                    attenuation_db, design_angle_rad))
+                throw std::invalid_argument("T4 graded absorber contract is invalid");
+        } else if (boundary.kind == wave_t4::BoundaryKind::MaterialWall) {
+            auto nr = py::array_t<double, py::array::c_style | py::array::forcecast>(wall_n_real);
+            auto ni = py::array_t<double, py::array::c_style | py::array::forcecast>(wall_n_imag);
+            if (nr.size() != n_bands || ni.size() != n_bands || absorber_cells < 1)
+                throw std::invalid_argument(
+                    "T4 material wall needs n and kappa for every lane and a width");
+            for (int b = 0; b < n_bands; ++b) {
+                boundary.wall_n_real[static_cast<size_t>(b)] = nr.data()[b];
+                boundary.wall_n_imag[static_cast<size_t>(b)] = ni.data()[b];
+                wall_reflectance.append(wave_t4::wall_fresnel_reflectance(
+                    background_n_real, nr.data()[b], ni.data()[b]));
+            }
+        }
+        wave_t4::Progress progress{};
+        if (!wave_t4::apply_boundary(
+                n_bands, w, h, boundary, dz, wavelengths, step_fraction,
+                static_cast<float*>(re.ptr), static_cast<float*>(im.ptr),
+                &progress))
+            throw std::runtime_error("T4 boundary rejected input");
+        py::list extinction;
+        for (int b = 0; b < n_bands; ++b)
+            extinction.append(boundary.extinction_max[static_cast<size_t>(b)]);
+        py::dict result;
+        result["kind"] = kind;
+        result["field_power"] = progress.field_power;
+        result["border_power"] = progress.border_power;
+        result["absorbed_power"] = progress.absorbed_power;
+        result["border_absorbed_power"] = progress.numerical_border_absorbed_power;
+        result["material_absorbed_power"] = progress.material_absorbed_power;
+        result["absorber_cells"] = boundary.absorber_cells;
+        result["extinction_max"] = extinction;
+        result["wall_normal_reflectance"] = wall_reflectance;
+        return result;
+    }
+
     /* ── Stateful scheduler ─────────────────────────────────────────────── */
 
     void spawn(
@@ -8058,6 +8140,39 @@ Apply the production T4 open-boundary absorber and return power telemetry.
 This exposes the same exact-lane numerical exterior used after persistent
 wave-arena propagation steps. It is intended for calibration and preview
 clients that call the production propagation kernel directly.
+)doc")
+        .def("t4_apply_boundary",
+             &PyRayTracer::t4_apply_boundary,
+             py::arg("n_bands"),
+             py::arg("w"),
+             py::arg("h"),
+             py::arg("kind"),
+             py::arg("dx"),
+             py::arg("dz"),
+             py::arg("vacuum_wavelengths_m"),
+             py::arg("re"),
+             py::arg("im"),
+             py::kw_only(),
+             py::arg("thickness_m") = 0.0,
+             py::arg("min_cells") = 12,
+             py::arg("attenuation_db") = 60.0,
+             py::arg("design_angle_rad") = 1.0471975511965976,
+             py::arg("profile_power") = 2,
+             py::arg("wall_n_real") = py::none(),
+             py::arg("wall_n_imag") = py::none(),
+             py::arg("background_n_real") = 1.0,
+             py::arg("absorber_cells") = 12,
+             py::arg("absorber_strength") = 8.0f,
+             py::arg("step_fraction") = 1.0f,
+             R"doc(
+Apply one declared T4 boundary condition (wave_t4::BoundaryKind) after a step
+of dz metres, the operator a wave arena applies, and return its ledger.
+
+kind: 0 periodic, 1 numerical sponge (unitless, legacy), 2 padded-absorbing
+graded coating (Beer-Lambert per metre, sized from thickness_m / min_cells,
+attenuation_db and design_angle_rad), 3 material wall (wall_n_real and
+wall_n_imag per lane over absorber_cells; its normal-incidence Fresnel
+reflectance is returned, not simulated: T4 marches forward only).
 )doc")
         .def("spawn", &PyRayTracer::spawn,
              py::arg("src_pos"),

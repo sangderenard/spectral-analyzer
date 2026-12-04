@@ -104,6 +104,24 @@ periodic physical boundaries. The default border is `padded-absorbing`:
 Periodic borders require explicit authoring. Raw FFT wraparound is never an
 implicit fallback.
 
+The boundary is a contract (`WaveBoundaryStyle` + `WaveBoundaryContract`,
+2026-12-04), carried to the native arena as the payload's `BNDY` trailer and
+applied after every step by `wave_t4::apply_boundary`, in physical units:
+
+| style | native kind | what lies beyond the window |
+|---|---|---|
+| `padded-absorbing` (default) | `GradedAbsorber` | open space, as a graded black coating in the padding: extinction kappa_max u^p, Beer-Lambert per metre. Default 20 vacuum wavelengths deep (at least 12 cells), p = 2, kappa_max removing 60 dB of a 60 deg beam in one crossing |
+| `material-wall` | `MaterialWall` | a real material (n + i kappa per lane, e.g. a data-sheet glass) `thickness_m` deep; its normal-incidence Fresnel reflectance is reported, not simulated (T4 marches forward only) |
+| `periodic` | `Periodic` | the window tiles the plane |
+| `open-modal`, `reflective` | none | refused at install, never substituted |
+
+The depth in wavelengths, not the strength, sets a graded coating's
+reflection: at 550 nm a 60 deg beam leaves -29 dB behind a 12-cell (5 lambda)
+quadratic ramp at any strength and -77 dB behind 44 cells (20 lambda). Beams
+steeper than the design angle are absorbed less. The original unitless sponge
+(`exp(-8 step_fraction u^4)`, -1.6 dB) remains only as the `NumericalSponge`
+kind of the legacy `t4_apply_absorbing_border` entry.
+
 Sharp material interfaces, physical blades, and baffles are boundary
 operators/geometry. Split-step material phase is reserved for genuinely smooth
 inhomogeneous spans.

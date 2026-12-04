@@ -758,40 +758,69 @@ def propagate_line(line, dx, dz, wavelengths_m, *, tr=None):
 
 def boundary(lam=550e-9, angles_deg=(30.0, 45.0, 60.0), n=256, dx=0.25e-6, w0=3e-6, dz=1e-6):
     """Open boundary (battery U3): a Gaussian beam tilted by an angle marches, one arena step at a
-    time, out through the side of the window, with the production absorber (12 cells, strength 8,
-    step fraction 1 / steps, as a wave arena applies it after each step).  In an open world the
-    beam is gone; in T4's periodic window whatever the absorber leaves re-enters from the other
-    side.  The remaining power is the reflection, gated at -60 dB.  CONTROL: absorber off must
-    read worse than -20 dB."""
+    time, out through the side of the window, with the declared boundary applied after each step
+    exactly as a wave arena applies it (``t4_apply_boundary``, wave_t4::BoundaryKind).  In an open
+    world the beam is gone; in T4's periodic window whatever the boundary leaves re-enters from the
+    other side.  The remaining power is the reflection.
+
+    Gated: ``padded-absorbing``, the contract default since 2026-12-04, a graded black coating in
+    physical units (extinction kappa_max u^2, Beer-Lambert per metre) 20 wavelengths deep, sized
+    to remove 60 dB of a 60 deg beam in one crossing; gate -60 dB (owner, 2026-12-04: 20 dB
+    under the best real beam trap, Thorlabs BT610 at 9e-5).  CONTROL: ``periodic`` (no boundary)
+    must read worse than -20 dB.  INFO: the legacy unitless sponge (exp(-8 u^4 / steps), the old
+    production border, -1.6 dB), and a SCHOTT NG1 wall of the same depth with its data-sheet
+    n and kappa (Beer-Lambert alpha 111 /cm: a real filter glass needs ~1.25 mm for 60 dB); its
+    Fresnel reflectance, which T4 cannot march backwards, is written to the ledger."""
+    import datasheet_materials as sheets
     k = 2 * math.pi / lam
     x, y = grid(n, dx)
+    lam_nm = lam * 1e9
+    wall_n = float(sheets.refractive_index("schott_ng1", lam_nm))
+    wall_k = float(sheets.extinction("schott_ng1", lam_nm))
+    thickness = 20 * lam
+    kinds = (("padded-absorbing", 2), ("numerical-sponge", 1), ("material-wall NG1", 3), ("periodic", 0))
     rows = []
-    for absorber in (True, False):
+    for label, kind in kinds:
         for theta in angles_deg:
             kx = round(k * math.sin(math.radians(theta)) * n * dx / (2 * math.pi)) * 2 * math.pi / (n * dx)
             u = (np.exp(-(x * x + y * y) / w0 ** 2) * np.exp(1j * kx * x)).astype(np.complex128)
             p0 = float((np.abs(u) ** 2).sum())
             travel = (n * dx / 2 + 3 * w0) / math.tan(math.asin(kx / k))
             steps = int(math.ceil(1.5 * travel / dz))
-            tr = tracer([lam]); absorbed = 0.0
+            tr = tracer([lam]); absorbed = 0.0; info = {}
             for _ in range(steps):
                 u = propagate(u, dx, dz, [lam], tr=tr)[0]
                 re = np.ascontiguousarray(u.real, np.float32)[None].copy()
                 im = np.ascontiguousarray(u.imag, np.float32)[None].copy()
-                if absorber:
-                    tr.t4_apply_absorbing_border(1, n, n, 12, 8.0, 1.0 / steps, re, im)
+                info = tr.t4_apply_boundary(
+                    1, n, n, kind, dx, dz, np.asarray([lam]), re, im,
+                    thickness_m=thickness, min_cells=12, attenuation_db=60.0,
+                    design_angle_rad=math.pi / 3, profile_power=2,
+                    wall_n_real=[wall_n], wall_n_imag=[wall_k],
+                    absorber_cells=int(math.ceil(thickness / dx - 1e-9)) if kind == 3 else 12,
+                    absorber_strength=8.0, step_fraction=1.0 / steps)
+                absorbed += info["absorbed_power"] / p0
                 u = re[0].astype(np.float64) + 1j * im[0].astype(np.float64)
             left = float((np.abs(u) ** 2).sum()) / p0
             db = 10 * math.log10(max(left, 1e-30))
-            g = {"n": n, "dx_m": dx, "window_m": n * dx, "wavelength_m": lam, "steps": steps, "dz_m": dz}
-            if absorber:
-                LEDGER.setdefault("boundary", {})[f"{theta:g} deg"] = {"in": 1.0, "left_in_window": left,
-                                                                      "removed_by_border": 1.0 - left}
-                rows.append(_upper(f"beam at {theta:g} deg through the side: power left in the window (dB)",
-                                   db, -60.0, grid=g))
+            g = {"n": n, "dx_m": dx, "window_m": n * dx, "wavelength_m": lam, "steps": steps, "dz_m": dz,
+                 "boundary": label, "boundary_cells": info.get("absorber_cells")}
+            entry = {"in": 1.0, "left_in_window": left, "removed_by_boundary": absorbed,
+                     "cells": info.get("absorber_cells")}
+            if kind == 2:
+                entry["extinction_max"] = info["extinction_max"][0]
+            if kind == 3:
+                entry.update(wall_n=wall_n, wall_kappa=wall_k,
+                             fresnel_normal_reflectance_not_simulated=info["wall_normal_reflectance"][0])
+            LEDGER.setdefault("boundary", {}).setdefault(label, {})[f"{theta:g} deg"] = entry
+            row = _upper(f"{label}: beam at {theta:g} deg through the side, power left in the window (dB)",
+                         db, -60.0 if kind != 0 else -20.0, grid=g)
+            if kind == 2:
+                rows.append(row)
+            elif kind == 0:
+                rows.append(_control(f"no boundary (periodic) at {theta:g} deg must read worse than -20 dB", row))
             else:
-                rows.append(_control(f"absorber off at {theta:g} deg must read worse than -20 dB",
-                                     _upper(f"absorber off, {theta:g} deg (dB)", db, -20.0, grid=g)))
+                rows.append(_info(row))
     return rows
 
 

@@ -97,11 +97,66 @@ struct SpectralLane {
     unsigned int active = 0;
 };
 
+/* The window's boundary condition, declared by contract (2026-12-04, owner:
+ * "a robust system of boundary conditions should be available by contract").
+ * Each kind is a physical statement about what lies beyond the window, in
+ * physical units, except NumericalSponge, the original unitless sponge kept
+ * only for its old callers. Values match the Python WaveBoundaryStyle and the
+ * arena payload's BNDY trailer. */
+enum class BoundaryKind : int {
+    /* Raw FFT wrap: the window tiles the plane. Explicitly authored only. */
+    Periodic = 0,
+    /* exp(-strength * step_fraction * u^4): no length and no wavelength, so
+     * its absorption depends on how many steps a caller takes. */
+    NumericalSponge = 1,
+    /* padded-absorbing: open space beyond the window, modelled as a graded
+     * black coating. Extinction kappa(u) = kappa_max * u^profile_power over
+     * absorber_cells, Beer-Lambert per metre: each step multiplies the field
+     * by exp(-2 pi kappa |dz| / lambda_vacuum), whatever the step count. */
+    GradedAbsorber = 2,
+    /* material-wall: a real material (complex index n + i kappa by lane)
+     * fills absorber_cells, starting abruptly. Phase relative to the window's
+     * medium and Beer-Lambert extinction per metre. T4 marches forward only,
+     * so the wall's Fresnel reflection is not simulated; its normal-incidence
+     * reflectance is reported with the wall for the ledger. */
+    MaterialWall = 3,
+};
+
 struct BoundaryConfig {
     int guard_cells = 16;
     int absorber_cells = 12;
     float absorber_strength = 8.0f;
+    BoundaryKind kind = BoundaryKind::NumericalSponge;
+    int profile_power = 2;
+    /* GradedAbsorber: kappa at the outermost cell, by lane. */
+    std::array<double, 32> extinction_max{};
+    /* MaterialWall: the wall's complex index by lane, and the window medium's
+     * real index the wall's phase is taken against. */
+    std::array<double, 32> wall_n_real{};
+    std::array<double, 32> wall_n_imag{};
+    double background_n_real = 1.0;
 };
+
+/* Size a GradedAbsorber from its physical contract: a coating at least
+ * thickness_m deep (and never fewer than min_cells cells), whose extinction
+ * removes attenuation_db of the power of a beam crossing it once at
+ * design_angle_rad from the axis, per lane of vacuum wavelength. Returns false
+ * for invalid input. 2026-12-04 measurement (n = 256, dx = 0.25 um, 550 nm):
+ * a quadratic ramp 12 cells (5 lambda) deep reflects -29 dB of a 60 deg beam at
+ * any strength, 48 cells (22 lambda) -80 dB: the depth in wavelengths, not
+ * the strength, sets the reflection. */
+bool configure_graded_absorber(BoundaryConfig* config,
+                               int bands,
+                               const double* vacuum_wavelengths_m,
+                               double dx,
+                               double thickness_m,
+                               int min_cells,
+                               double attenuation_db,
+                               double design_angle_rad) noexcept;
+
+/* Normal-incidence Fresnel power reflectance of a wall n2 + i k2 seen from a
+ * medium of real index n1. */
+double wall_fresnel_reflectance(double n1, double n2, double k2) noexcept;
 
 struct Progress {
     unsigned long long generation = 0;
@@ -169,6 +224,22 @@ bool apply_absorbing_border(int bands,
                             float* re,
                             float* im,
                             Progress* progress) noexcept;
+
+/** Apply the declared boundary condition after one step of |dz| metres.
+ * vacuum_wavelengths_m is per lane (<= 0 marks an inactive lane).
+ * step_fraction is read by NumericalSponge only. Removed power goes to
+ * progress->absorbed_power, and to numerical_border_absorbed_power
+ * (sponge, graded absorber) or material_absorbed_power (material wall). */
+bool apply_boundary(int bands,
+                    int nx,
+                    int ny,
+                    const BoundaryConfig& config,
+                    double dz,
+                    const double* vacuum_wavelengths_m,
+                    float step_fraction,
+                    float* re,
+                    float* im,
+                    Progress* progress) noexcept;
 
 /** Measure field and border power without modifying the field. */
 bool measure(int bands,

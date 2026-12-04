@@ -85,7 +85,8 @@ direction's component along the edge normal; + = toward the blade):
 Exact: 0 (|F(k)| = |F(-k)| for the edge's real step). Every patch leans the same way, about
 2.5x more power toward the opening. This is systematic, not noise, and it is in S itself.
 S = E - G, and E is now known to be right where there is no edge, so the asymmetry is in how
-G's shadow relates to the blade that E saw. Candidates, in order:
+G's shadow relates to the blade that E saw. Candidates as first listed (the measurement
+below settles them: 1 in the form of two mask planes; not 2 as declared thickness; not 3):
 
 1. The shadow line of G at the exit plane is not where the blade's edge is in E (a shift
    between the blade plane and the exit plane, or the projection of the edge along the
@@ -97,6 +98,48 @@ G's shadow relates to the blade that E saw. Candidates, in order:
 The probe's own envelope fit (power per unit polar angle, 20-100 mrad) gives +0.09 (5) and
 +0.07 (6); the calibration's estimator gives +0.62. The estimators differ; both are positive
 where -1.97 is expected.
+
+#### Cause found: E's edge is 0.15 um inside G's shadow line (two mask planes)
+
+E at the exit plane (`wave_arena_field_snapshot`), |E|^2 binned by distance d from the
+blade line (+ into the blade); for a straight edge the exact intensity on the shadow
+boundary is 1/4 of the incident, so that is E's edge. G's line is the native mask
+(`open_mask`, pixel centres open where d < 0), half open exactly at d = 0.
+
+| case | E's 1/4 line | spread over patches |
+|---|---|---|
+| 5 blades, as calibrated | -0.142 um | 0.002 um |
+| 6 blades, as calibrated | -0.162 um | 0.001 um |
+| 6 blades, thickness 0.2 um | -0.171 um | |
+| 6 blades, dx 0.25 um | -0.134 um | |
+| 6 blades, thickness 0.2 um, dx 0.25 um | -0.139 um | |
+| **6 blades, 0.2 um blade inside one slice (z = +0.5 um)** | **+0.008 um** | |
+
+The declared thickness does not move it: the march applies the blade at slice centres, and
+a blade straddling the slice boundary at z = 0 is cut at z = -0.5 and +0.5 um whatever its
+thickness. Two cuts 1 um apart narrow the opening: the second clips what the first
+diffracted into the shadow. A 1-D model of the same steps (exact angular spectrum,
+point-sampled mask) gives -0.13 um for two planes and 0.00 um for one at dx = 0.125 um.
+
+Rebuilding S = E - alpha G in Python from the snapshots (G = the open-iris E, which is the
+free incident field, times the mask; alpha by projection as in the kernel), the balance of
+|FFT S|^2 along the normal, 2-150 mrad, per patch median:
+
+| G's mask | 5 blades | 6 blades |
+|---|---|---|
+| native (binary, d < 0) | -0.50 | -0.49 |
+| area-weighted, d < 0 | -0.53 | -0.53 |
+| binary, d < -0.15 um (E's line) | -0.09 | -0.10 |
+| area-weighted, d < -0.15 um | +0.04 | +0.03 |
+| E alone (no split) | -0.03 | -0.02 |
+| G alone | -0.01 | -0.00 |
+| native mask, blade in one slice | | **+0.004** |
+
+So: the transmitted field E and the geometric field G are each two-sided; S is one-sided
+only because G's line is not E's edge. The pixel staircase (candidate 3) does not matter:
+the area-weighted mask at the same line changes nothing. G leaves as straight rays and
+does not interfere with S, so the sliver between the two lines, which in the field would
+cancel against G, is emitted as diffracted light toward the opening.
 
 ### 5. Known, not the cause here
 
@@ -122,9 +165,8 @@ not cover it.
 1. airy, poisson_spot and rs_on_axis at 2.5x samples: decides three INCONCLUSIVE rows.
 2. Done 2026-12-04: open patch (finding 3 refuted) and per-patch +/- balance (finding 4
    confirmed, -0.43/-0.45).
-3. Finding 4, candidate 1: at one patch, compare the blade edge's position in E (where |E|^2
-   falls to 1/4 of the incident intensity) with G's shadow line at the exit plane, along the
-   edge normal. A nonzero offset of order the step or the thickness names the cause.
-4. Candidates 2 and 3: the same balance with thickness 0, and with dx halved; the balance
-   should follow whichever is the cause.
+3. Done 2026-12-04: E's edge vs G's line (finding 4): -0.15 um, from the two mask planes;
+   one plane gives +0.008 um and a balance of +0.004.
+4. Owner's decision: whether the calibration's blade is a thin screen in one slice, or the
+   Keller split is made to hold for a blade cut at several planes. Then rerun painted_iris.
 5. point_phase after the chunked reducer.

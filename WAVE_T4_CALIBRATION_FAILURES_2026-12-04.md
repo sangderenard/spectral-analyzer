@@ -49,35 +49,54 @@ counting noise (9 spikes, then 5). The diffracted field now has its own budget
 it, the 6-blade spike count and both azimuth rows pass, and every remaining row has an
 error bar 5-10x smaller than its miss. What is left is systematic.
 
-### 3. Open, main suspect: S = E - G mixes two propagators
+### 3. Refuted: S = E - G does not carry a propagator floor
 
-The diffracted field is S = E - G. E is the marched field: the T4 stepper, its sampling, its
-absorbing coating. G is the incident field carried by the exact free angular-spectrum
-propagator and cut by the opening's shadow. Any difference between the stepper and the exact
-propagator lands in S everywhere in the window, not only at the edge. That difference has no
-preferred direction, so it adds a floor under the spikes.
+The suspicion was that E (the T4 stepper) and G (the exact angular-spectrum propagator, cut
+by the shadow) disagree everywhere in the window, so S = E - G would carry a white floor.
 
-Evidence: the envelope exponent is positive (+0.62 +- 0.06), and power per unit angle *rising*
-with angle is what a white floor does in 2-D (about +1). The between-spike floor is 8x the
-Fourier value (0.085 +- 0.007). Both survived the two fixes above, which removed sampling
-noise, not method error.
+Measured (open-patch probe, same patches, strips and rays as painted_iris, windows painted
+from an iris opened 100 um wider so no blade lies in any patch; exactly S = 0):
 
-To confirm: run the same patch with no blade (aperture fully open). Exactly, S = 0; the S
-power measured there is the floor. To fix, if confirmed: carry G with the same stepper as E
-(a second march of the incident field with the opening fully transmitting, then cut by the
-shadow), so that their difference is the edge alone. This uses the existing march and costs
-one more march per class.
+| case | diffracted / marched | diffracted power, 20-100 mrad |
+|---|---|---|
+| 5 blades, bladed | 3.1e-2 | 9.09 |
+| 5 blades, open | **1.2e-8** | 0 |
+| 6 blades, bladed | 3.1e-2 | 7.89 |
+| 6 blades, open | **5.8e-9** | 1.0e-9 |
 
-### 4. Open: each edge diffracts to one side only
+The stepper and the exact propagator agree to 1e-8 of the marched power. There is no method
+floor; the between-spike floor and the positive envelope come from the edge field itself.
+Carrying G with the stepper is not needed.
+
+### 4. Confirmed: each edge diffracts mostly to one side
 
 A straight edge diffracts along its normal in both senses, so an odd blade count shows 2N
 spikes. Five blades show 5, not 10. Six blades hide this, because opposite edges are
 parallel and each supplies one of the two senses.
 
-To confirm: per patch, histogram the exit directions' component along the edge normal and
-compare the power in + and -. Exact: equal (|F(k)| = |F(-k)| for the edge's real step). If
-one sense is missing, candidates in order: the exit-plane mask (which side of the shadow
-line S is sampled on), and directions drawn on one side of the bin grid.
+Measured (same probe, bladed patches, diffracted exits 2-150 mrad, split by the sign of the
+direction's component along the edge normal; + = toward the blade):
+
+| case | toward blade | toward opening | balance (+ - -)/(+ + -) | per-patch median [IQR] |
+|---|---|---|---|---|
+| 5 blades | 4.48 | 11.32 | -0.43 | -0.44 [-0.49, -0.38] |
+| 6 blades | 3.82 | 10.05 | -0.45 | -0.43 [-0.51, -0.40] |
+
+Exact: 0 (|F(k)| = |F(-k)| for the edge's real step). Every patch leans the same way, about
+2.5x more power toward the opening. This is systematic, not noise, and it is in S itself.
+S = E - G, and E is now known to be right where there is no edge, so the asymmetry is in how
+G's shadow relates to the blade that E saw. Candidates, in order:
+
+1. The shadow line of G at the exit plane is not where the blade's edge is in E (a shift
+   between the blade plane and the exit plane, or the projection of the edge along the
+   march): a shifted step leaves a one-signed sliver in S, which radiates to one side.
+2. The 2 um blade thickness: E sees a thick edge, G cuts at a single line.
+3. The binary pixel mask of the shadow (dx = 0.5 um): its staircase adds high-k content
+   whose sign follows the side the cut rounds to.
+
+The probe's own envelope fit (power per unit polar angle, 20-100 mrad) gives +0.09 (5) and
++0.07 (6); the calibration's estimator gives +0.62. The estimators differ; both are positive
+where -1.97 is expected.
 
 ### 5. Known, not the cause here
 
@@ -101,7 +120,11 @@ not cover it.
 ## Next measurements, cheapest first
 
 1. airy, poisson_spot and rs_on_axis at 2.5x samples: decides three INCONCLUSIVE rows.
-2. painted_iris with an open patch (no blade): measures the S floor (finding 3).
-3. painted_iris per-patch +/- histogram along the edge normal (finding 4).
-4. If 2 confirms: G marched with the T4 stepper, then rerun painted_iris.
+2. Done 2026-12-04: open patch (finding 3 refuted) and per-patch +/- balance (finding 4
+   confirmed, -0.43/-0.45).
+3. Finding 4, candidate 1: at one patch, compare the blade edge's position in E (where |E|^2
+   falls to 1/4 of the incident intensity) with G's shadow line at the exit plane, along the
+   edge normal. A nonzero offset of order the step or the thickness names the cause.
+4. Candidates 2 and 3: the same balance with thickness 0, and with dx halved; the balance
+   should follow whichever is the cause.
 5. point_phase after the chunked reducer.

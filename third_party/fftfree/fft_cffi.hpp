@@ -92,8 +92,8 @@ extern "C" {
     // Extended initializer (STFT-aware). Parameters:
     //  - window: analysis window size (W). If 0, defaults to plan N (no extra subwindowing).
     //  - hop: hop/stride in samples between windows. If 0, defaults to window.
-    //  - stft_mode: 0=disabled (legacy), 1=batched STFT helper enabled, 2=streaming mode (reserved)
-    FFT_CFFI_API void* fft_init_ex(size_t n, int threads, int lanes, int inverse, int kernel, int radix, const int* radix_pattern, size_t radix_pattern_len, int pad_mode, int window, int hop, int stft_mode);
+    // Note: Streaming mode is now always enabled.
+    FFT_CFFI_API void* fft_init_ex(size_t n, int threads, int lanes, int inverse, int kernel, int radix, const int* radix_pattern, size_t radix_pattern_len, int pad_mode, int window, int hop);
 
     // Full initializer (original signature, kept for ABI compatibility)
     FFT_CFFI_API void* fft_init_full(size_t n,
@@ -107,7 +107,6 @@ extern "C" {
                                      int pad_mode,
                                      int window,
                                      int hop,
-                                     int stft_mode,
                                      int transform,
                                      int reduce_magnitude,
                                      int store_polar,
@@ -118,8 +117,12 @@ extern "C" {
                                      int save_crash_logs,
                                      int silent_crash_reports);
 
-    // Full initializer v2 with window/OLA configuration appended (preferred)
-    FFT_CFFI_API void* fft_init_full_v2(size_t n,
+    // Full initializer with window/OLA configuration appended (preferred).
+    // v3 is the former v2 after 564448b removed its stft_mode argument (streaming
+    // is always on). The name changed so a caller built for the old argument list
+    // fails to find the symbol instead of passing every argument after hop one
+    // position late.
+    FFT_CFFI_API void* fft_init_full_v3(size_t n,
                                         int threads,
                                         int lanes,
                                         int inverse,
@@ -130,7 +133,6 @@ extern "C" {
                                         int pad_mode,
                                         int window,
                                         int hop,
-                                        int stft_mode,
                                         int transform,
                                         int reduce_magnitude,
                                         int store_polar,
@@ -176,6 +178,41 @@ extern "C" {
                                            int pad_mode,
                                            int enable_backup,
                                            size_t max_frames);
+
+    // Convenience alias to run an STFT using the context's configured window/hop.
+    // Internally this forwards to `fft_execute_batched` with default padding at the final frame.
+    FFT_CFFI_API size_t fft_stft_execute(void* handle,
+                                         const float* pcm,
+                                         size_t pcm_len,
+                                         float* out_real,
+                                         float* out_imag,
+                                         float* out_mag,
+                                         size_t max_frames);
+
+    // Streaming STFT helpers. Streaming is now always enabled for all contexts.
+    // Callers may feed PCM incrementally via `fft_stream_push_pcm`. The implementation
+    // maintains a sliding buffer so each call produces the next hop-aligned frames.
+    // `fft_stream_pending_frames` reports how many ready frames can be produced,
+    // and `fft_stream_backlog_samples` reports how many PCM samples are retained.
+    FFT_CFFI_API void fft_stream_reset(void* handle);
+    FFT_CFFI_API size_t fft_stream_push_pcm(void* handle,
+                                            const float* pcm,
+                                            size_t samples,
+                                            float* out_real,
+                                            float* out_imag,
+                                            float* out_mag,
+                                            size_t max_frames,
+                                            int flush_mode);
+    FFT_CFFI_API size_t fft_stream_pending_frames(void* handle);
+    FFT_CFFI_API size_t fft_stream_backlog_samples(void* handle);
+    FFT_CFFI_API size_t fft_stream_push_spectrum(void* handle,
+                                                const float* in_real,
+                                                const float* in_imag,
+                                                size_t frames,
+                                                float* out_pcm,
+                                                size_t max_samples,
+                                                int flush_mode);
+    FFT_CFFI_API size_t fft_stream_pending_pcm(void* handle);
 
         FFT_CFFI_API int fft_griffin_lim(void* ctx_forward,
                                          void* ctx_inverse,
@@ -277,6 +314,13 @@ enum {
 enum {
     FFT_COLA_OFF = 0,
     FFT_COLA_NORMALIZE = 1
+};
+
+// Streaming flush modes for `fft_stream_push_pcm`.
+enum {
+    FFT_STREAM_FLUSH_NONE = 0,
+    FFT_STREAM_FLUSH_PARTIAL = 1,
+    FFT_STREAM_FLUSH_FINAL = 2
 };
 
 extern "C" {

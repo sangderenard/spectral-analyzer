@@ -39,6 +39,8 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstddef>
 #include <cmath>
@@ -63,6 +65,36 @@
 #include <unordered_set>
 
 #include "recovery_ops.hpp"
+
+// Read prefetch for gathers the hardware prefetcher cannot follow (a stride
+// that leaves the page every element). No-op where no intrinsic exists.
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+  #include <xmmintrin.h>
+  #define EIGFFT_PREFETCH_READ(p) _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0)
+#elif defined(__GNUC__) || defined(__clang__)
+  #define EIGFFT_PREFETCH_READ(p) __builtin_prefetch((p), 0, 3)
+#else
+  #define EIGFFT_PREFETCH_READ(p) ((void)0)
+#endif
+// Elements ahead the strided gather prefetches (measured: 16 at 2048^2-4096^2,
+// Ryzen 9 7900X; 32-128 no better).
+// Largest span (bytes) of one Stockham axis pass whose first butterfly pass
+// reads the layout directly: detail::fuse_load_max_bytes(), half the
+// last-level cache the OS reports. Measured on a Ryzen 9 7900X (32 MB L3 per
+// CCD): fusing wins 8-10 % at 512^2-1024^2 planes (2-8 MB) and loses 6-16 % at
+// 2048^2-4096^2 (32-128 MB). Defining EIGFFT_FUSE_LOAD_MAX_BYTES fixes the
+// bound; EIGFFT_FUSE_LOAD_FALLBACK_BYTES is used when the cache size is unknown
+// (the 7900X value).
+#ifndef EIGFFT_FUSE_LOAD_FALLBACK_BYTES
+#define EIGFFT_FUSE_LOAD_FALLBACK_BYTES (16ull << 20)
+#endif
+// Most adjacent Stockham lane groups one worker claims at a time.
+#ifndef EIGFFT_STOCKHAM_GROUPS_PER_CLAIM
+#define EIGFFT_STOCKHAM_GROUPS_PER_CLAIM 8
+#endif
+#ifndef EIGFFT_GATHER_AHEAD
+#define EIGFFT_GATHER_AHEAD 16
+#endif
 
 // #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 //   #include <xmmintrin.h>  // FTZ/DAZ
@@ -940,6 +972,7 @@ class WorkerPool {
         // thread (which uses worker_id==0).
         job_.pending.store(worker_count_, std::memory_order_relaxed);
       job_.active = true;
+      ++job_.generation;
 #if EIGFFT_TRACE_THREADS
   {
     std::ostringstream _oss;
@@ -1036,6 +1069,7 @@ class WorkerPool {
       job_.next.store(0, std::memory_order_relaxed);
       job_.pending.store(worker_count_, std::memory_order_relaxed);
       job_.active = true;
+      ++job_.generation;
       job_.ops = ops;
       job_.job_ctx = job_ctx;
 #if EIGFFT_TRACE_THREADS
@@ -1081,6 +1115,13 @@ class WorkerPool {
     std::atomic<size_t> next{0};
     std::atomic<int> pending{0};
     bool active = false;
+    // Incremented under mutex_ each time a job is armed. A worker joins a job
+    // only once per generation (worker_loop): without it, a worker that has
+    // drained and decremented `pending` sees `active` still true, re-enters the
+    // same job and decrements `pending` again, so the caller can return while
+    // another worker is still inside a chunk (found 2026-12-03 in T4: one
+    // chunk of a batched transform intermittently corrupted).
+    std::uint64_t generation = 0;
     // Optional per-job restore callback published atomically (may be null).
     std::shared_ptr<RestoreType> on_failure;
     // Algorithm-specific recovery hooks and opaque context
@@ -1109,10 +1150,12 @@ class WorkerPool {
   }
 
   void worker_loop(int worker_id) {
+    std::uint64_t joined = 0;  // generation of the last job this worker joined
     for (;;) {
       std::unique_lock<std::mutex> lock(mutex_);
-      cv_job_.wait(lock, [&] { return stop_ || job_.active; });
+      cv_job_.wait(lock, [&] { return stop_ || (job_.active && job_.generation != joined); });
       if (stop_) return;
+      joined = job_.generation;
 #if EIGFFT_TRACE_THREADS
   {
     std::ostringstream _oss;
@@ -1137,6 +1180,18 @@ class WorkerPool {
   }
 
   void drain_chunks(int worker_id) {
+    // Built once per worker per job, not per chunk: the job's callable (it
+    // cannot be cleared while this worker drains it, `pending` counts this
+    // worker), its dropout wrapper and the SEH invoke context. Per chunk these
+    // cost a lock-pool shared_ptr load, a shared refcount and two heap
+    // allocations, which at small transforms (about 2 us per chunk at 256^2)
+    // serialized the workers.
+    std::shared_ptr<Job::FnType> drain_fn;
+    std::function<void(size_t,size_t,int)> invoking_fn;
+#if defined(_WIN32) && defined(_MSC_VER)
+    std::unique_ptr<std::function<void(size_t,size_t,int)>> seh_fn;
+    std::unique_ptr<SEHInvokeCtx> seh_ctx;
+#endif
     for (;;) {
       const size_t index = job_.next.fetch_add(1, std::memory_order_acq_rel);
       if (index >= job_.chunk_count) break;
@@ -1152,7 +1207,8 @@ class WorkerPool {
 #endif
       // Make an atomic copy of the callable so it cannot be cleared out from
       // under us while we execute it. If the job has been cleared, bail.
-  auto fn = std::atomic_load(&job_.fn);
+  if (!drain_fn) drain_fn = std::atomic_load(&job_.fn);
+  const std::shared_ptr<Job::FnType>& fn = drain_fn;
   if (!fn) {
 #if EIGFFT_TRACE_THREADS
   {
@@ -1179,8 +1235,7 @@ class WorkerPool {
   // per-worker failure deterministically via runtime setter without touching
   // production code paths. The wrapper captures the shared callable so it
   // remains valid across the SEH trampoline and worker retry loops.
-  std::function<void(size_t,size_t,int)> invoking_fn = nullptr;
-  {
+  if (!invoking_fn) {
     // Capture the loaded shared_ptr locally to keep it alive.
     auto captured_fn = fn;
     // Capture 'this' so the dropout injection can know whether the pool
@@ -1259,10 +1314,13 @@ class WorkerPool {
   // Use the invoking_fn wrapper so debug-dropout injection takes effect
   // Call capture hook just before invoking work for this chunk
   try { if (job_.ops.capture_chunk) job_.ops.capture_chunk(job_.job_ctx, index, worker_id); } catch (...) {}
-  SEHInvokeCtx* ctx = new SEHInvokeCtx{ new std::function<void(size_t,size_t,int)>(invoking_fn), start, end, worker_id };
-  int ex = fftfree::fftfree_run_with_seh(&eigfft_seh_trampoline, static_cast<void*>(ctx));
-    delete ctx->heap_fn;
-    delete ctx;
+  if (!seh_ctx) {
+    seh_fn.reset(new std::function<void(size_t,size_t,int)>(invoking_fn));
+    seh_ctx.reset(new SEHInvokeCtx{ seh_fn.get(), start, end, worker_id });
+  }
+  seh_ctx->start = start;
+  seh_ctx->end = end;
+  int ex = fftfree::fftfree_run_with_seh(&eigfft_seh_trampoline, static_cast<void*>(seh_ctx.get()));
     if (ex) {
       std::ostringstream _oss;
       _oss << "[pool] worker " << worker_id << " job crashed at idx=" << index
@@ -1559,15 +1617,25 @@ struct AxisLayout {
   Eigen::Index batch_size = 0;
   Eigen::Index axis_stride = 1;
   Eigen::Index batch_stride = 0;
+  // Optional block level: with batch_block > 0, batch b lies at
+  // (b / batch_block) * block_stride + (b % batch_block) * batch_stride, so one
+  // layout (and one dispatch) can span several planes. Stockham kernel only.
+  Eigen::Index batch_block = 0;
+  Eigen::Index block_stride = 0;
   const MetadataRequest<T>* metadata_requests = nullptr;
   int metadata_request_count = 0;
 
+  Eigen::Index batch_offset(Eigen::Index batch) const {
+    if (batch_block <= 0) return batch * batch_stride;
+    return (batch / batch_block) * block_stride + (batch % batch_block) * batch_stride;
+  }
+
   Complex* column_ptr(Eigen::Index batch) const {
-    return base + batch * batch_stride;
+    return base + batch_offset(batch);
   }
 
   Complex* element_ptr(Eigen::Index axis_idx, Eigen::Index batch) const {
-    return base + axis_idx * axis_stride + batch * batch_stride;
+    return base + axis_idx * axis_stride + batch_offset(batch);
   }
 
   bool valid() const {
@@ -2282,14 +2350,14 @@ template<class T> struct Plan {
     while ((t & 1) == 0) { ++lgN; t >>= 1; }
     if ((1 << lgN) != N) throw std::invalid_argument("N must be power of two");
 
-    // twiddles
-    const T sgn = inverse ? T(+1) : T(-1);
-    const T tau = sgn * T(2 * std::acos(T(-1))) / T(N);
+    // twiddles: angle and trigonometry in double, rounded once to T. Forming
+    // the angle in T (float) cost a factor of ~3 in forward-spectrum accuracy
+    // against pocketfft (6e-7 vs 1.8e-7 of the maximum, 2026-12-03).
+    const double sgn = inverse ? +1.0 : -1.0;
+    const double tau = sgn * 2.0 * std::acos(-1.0) / static_cast<double>(N);
     for (int k = 0; k < N / 2; ++k) {
-      const T ang = tau * T(k);
-      const T re = static_cast<T>(std::cos(ang));
-      const T im = static_cast<T>(std::sin(ang));
-      W[k] = Complex(re, im);
+      const double ang = tau * static_cast<double>(k);
+      W[k] = Complex(static_cast<T>(std::cos(ang)), static_cast<T>(std::sin(ang)));
     }
 
     // bit-reversal
@@ -2357,6 +2425,11 @@ template<class T> struct Plan {
   // Stockham execution reuses the DIT scatter math; ensure the default
   // butterfly method matches the layout expected by the Stockham index math.
   butterfly_default_stockham.method = ButterflyMethod::DIT;
+  // Stockham runs radix-4 passes unless PlanRuntimeConfig::radix says
+  // otherwise (radix = 2 restores the radix-2 loop). Measured 2026-12-03,
+  // 2D C2C round trip, AVX-512, 1 thread: 1024^2 17.6 -> 9.7 ms, 4096^2
+  // 399 -> 241 ms; radix-8 measured no faster (10.4, 256 ms).
+  butterfly_default_stockham.radix = ButterflyRadix::Radix4;
 
   butterfly_default_external = butterfly_default_cooleytukey;
   }
@@ -2522,6 +2595,48 @@ inline void tiled_transpose_colmajor(const std::complex<T>* src, Eigen::Index ro
   }
 }
 
+// The same tiled transpose over `planes` consecutive (rows x cols) planes
+// (plane stride rows*cols), split into (plane, column tile) work units on
+// `dispatcher`. Each unit writes a disjoint block of dst, so the units need no
+// ordering. Serial when the dispatcher is inline. Measured 2026-12-03: with the
+// transposes serial, 16 threads bought 2.1x on a 4096^2 2D transform.
+template<class T>
+inline void tiled_transpose_colmajor_planes(const std::complex<T>* src, Eigen::Index rows,
+                                            Eigen::Index cols, std::complex<T>* dst,
+                                            Eigen::Index planes, JobDispatcher* dispatcher,
+                                            Eigen::Index tile_rows = 64,
+                                            Eigen::Index tile_cols = 128)
+{
+  if (rows <= 0 || cols <= 0 || planes <= 0 || src == nullptr || dst == nullptr) return;
+  if (tile_rows <= 0) tile_rows = rows;
+  if (tile_cols <= 0) tile_cols = cols;
+  const Eigen::Index plane = rows * cols;
+  const Eigen::Index col_tiles = (cols + tile_cols - 1) / tile_cols;
+  const size_t units = static_cast<size_t>(planes * col_tiles);
+  auto unit_fn = [=](size_t begin, size_t end, int) {
+    for (size_t u = begin; u < end; ++u) {
+      const Eigen::Index p = static_cast<Eigen::Index>(u) / col_tiles;
+      const Eigen::Index c0 = (static_cast<Eigen::Index>(u) % col_tiles) * tile_cols;
+      const std::complex<T>* s = src + p * plane;
+      std::complex<T>* d = dst + p * plane;
+      const Eigen::Index width = std::min(tile_cols, cols - c0);
+      for (Eigen::Index r0 = 0; r0 < rows; r0 += tile_rows) {
+        const Eigen::Index height = std::min(tile_rows, rows - r0);
+        for (Eigen::Index j = 0; j < width; ++j) {
+          const std::complex<T>* src_col = s + (c0 + j) * rows + r0;
+          std::complex<T>* dst_row = d + (c0 + j) + r0 * cols;
+          for (Eigen::Index i = 0; i < height; ++i) dst_row[i * cols] = src_col[i];
+        }
+      }
+    }
+  };
+  if (dispatcher == nullptr || dispatcher == &InlineDispatcher::instance() || units == 1) {
+    unit_fn(0, units, 0);
+  } else {
+    dispatcher->parallel_for(units, 1, unit_fn);
+  }
+}
+
 // Shared input validation for FFT axis execution (hot-path small inline)
 template<class T>
 inline void validate_fft_axis(const Plan<T>& P, const AxisLayout<T>& layout) {
@@ -2529,6 +2644,8 @@ inline void validate_fft_axis(const Plan<T>& P, const AxisLayout<T>& layout) {
     throw std::invalid_argument("AxisLayout must reference valid data.");
   if (layout.axis_size != P.N)
     throw std::invalid_argument("AxisLayout axis_size must match Plan::N.");
+  if (layout.batch_block > 0 && P.kernel().kind != KernelKind::Stockham)
+    throw std::invalid_argument("AxisLayout batch_block (planes in one layout) needs the Stockham kernel.");
 }
 
 // In-place pre/post transform hooks (hot path, no allocations)
@@ -2544,7 +2661,7 @@ inline void apply_pre_transform(const Plan<T>& P, const AxisLayout<T>& layout) {
   if (mode == Plan<T>::TransformMode::R2C) {
     // Ensure input imaginary parts are zero; not strictly required but stabilizes results
     for (int col = 0; col < B; ++col) {
-      Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+      Complex* base = layout.column_ptr(Eigen::Index(col));
       for (int i = 0; i < N; ++i) {
         Complex& v = base[Eigen::Index(i) * axis_stride];
         if (v.imag() != T(0)) v.imag(T(0));
@@ -2557,7 +2674,7 @@ inline void apply_pre_transform(const Plan<T>& P, const AxisLayout<T>& layout) {
     // If half-spectrum packing is enabled, expand bins 0..N/2 into full Hermitian spectrum
     if (P.half_spectrum) {
       for (int col = 0; col < B; ++col) {
-        Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+        Complex* base = layout.column_ptr(Eigen::Index(col));
         // If stored as polar, convert back to complex
         if (P.store_polar) {
           for (int k = 0; k <= N/2; ++k) {
@@ -2595,7 +2712,7 @@ inline void apply_post_transform(const Plan<T>& P, const AxisLayout<T>& layout) 
   if (mode == Plan<T>::TransformMode::R2C && P.half_spectrum) {
     // Ensure DC and Nyquist are real and zero the redundant half to make packing explicit
     for (int col = 0; col < B; ++col) {
-      Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+      Complex* base = layout.column_ptr(Eigen::Index(col));
       base[0].imag(T(0));
       base[Eigen::Index(N/2) * axis_stride].imag(T(0));
       for (int k = N/2 + 1; k < N; ++k) {
@@ -2607,7 +2724,7 @@ inline void apply_post_transform(const Plan<T>& P, const AxisLayout<T>& layout) 
   // Polar transform requested: overwrite as (mag, phase)
   if (P.store_polar) {
     for (int col = 0; col < B; ++col) {
-      Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+      Complex* base = layout.column_ptr(Eigen::Index(col));
       const int upper = (mode == Plan<T>::TransformMode::R2C && P.half_spectrum) ? (N/2 + 1) : N;
       for (int i = 0; i < upper; ++i) {
         Complex& v = base[Eigen::Index(i) * axis_stride];
@@ -2622,7 +2739,7 @@ inline void apply_post_transform(const Plan<T>& P, const AxisLayout<T>& layout) 
   // Magnitude-only reduction
   if (P.reduce_magnitude) {
     for (int col = 0; col < B; ++col) {
-      Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+      Complex* base = layout.column_ptr(Eigen::Index(col));
       const int upper = (mode == Plan<T>::TransformMode::R2C && P.half_spectrum) ? (N/2 + 1) : N;
       for (int i = 0; i < upper; ++i) {
         Complex& v = base[Eigen::Index(i) * axis_stride];
@@ -2637,7 +2754,7 @@ inline void apply_post_transform(const Plan<T>& P, const AxisLayout<T>& layout) 
   if (mode == Plan<T>::TransformMode::C2R) {
     // Ensure small imaginary drift is cleared
     for (int col = 0; col < B; ++col) {
-      Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+      Complex* base = layout.column_ptr(Eigen::Index(col));
       for (int i = 0; i < N; ++i) {
         Complex& v = base[Eigen::Index(i) * axis_stride];
         if (v.imag() != T(0)) v.imag(T(0));
@@ -2668,7 +2785,7 @@ inline void trace_layout_info(const char* alg,
   }
   for (int bi = 0; bi < std::min(3, B); ++bi) {
     std::ostringstream _oss2;
-    const void* ptr = static_cast<const void*>(layout.base + static_cast<std::size_t>(bi) * (std::size_t)batch_stride);
+    const void* ptr = static_cast<const void*>(layout.column_ptr(Eigen::Index(bi)));
     _oss2 << "[" << alg << "] base[" << bi << "]=" << ptr;
     TraceLogger::instance().log(_oss2.str());
   }
@@ -3241,43 +3358,84 @@ inline void fft_inplace_batched(Eigen::Ref<Eigen::Matrix<std::complex<T>, Eigen:
 }
 
 template<class T>
+inline void fft_inplace_2d_planes(std::complex<T>* base, Eigen::Index rows, Eigen::Index cols,
+                                  Eigen::Index planes, const Plan<T>& axis0_plan,
+                                  const Plan<T>& axis1_plan, Eigen::Index tile_rows = 64,
+                                  Eigen::Index tile_cols = 128);
+
+template<class T>
 inline void fft_inplace_2d(Eigen::Ref<Eigen::Matrix<std::complex<T>, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>> X,
                            const Plan<T>& axis0_plan,
                            const Plan<T>& axis1_plan,
                            Eigen::Index tile_rows = 64,
                            Eigen::Index tile_cols = 128)
 {
+  fft_inplace_2d_planes<T>(X.data(), X.rows(), X.cols(), 1, axis0_plan, axis1_plan, tile_rows, tile_cols);
+}
+
+// 2D C2C over `planes` consecutive (rows x cols) ColMajor planes (plane stride
+// rows*cols), in place. The axis-0 pass is one batched call across every
+// plane's columns; the transposes run as (plane, column tile) units on
+// axis0_plan's dispatcher; the axis-1 pass is one batched call across every
+// plane's rows. Scratch is axis0_plan's nd workspace (rows*cols*planes).
+template<class T>
+inline void fft_inplace_2d_planes(std::complex<T>* base,
+                                  Eigen::Index rows,
+                                  Eigen::Index cols,
+                                  Eigen::Index planes,
+                                  const Plan<T>& axis0_plan,
+                                  const Plan<T>& axis1_plan,
+                                  Eigen::Index tile_rows,
+                                  Eigen::Index tile_cols)
+{
   using Complex = typename Plan<T>::Complex;
-  const Eigen::Index rows = X.rows();
-  const Eigen::Index cols = X.cols();
   if (axis0_plan.N != rows) {
     throw std::invalid_argument("axis0_plan length must match matrix rows.");
   }
   if (axis1_plan.N != cols) {
     throw std::invalid_argument("axis1_plan length must match matrix cols.");
   }
+  if (planes <= 0) return;
 
   AxisLayout<T> axis0_layout;
-  axis0_layout.base = X.data();
+  axis0_layout.base = base;
   axis0_layout.axis_size = rows;
-  axis0_layout.batch_size = cols;
+  axis0_layout.batch_size = cols * planes;
   axis0_layout.axis_stride = 1;
   axis0_layout.batch_stride = rows;
   fft_apply_axis(axis0_plan, axis0_layout);
 
-  axis0_plan.ensure_nd_workspace(rows, cols);
-  Complex* scratch = axis0_plan.transpose_buffer_data();
-  detail::tiled_transpose_colmajor<T>(X.data(), rows, cols, scratch, tile_rows, tile_cols);
-
+  if (axis1_plan.kernel().kind != KernelKind::Stockham) {
+    // Kernels that want a unit axis stride: transpose, transform, transpose.
+    axis0_plan.ensure_nd_workspace(rows, cols * planes);
+    Complex* scratch = axis0_plan.transpose_buffer_data();
+    detail::tiled_transpose_colmajor_planes<T>(base, rows, cols, scratch, planes,
+                                               axis0_plan.dispatcher(), tile_rows, tile_cols);
+    AxisLayout<T> axis1_layout;
+    axis1_layout.base = scratch;
+    axis1_layout.axis_size = cols;
+    axis1_layout.batch_size = rows * planes;
+    axis1_layout.axis_stride = 1;
+    axis1_layout.batch_stride = cols;
+    fft_apply_axis(axis1_plan, axis1_layout);
+    detail::tiled_transpose_colmajor_planes<T>(scratch, cols, rows, base, planes,
+                                               axis0_plan.dispatcher(), tile_rows, tile_cols);
+    return;
+  }
+  // Stockham gathers its lanes through any axis stride: along a row of a
+  // ColMajor plane the axis stride is `rows` and consecutive rows are the
+  // lanes, so each point's lanes are one contiguous run. No transpose, no
+  // scratch plane. Every plane's rows are one blocked layout (block = plane):
+  // one dispatch across all planes and lane groups.
   AxisLayout<T> axis1_layout;
-  axis1_layout.base = scratch;
+  axis1_layout.base = base;
   axis1_layout.axis_size = cols;
-  axis1_layout.batch_size = rows;
-  axis1_layout.axis_stride = 1;
-  axis1_layout.batch_stride = cols;
+  axis1_layout.batch_size = rows * planes;
+  axis1_layout.axis_stride = rows;
+  axis1_layout.batch_stride = 1;
+  axis1_layout.batch_block = rows;
+  axis1_layout.block_stride = rows * cols;
   fft_apply_axis(axis1_plan, axis1_layout);
-
-  detail::tiled_transpose_colmajor<T>(scratch, cols, rows, X.data(), tile_rows, tile_cols);
 }
 
 namespace detail {
@@ -3289,6 +3447,51 @@ std::unique_ptr<KernelContext> cooleytukey_create_state(Plan<T>&) {
 
 template<class T>
 void cooleytukey_destroy_state(Plan<T>&, KernelContext*) {}
+
+
+
+// ---- Platform region: last-level cache size (bytes; 0 when unknown) ----
+inline std::size_t last_level_cache_bytes() {
+  static const std::size_t bytes = []() -> std::size_t {
+    std::size_t best = 0;
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+    if (len == 0) return 0;
+    std::vector<unsigned char> buf(len);
+    auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
+    if (!GetLogicalProcessorInformationEx(RelationCache, info, &len)) return 0;
+    for (DWORD off = 0; off < len;) {
+      const auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+      if (e->Relationship == RelationCache && e->Cache.Level >= 3) {
+        best = std::max<std::size_t>(best, e->Cache.CacheSize);
+      }
+      off += e->Size;
+    }
+#elif defined(__linux__)
+    if (std::FILE* f = std::fopen("/sys/devices/system/cpu/cpu0/cache/index3/size", "r")) {
+      unsigned long long v = 0;
+      char unit = 0;
+      if (std::fscanf(f, "%llu%c", &v, &unit) >= 1) {
+        best = static_cast<std::size_t>(v) * ((unit == 'K') ? 1024u : (unit == 'M') ? (1u << 20) : 1u);
+      }
+      std::fclose(f);
+    }
+#endif
+    return best;
+  }();
+  return bytes;
+}
+// ---- end platform region ----
+
+inline double fuse_load_max_bytes() {
+#if defined(EIGFFT_FUSE_LOAD_MAX_BYTES)
+  return double(EIGFFT_FUSE_LOAD_MAX_BYTES);
+#else
+  const std::size_t llc = last_level_cache_bytes();
+  return llc > 0 ? 0.5 * double(llc) : double(EIGFFT_FUSE_LOAD_FALLBACK_BYTES);
+#endif
+}
 
 template<class T>
 void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, KernelContext* ctx) {
@@ -3318,6 +3521,23 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
       invariant.set(s, T(0), T(0));
     }
   }
+  // Radix-4 passes when the plan asks for radix 4 (PlanRuntimeConfig::radix)
+  // and no per-stage metadata is requested: the snapshot/pairs/twiddle-map/
+  // invariant writers describe radix-2 stages, so with any of them enabled the
+  // radix-2 loop runs as before.
+  const bool no_stage_metadata = !(snap.enabled() || params.enabled() || pairs.enabled() ||
+                                   twmap.enabled() || invariant.enabled());
+  const bool radix8 = P.butterfly_default_stockham.radix == ButterflyRadix::Radix8 && stages >= 3 &&
+                      no_stage_metadata;
+  const bool radix4 = (P.butterfly_default_stockham.radix == ButterflyRadix::Radix4 ||
+                       (P.butterfly_default_stockham.radix == ButterflyRadix::Radix8 && !radix8)) &&
+                      stages >= 2 && no_stage_metadata;
+  const bool conj_tw = P.butterfly_default_stockham.conjugate_tw;
+  auto twiddle = [&](int k) -> Complex {
+    // W holds N/2 entries; W_N^k for k >= N/2 is -W_N^{k-N/2}.
+    const Complex w = (k < N / 2) ? P.W[k] : -P.W[k - N / 2];
+    return conj_tw ? std::conj(w) : w;
+  };
   const int B = static_cast<int>(layout.batch_size);
   if (B <= 0) {
     if (P.tuning.force_ftz_daz) Plan<T>::set_ftz_daz(false);
@@ -3467,15 +3687,19 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
         << " lane_stride=" << lane_stride << "\n";
 #endif
     const ptrdiff_t max_offset = (layout_capture.batch_size > 0 && layout_capture.axis_size > 0)
-                                     ? (ptrdiff_t(layout_capture.batch_size - 1) *
-                                            ptrdiff_t(layout_capture.batch_stride) +
+                                     ? (ptrdiff_t(layout_capture.batch_offset(layout_capture.batch_size - 1)) +
                                         ptrdiff_t(layout_capture.axis_size - 1) *
                                             ptrdiff_t(layout_capture.axis_stride))
                                      : 0;
+    // Each lane's whole axis must lie inside the layout: checked once per lane
+    // here (first and last element; the axis is monotone), so the load and
+    // store loops below carry no per-element bounds test.
+    const ptrdiff_t axis_span = ptrdiff_t(N - 1) * ptrdiff_t(layout_capture.axis_stride);
     for (int lane = 0; lane < width; ++lane) {
-      const ptrdiff_t base_idx = ptrdiff_t(start + lane) * ptrdiff_t(layout_capture.batch_stride);
+      const ptrdiff_t base_idx = ptrdiff_t(layout_capture.batch_offset(Eigen::Index(start + lane)));
       lane_bases[static_cast<size_t>(lane)] = base_idx;
-      if (base_idx < 0 || base_idx > max_offset) {
+      if (base_idx < 0 || base_idx > max_offset || base_idx + axis_span < 0 ||
+          base_idx + axis_span > max_offset) {
         std::ostringstream _oss;
         _oss << "[stockham debug] batch base out of bounds: lane=" << lane
              << " start=" << start << " base_idx=" << base_idx
@@ -3502,23 +3726,51 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
 #if EIGFFT_TIMING
     timing_internal::ScopedTimer __t_pre_load(timing_internal::Bin::PreButterfly);
 #endif
+    // Fused copies (radix-4 path): when the worker's lanes are one contiguous
+    // run of the layout (e.g. the axis-1 pass of a ColMajor
+    // plane), the last butterfly pass of the forward transform writes the
+    // layout directly (no store sweep; the inverse keeps its store loop, which
+    // applies 1/N), and the first pass reads it directly (no load sweep) when
+    // the pass spans at most fuse_load_max_bytes(). Past that the data is
+    // in DRAM and the load loop's one sequential stream beats the first
+    // pass's four page-crossing streams.
+    bool lanes_contiguous = radix4 && stages >= 3 && layout_capture.axis_stride > 0;
+    for (int lane = 1; lanes_contiguous && lane < safe_width; ++lane) {
+      lanes_contiguous = lane_bases[static_cast<size_t>(lane)] == lane_bases[0] + lane;
+    }
+    const bool fuse_store = lanes_contiguous && !P.inverse;
+    const bool fuse_load =
+        lanes_contiguous &&
+        double(N) * double(layout_capture.axis_stride) * double(sizeof(Complex)) <=
+            fuse_load_max_bytes();
+    Complex* const plane_lanes = layout_capture.base + lane_bases[0];
+    const size_t plane_es = static_cast<size_t>(layout_capture.axis_stride);
+    const bool plane_far = ptrdiff_t(plane_es) * ptrdiff_t(sizeof(Complex)) >= ptrdiff_t(4096);
+    if (!fuse_load) {
+    // When consecutive axis elements are a page or more apart (the axis-1 pass
+    // of a large ColMajor plane: stride = rows), every element starts a new
+    // page, the hardware prefetcher never engages and the gather waits on
+    // memory latency once per element. Prefetch the lanes' first and last
+    // element EIGFFT_GATHER_AHEAD elements ahead; contiguous lanes share lines.
+    constexpr int kGatherAhead = EIGFFT_GATHER_AHEAD;
+    const bool prefetch_gather =
+        std::abs(layout_capture.axis_stride) * ptrdiff_t(sizeof(Complex)) >= ptrdiff_t(4096);
+    const ptrdiff_t lane_first = lane_bases[0];
+    const ptrdiff_t lane_last = lane_bases[static_cast<size_t>(safe_width - 1)];
     for (int i = 0; i < N; ++i) {
       const ptrdiff_t off = ptrdiff_t(i) * ptrdiff_t(layout_capture.axis_stride);
       Complex* dest = stage_in + i * lane_capacity;
+      const Complex* src_row = layout_capture.base + off;
+      if (prefetch_gather && i + kGatherAhead < N) {
+        const Complex* ahead = src_row + ptrdiff_t(kGatherAhead) * ptrdiff_t(layout_capture.axis_stride);
+        EIGFFT_PREFETCH_READ(ahead + lane_first);
+        EIGFFT_PREFETCH_READ(ahead + lane_last);
+      }
       for (int lane = 0; lane < safe_width; ++lane) {
-        const ptrdiff_t base_idx = lane_bases[static_cast<size_t>(lane)];
-        const ptrdiff_t idx = base_idx + off;
-        if (idx < 0 || idx > max_offset) {
-          std::ostringstream _oss;
-          _oss << "[stockham] load OOB: lane=" << lane
-               << " i=" << i << " idx=" << idx
-               << " max=" << max_offset;
-          TraceLogger::instance().log(_oss.str());
-          return;
-        }
-        dest[lane] = layout_capture.base[idx];
+        dest[lane] = src_row[lane_bases[static_cast<size_t>(lane)]];
       }
     }
+    }  // !fuse_load
     #if EIGFFT_TRACE_STOCKHAM
     if (start == 0 && worker_id == 0) {
       TraceLogger::instance().log(std::string("[stockham] load phase complete"));
@@ -3535,6 +3787,127 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
 #if EIGFFT_TIMING
     timing_internal::ScopedTimer __t_transform(timing_internal::Bin::ButterflyStage);
 #endif
+    if (radix8) {
+      // log2(N) = 3q + rem: rem = 1 -> one radix-2 stage first, rem = 2 -> one
+      // radix-4 pass first, then radix-8 passes.
+      int stage = 0;
+      const int rem = stages % 3;
+      const Complex r = twiddle(N / 4);
+      if (rem == 1) {
+        const int segments = N >> 1;
+        for (int g = 0; g < segments; ++g) {
+          ButterflyScatter<T>::apply(in + g * lane_capacity, in + (g + segments) * lane_capacity,
+                                     out + g * lane_capacity, out + (g + segments) * lane_capacity,
+                                     safe_width, P.W[0], &P.butterfly_default_stockham);
+        }
+        std::swap(in, out);
+        stage = 1;
+      } else if (rem == 2) {
+        const size_t step = static_cast<size_t>(N >> 2) * lane_capacity;  // m = 1, s = N/4
+        for (int g = 0; g < (N >> 2); ++g) {
+          const Complex* a0 = in + static_cast<size_t>(g) * lane_capacity;
+          Complex* o0 = out + static_cast<size_t>(g) * lane_capacity;
+          ButterflyScatterRadix4<T>::apply(a0, a0 + step, a0 + 2 * step, a0 + 3 * step,
+                                   o0, o0 + step, o0 + 2 * step, o0 + 3 * step,
+                                   safe_width, Complex(T(1), T(0)), Complex(T(1), T(0)),
+                                   Complex(T(1), T(0)), r);
+        }
+        std::swap(in, out);
+        stage = 2;
+      }
+      const Complex e8 = twiddle(N / 8);
+      for (; stage < stages; stage += 3) {
+        const int m = 1 << stage;
+        const int s = N >> (stage + 3);  // N / (8 m)
+        const size_t in_step = static_cast<size_t>(s) * lane_capacity;
+        const size_t out_step = static_cast<size_t>(m) * in_step;
+        Complex tw[7];
+        for (int j = 0; j < m; ++j) {
+          for (int k = 1; k < 8; ++k) tw[k - 1] = twiddle(k * j * s);
+          const Complex* x = in + static_cast<size_t>(8 * j * s) * lane_capacity;
+          Complex* y = out + static_cast<size_t>(j * s) * lane_capacity;
+          for (int g = 0; g < s; ++g) {
+            ButterflyScatterRadix8<T>::apply(x + static_cast<size_t>(g) * lane_capacity, in_step,
+                                     y + static_cast<size_t>(g) * lane_capacity, out_step,
+                                     safe_width, tw, r, e8);
+          }
+        }
+        std::swap(in, out);
+      }
+    } else if (radix4) {
+      // Pass p reads (src, ies) and writes (dst, oes): element i of its input
+      // is src + i * ies, the lanes of an element are contiguous. Lane buffers
+      // have ies = oes = lane_capacity; the layout has its axis stride.
+      const size_t lc = static_cast<size_t>(lane_capacity);
+      const int passes = (stages & 1) + (stages >> 1);
+      auto src_of = [&](int pass, size_t& es) -> const Complex* {
+        if (fuse_load && pass == 0) { es = plane_es; return plane_lanes; }
+        es = lc; return in;
+      };
+      auto dst_of = [&](int pass, size_t& es) -> Complex* {
+        if (fuse_store && pass == passes - 1) { es = plane_es; return plane_lanes; }
+        es = lc; return out;
+      };
+      // A first pass that reads the layout across pages prefetches its
+      // streams EIGFFT_GATHER_AHEAD elements ahead (see the load loop).
+      const bool prefetch_first = fuse_load && plane_far;
+      int pass = 0;
+      int stage = 0;
+      if (stages & 1) {
+        // Odd log2(N): one radix-2 stage at m = 1 (twiddle 1), then radix-4.
+        size_t ies = 0, oes = 0;
+        const Complex* x = src_of(pass, ies);
+        Complex* y = dst_of(pass, oes);
+        const int segments = N >> 1;
+        for (int g = 0; g < segments; ++g) {
+          const Complex* x0 = x + static_cast<size_t>(g) * ies;
+          const Complex* x1 = x + static_cast<size_t>(g + segments) * ies;
+          if (prefetch_first && g + EIGFFT_GATHER_AHEAD < segments) {
+            EIGFFT_PREFETCH_READ(x0 + EIGFFT_GATHER_AHEAD * ies);
+            EIGFFT_PREFETCH_READ(x1 + EIGFFT_GATHER_AHEAD * ies);
+          }
+          ButterflyScatter<T>::apply(x0, x1, y + static_cast<size_t>(g) * oes,
+                                     y + static_cast<size_t>(g + segments) * oes,
+                                     safe_width, P.W[0], &P.butterfly_default_stockham);
+        }
+        std::swap(in, out);
+        ++pass;
+        stage = 1;
+      }
+      const Complex r = twiddle(N / 4);
+      for (; stage < stages; stage += 2, ++pass) {
+        size_t ies = 0, oes = 0;
+        const Complex* xin = src_of(pass, ies);
+        Complex* yout = dst_of(pass, oes);
+        const bool pf = prefetch_first && pass == 0;
+        const int m = 1 << stage;
+        const int s = N >> (stage + 2);  // N / (4 m)
+        const size_t in_step = static_cast<size_t>(s) * ies;
+        const size_t out_step = static_cast<size_t>(m) * static_cast<size_t>(s) * oes;
+        for (int j = 0; j < m; ++j) {
+          const Complex w1 = twiddle(j * s);
+          const Complex w2 = twiddle(2 * j * s);
+          const Complex w3 = twiddle(3 * j * s);
+          const Complex* x = xin + static_cast<size_t>(4 * j * s) * ies;
+          Complex* y = yout + static_cast<size_t>(j * s) * oes;
+          for (int g = 0; g < s; ++g) {
+            const Complex* a0 = x + static_cast<size_t>(g) * ies;
+            Complex* o0 = y + static_cast<size_t>(g) * oes;
+            if (pf && g + EIGFFT_GATHER_AHEAD < s) {
+              const Complex* ahead = a0 + EIGFFT_GATHER_AHEAD * ies;
+              EIGFFT_PREFETCH_READ(ahead);
+              EIGFFT_PREFETCH_READ(ahead + in_step);
+              EIGFFT_PREFETCH_READ(ahead + 2 * in_step);
+              EIGFFT_PREFETCH_READ(ahead + 3 * in_step);
+            }
+            ButterflyScatterRadix4<T>::apply(a0, a0 + in_step, a0 + 2 * in_step, a0 + 3 * in_step,
+                                     o0, o0 + out_step, o0 + 2 * out_step, o0 + 3 * out_step,
+                                     safe_width, w1, w2, w3, r);
+          }
+        }
+        std::swap(in, out);
+      }
+    } else
     for (int stage = 0; stage < stages; ++stage) {
       const int m = 1 << stage;
       const int distance = m << 1;
@@ -3602,7 +3975,9 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
     }
     #endif
 
-    const Complex* final_buf = (stages % 2 == 0) ? stage_in : stage_out;
+    // After the last swap `in` holds the result (radix-2: stage_in when
+    // log2(N) is even, as before; radix-4 makes fewer swaps).
+    const Complex* final_buf = in;
     if (P.inverse) {
       const T scale = T(1) / T(N);
       #if EIGFFT_TRACE_STOCKHAM
@@ -3616,18 +3991,9 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
       for (int i = 0; i < N; ++i) {
         const ptrdiff_t off = ptrdiff_t(i) * ptrdiff_t(layout_capture.axis_stride);
         const Complex* src = final_buf + i * lane_capacity;
+        Complex* dst_row = layout_capture.base + off;
         for (int lane = 0; lane < safe_width; ++lane) {
-          const ptrdiff_t base_idx = lane_bases[static_cast<size_t>(lane)];
-          const ptrdiff_t idx = base_idx + off;
-          if (idx < 0 || idx > max_offset) {
-            std::ostringstream _oss;
-            _oss << "[stockham] store OOB(inv): lane=" << lane
-                 << " i=" << i << " idx=" << idx
-                 << " max=" << max_offset;
-            TraceLogger::instance().log(_oss.str());
-            return;
-          }
-          layout_capture.base[idx] = src[lane] * scale;
+          dst_row[lane_bases[static_cast<size_t>(lane)]] = src[lane] * scale;
         }
       }
     } else {
@@ -3639,21 +4005,13 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
 #if EIGFFT_TIMING
   timing_internal::ScopedTimer __t_post_store2(timing_internal::Bin::PostButterfly);
 #endif
+      if (!fuse_store)
       for (int i = 0; i < N; ++i) {
         const ptrdiff_t off = ptrdiff_t(i) * ptrdiff_t(layout_capture.axis_stride);
         const Complex* src = final_buf + i * lane_capacity;
+        Complex* dst_row = layout_capture.base + off;
         for (int lane = 0; lane < safe_width; ++lane) {
-          const ptrdiff_t base_idx = lane_bases[static_cast<size_t>(lane)];
-          const ptrdiff_t idx = base_idx + off;
-          if (idx < 0 || idx > max_offset) {
-            std::ostringstream _oss;
-            _oss << "[stockham] store OOB: lane=" << lane
-                 << " i=" << i << " idx=" << idx
-                 << " max=" << max_offset;
-            TraceLogger::instance().log(_oss.str());
-            return;
-          }
-          layout_capture.base[idx] = src[lane];
+          dst_row[lane_bases[static_cast<size_t>(lane)]] = src[lane];
         }
       }
     }
@@ -3665,7 +4023,26 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
   };
 
   // Use the plan dispatcher to optionally parallelize across frames; default runs inline.
-  P.dispatcher()->parallel_for(static_cast<size_t>(B), static_cast<size_t>(lane_cols), process_chunk);
+  // A worker claims up to EIGFFT_STOCKHAM_GROUPS_PER_CLAIM adjacent lane groups
+  // at a time (keeping at least 4 claims per worker), so neighbouring lane
+  // groups (adjacent cache lines when the lanes are consecutive rows) stay on
+  // one core instead of alternating between cores.
+  const size_t lane_groups = (static_cast<size_t>(B) + static_cast<size_t>(lane_cols) - 1) /
+                             static_cast<size_t>(lane_cols);
+  const size_t per_claim = std::min<size_t>(
+      EIGFFT_STOCKHAM_GROUPS_PER_CLAIM,
+      std::max<size_t>(1, lane_groups / (4 * static_cast<size_t>(workspace_threads))));
+  if (per_claim <= 1) {
+    P.dispatcher()->parallel_for(static_cast<size_t>(B), static_cast<size_t>(lane_cols), process_chunk);
+  } else {
+    P.dispatcher()->parallel_for(
+        static_cast<size_t>(B), per_claim * static_cast<size_t>(lane_cols),
+        [&](size_t start, size_t end, int worker_id) {
+          for (size_t c = start; c < end; c += static_cast<size_t>(lane_cols)) {
+            process_chunk(c, std::min(end, c + static_cast<size_t>(lane_cols)), worker_id);
+          }
+        });
+  }
 
 #if EIGFFT_TRACE_STOCKHAM
   TraceLogger::instance().log(std::string("[stockham] dispatch=") + std::to_string(dispatch_id) + std::string(" parallel_for complete"));

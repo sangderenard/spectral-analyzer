@@ -1172,6 +1172,54 @@ def stop_rim_wave_regions(
     return tuple(regions)
 
 
+def iris_edge_wave_regions(
+    key: str,
+    aperture: Any,
+    center_m: Sequence[float],
+    axis: Sequence[float],
+    *,
+    patch_radius_m: float,
+    longitudinal_step_m: float,
+    longitudinal_steps: int,
+) -> tuple[tuple[str, dict[str, Any]], ...]:
+    """Wave regions painted along an iris polygon's blade edges.
+
+    The polygon counterpart of ``stop_rim_wave_regions``: each straight blade
+    edge is covered by touching patches of radius ``patch_radius_m``, centred
+    on the edge, each holding the whole iris (``aperture`` is its
+    ``LivePhysicalAperture``) about its own centre ``center_m``.  Patches are
+    placed in the aperture's frame (``LivePhysicalAperture.frame``), which is
+    the native arena's, so they lie on the edges the kernel cuts.  Rays
+    through the interior of the opening and through the blades stay
+    geometric.  The regions are ``compile_compound_lens_graph`` wave regions.
+    """
+    a = float(patch_radius_m)
+    if not a > 0:
+        raise ValueError("edge patches need a positive radius")
+    edges = aperture.edge_segments()
+    ex, ey, ez = type(aperture).frame(axis)
+    centre = np.asarray(center_m, np.float64).reshape(3)
+    regions = []
+    for k, (p0, p1) in enumerate(edges):
+        length = float(np.linalg.norm(p1 - p0))
+        if not a < 0.5 * length:
+            raise ValueError("edge patches must be smaller than half a blade edge")
+        # Touching patches; an edge exactly n diameters long gets n, not n + 1 by rounding.
+        count = max(1, int(math.ceil(length / (2.0 * a) - 1e-9)))
+        for j in range(count):
+            local = p0 + (p1 - p0) * (j + 0.5) / count
+            regions.append((f"{key}.edge{k:02d}.{j:03d}", {
+                "center_m": tuple(float(v) for v in centre + local[0] * ex + local[1] * ey),
+                "axis": tuple(float(v) for v in ez),
+                "radius_m": a,
+                "longitudinal_step_m": float(longitudinal_step_m),
+                "longitudinal_steps": int(longitudinal_steps),
+                "aperture_material": aperture,
+                "aperture_center_m": tuple(float(v) for v in centre),
+            }))
+    return tuple(regions)
+
+
 def compile_compound_lens_graph(
     lens: Any,
     *,

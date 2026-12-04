@@ -12,7 +12,11 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace wave_t4 {
@@ -23,35 +27,74 @@ using FftMatrix = Eigen::Matrix<std::complex<float>,
                                 Eigen::Dynamic,
                                 Eigen::ColMajor>;
 
+/* fftfree's threading model: one outer WorkerPool owns the thread budget, and
+ * every plan that shares it gets a PoolDispatcher (eigen_fft.hpp, PoolDispatcher).
+ * T4 keeps one such pool for the whole process. The pool has a single job slot,
+ * so a transform holds `mutex` while it uses the pool: arenas stepped from two
+ * threads take turns, each with every worker. Threads: SPECTRAL_T4_FFT_THREADS,
+ * read once (default kDefaultThreads), clamped to [1, fftfree's compile-time
+ * maximum] and to the hardware; 1 runs inline.
+ * Heap-allocated and never destroyed: joining worker threads from a static
+ * destructor during DLL unload can deadlock on Windows. */
+struct T4FftPool {
+    int threads = 1;
+    eigfft::WorkerPool pool;
+    eigfft::PoolDispatcher dispatcher;
+    std::mutex mutex;
+
+    T4FftPool()
+    {
+        constexpr int max_threads =
+            eigfft::Plan<float>::Limits::kCompileTimeMaxThreads;
+        int requested = kDefaultThreads;
+        if (const char* env = std::getenv("SPECTRAL_T4_FFT_THREADS"))
+            requested = std::atoi(env);
+        threads = std::max(1, std::min(requested, max_threads));
+        if (threads > 1) {
+            pool.reset(threads);
+            threads = std::max(1, pool.size());
+            dispatcher.set_pool(&pool);
+        }
+    }
+
+    /* Measured 2026-12-03 (24 hardware threads, AVX-512), one step, ns per
+     * n^2 log2 n per band: 1: 1.0-1.3, 8: 0.31-0.34, 12: 0.26-0.31,
+     * 16: 0.26-0.31. 12 and 16 gain under 15 % on 8, so 8 leaves the other
+     * cores to the ray stages. */
+    static constexpr int kDefaultThreads = 8;
+
+    static T4FftPool& instance()
+    {
+        static T4FftPool* shared = new T4FftPool();
+        return *shared;
+    }
+};
+
 struct FftfreeExecutor {
-    /* Real multi-threading was attempted here (a shared WorkerPool +
-     * PoolDispatcher installed on all four plans, per fftfree's own
-     * threading model) and reverted after two independent failures found
-     * by direct testing, not speculation:
+    /* Threading history. Real multi-threading was attempted here (a shared
+     * WorkerPool + PoolDispatcher on all four plans) and reverted after two
+     * failures found by direct testing:
      *
      *   1. fftfree's own tests/restore_test.cpp, driving CooleyTukey through
-     *      a real WorkerPool-backed dispatcher at N=256, B=32, threads=4,
-     *      corrupts output in 3 of 5 runs (rel_err up to 0.996 against a
-     *      1e-3 tolerance) with nothing from this file involved -- a
-     *      genuine, reproducible race in the vendored CT kernel's threaded
-     *      execute-axis path.
-     *   2. Even with the CT plans left serial and only this file's own
-     *      disjoint-memory per-band loops (transpose, transfer multiply)
-     *      running through a WorkerPool, the broader test suite hit a
-     *      Windows access violation. Root cause not isolated -- each wave
-     *      region owns exactly one persistent, stateful arena/executor for
-     *      its lifetime (not many short-lived ones), so it isn't a simple
-     *      construct/destroy churn story; whatever's wrong is more subtle
-     *      than that and needs real investigation before threading this
-     *      again, not another guess.
+     *      a WorkerPool-backed dispatcher at N=256, B=32, threads=4, corrupts
+     *      output in 3 of 5 runs (rel_err up to 0.996): a race in the vendored
+     *      CT kernel's threaded execute-axis path.
+     *   2. With the CT plans serial and only this file's per-band loops
+     *      (transpose, transfer multiply) on a WorkerPool, the broader suite hit
+     *      a Windows access violation; root cause not isolated. fftfree's
+     *      WorkerPool has ONE job slot, so two callers sharing a pool without a
+     *      lock overwrite each other's job: a candidate cause.
      *
-     * Both are unresolved issues, not something fixable safely from this
-     * integration point within scope right now. Everything below
-     * runs single-threaded (proven correct across many repeated full-suite
-     * runs with zero failures). eigfft::PoolDispatcher itself was added to
-     * eigen_fft.hpp as a real fix (deduplicating three independent copies
-     * of the same class) and is harmless dead code from this file's
-     * perspective since nothing here installs it. */
+     * The race of 1 was WorkerPool::worker_loop re-joining a drained job
+     * (VENDORED_FROM.md), fixed 2026-12-03: the same restore_test case (CT,
+     * N=256, B=32, through a WorkerPool) then passed 20 of 20 runs at 4 and 8
+     * threads (rel_err 1.8e-7), so the CT measurement fallback keeps the pool.
+     *
+     * 2026-12-03: the plans run fftfree's Stockham kernel (not CT, so not the
+     * race of 1). Every pool job -- fftfree's kernel work and this file's
+     * packing, unpacking and transfer multiply (parallel_elements) -- goes
+     * through T4FftPool, which serializes callers (2). The output is the
+     * same to the bit at 1, 8 and 16 threads. Thread count: T4FftPool. */
     eigfft::PlanEnvironment<float> forward_x;
     eigfft::PlanEnvironment<float> forward_y;
     eigfft::PlanEnvironment<float> inverse_x;
@@ -162,24 +205,40 @@ struct FftfreeExecutor {
          * object's lifetime, not just until the cache fills up. */
         transfer_tables.reserve(64);
 
+        T4FftPool& shared = T4FftPool::instance();
         eigfft::PlanRuntimeConfig config;
-        /* Single-threaded: see the comment at the top of this struct for
-         * why real threading was tried and reverted. */
-        config.threads = 1;
+        /* Threads come from the shared pool (T4FftPool); the arena's thread
+         * capacity must match the pool so no worker id exceeds its scratch. */
+        config.threads = shared.threads;
         config.lanes =
             eigfft::Plan<float>::Limits::compile_time_max_lane_capacity();
         config.transpose_capacity = interleaved.size();
-        config.allow_outer_parallel = false;
+        config.allow_outer_parallel = shared.threads > 1;
         config.allow_inner_parallel = false;
         config.transform = 0;
         forward_x.initialize(nx, false, config);
         forward_y.initialize(ny, false, config);
         inverse_x.initialize(nx, true, config);
         inverse_y.initialize(ny, true, config);
-        forward_x.plan().use_kernel(eigfft::KernelKind::CooleyTukey);
-        forward_y.plan().use_kernel(eigfft::KernelKind::CooleyTukey);
-        inverse_x.plan().use_kernel(eigfft::KernelKind::CooleyTukey);
-        inverse_y.plan().use_kernel(eigfft::KernelKind::CooleyTukey);
+        /* fftfree's Stockham autosort kernel (hand-written, eigen_fft.hpp
+         * stockham_execute_axis), not Cooley-Tukey: measured 2026-12-03 at
+         * 2.7 vs 10.6 ns per point-stage, single thread, batched C2C, the
+         * same results to 6e-7. Selection must succeed: a plan that silently
+         * kept another kernel would change T4's cost without notice, so a
+         * refused kernel fails the plan (build_angular_spectrum_plan catches). */
+        /* SPECTRAL_T4_FFT_KERNEL=cooley-tukey selects the previous kernel, for
+         * measurement only (STUDIO_CALIBRATION_IMAGE_STANDARD.md 8.3). */
+        const char* kernel_env = std::getenv("SPECTRAL_T4_FFT_KERNEL");
+        const bool cooley_tukey = kernel_env
+            && std::string(kernel_env) == "cooley-tukey";
+        const auto kind = cooley_tukey ? eigfft::KernelKind::CooleyTukey
+                                       : eigfft::KernelKind::Stockham;
+        for (auto* env : {&forward_x, &forward_y, &inverse_x, &inverse_y})
+            if (!env->plan().use_kernel(kind))
+                throw std::runtime_error("fftfree refused the selected kernel");
+        if (shared.threads > 1)
+            for (auto* env : {&forward_x, &forward_y, &inverse_x, &inverse_y})
+                env->plan().set_dispatcher(&shared.dispatcher);
     }
 
     /* Runs both 1D-axis FFT passes (with the required per-band transposes)
@@ -201,60 +260,64 @@ struct FftfreeExecutor {
      * (transposing the whole (nx, ny*n_bands) block as one unit would
      * scramble band boundaries), but transposition is a memory-bound copy,
      * not FFT work, so looping it costs nothing like the FFT calls did. */
-    /* Transposes every band's (rows, cols) plane from src to dst. Each
-     * band's plane is disjoint (band stride = rows*cols), which would make
-     * this embarrassingly parallel -- but see the comment at the top of
-     * this struct: threading it is left for later, not attempted here. */
-    void transpose_bands_parallel(
-        const std::complex<float>* src, int rows, int cols,
-        std::complex<float>* dst, int n_bands, std::size_t plane)
+    /* Runs fn(start, end) over [0, total) on the shared pool (T4FftPool),
+     * which takes one job at a time, so callers take turns on its mutex.
+     * Every element is computed by the same expression whatever the thread
+     * count, so the result does not depend on it. */
+    static constexpr std::size_t kElementwiseChunk = 32768;
+    template <class Fn>
+    static void parallel_elements(std::size_t total, const Fn& fn)
     {
-        for (int b = 0; b < n_bands; ++b)
-            eigfft::detail::tiled_transpose_colmajor<float>(
-                src + static_cast<std::size_t>(b) * plane, rows, cols,
-                dst + static_cast<std::size_t>(b) * plane, 64, 128);
+        T4FftPool& shared = T4FftPool::instance();
+        if (shared.threads <= 1 || total <= kElementwiseChunk) {
+            fn(std::size_t{0}, total);
+            return;
+        }
+        std::lock_guard<std::mutex> pool_lock(shared.mutex);
+        shared.dispatcher.parallel_for(
+            total, kElementwiseChunk,
+            [&](std::size_t start, std::size_t end, int) { fn(start, end); });
     }
 
+    /* Both axes of every band in one call: fftfree's multi-plane 2D entry.
+     * With the Stockham kernel its axis-1 pass reads each band's rows in
+     * place (no transposes, no scratch plane) in one dispatch across all
+     * bands; the Cooley-Tukey measurement fallback keeps the transposes,
+     * threaded on the plan's dispatcher. Each band is a (nx rows, ny cols)
+     * ColMajor plane, band stride nx*ny. */
     void transform_core(int nx, int ny, int n_bands, bool inverse)
     {
-        using Complex = std::complex<float>;
-        const std::size_t plane = static_cast<std::size_t>(nx) * ny;
+        /* The shared pool runs one job at a time (T4FftPool). */
+        std::unique_lock<std::mutex> pool_lock;
+        T4FftPool& shared = T4FftPool::instance();
+        if (shared.threads > 1)
+            pool_lock = std::unique_lock<std::mutex>(shared.mutex);
 
         auto& axis0 = inverse ? inverse_x.plan() : forward_x.plan();
         auto& axis1 = inverse ? inverse_y.plan() : forward_y.plan();
-
-        Eigen::Map<FftMatrix> wide(
-            interleaved.data(), nx,
-            static_cast<Eigen::Index>(ny) * n_bands);
-        eigfft::fft_inplace_batched<float>(wide, axis0);
-
-        axis0.ensure_nd_workspace(
-            nx, static_cast<Eigen::Index>(ny) * n_bands);
-        Complex* scratch = axis0.transpose_buffer_data();
-        transpose_bands_parallel(
-            interleaved.data(), nx, ny, scratch, n_bands, plane);
-
-        Eigen::Map<FftMatrix> wide_t(
-            scratch, ny, static_cast<Eigen::Index>(nx) * n_bands);
-        eigfft::fft_inplace_batched<float>(wide_t, axis1);
-
-        transpose_bands_parallel(
-            scratch, ny, nx, interleaved.data(), n_bands, plane);
+        eigfft::fft_inplace_2d_planes<float>(
+            interleaved.data(), nx, ny, n_bands, axis0, axis1);
     }
 
     void pack_bands(const float* re, const float* im, std::size_t total)
     {
         if (interleaved.size() < total) interleaved.resize(total);
-        for (std::size_t i = 0; i < total; ++i)
-            interleaved[i] = {re[i], im[i]};
+        std::complex<float>* out = interleaved.data();
+        parallel_elements(total, [&](std::size_t start, std::size_t end) {
+            for (std::size_t i = start; i < end; ++i)
+                out[i] = {re[i], im[i]};
+        });
     }
 
     void unpack_bands(float* re, float* im, std::size_t total) const
     {
-        for (std::size_t i = 0; i < total; ++i) {
-            re[i] = interleaved[i].real();
-            im[i] = interleaved[i].imag();
-        }
+        const std::complex<float>* in = interleaved.data();
+        parallel_elements(total, [&](std::size_t start, std::size_t end) {
+            for (std::size_t i = start; i < end; ++i) {
+                re[i] = in[i].real();
+                im[i] = in[i].imag();
+            }
+        });
     }
 
     void transform_multiband(
@@ -274,7 +337,7 @@ struct FftfreeExecutor {
 
     /* Forward-transforms `n_bands` planes and leaves the spectrum resident
      * in `interleaved` instead of writing it back to re/im. Pairs with
-     * multiply_transfer_band_inplace() and hold_then_inverse() below to
+     * multiply_transfer_all_bands() and hold_then_inverse() below to
      * fuse the angular-spectrum transfer-function multiply directly onto
      * the FFT output. */
     void forward_then_hold(const float* re, const float* im,
@@ -286,35 +349,11 @@ struct FftfreeExecutor {
         transform_core(nx, ny, n_bands, false);
     }
 
-    /* Complex-multiplies one band's plane -- already resident in
-     * `interleaved` from forward_then_hold() -- by the transfer function
-     * described by `table`/`dir`, in place. Same math as the band_re/
-     * band_im loop it replaces, operating on the interleaved buffer
-     * directly so the caller never has to materialize the spectrum into
-     * separate re/im arrays just to multiply it. Index convention matches
-     * transfer_for(): index = y*nx + x. */
-    void multiply_transfer_band_inplace(
-        int band, int nx, int ny, const TransferTable& table, double dir)
-    {
-        const std::size_t plane = static_cast<std::size_t>(nx) * ny;
-        std::complex<float>* p =
-            interleaved.data() + static_cast<std::size_t>(band) * plane;
-        for (std::size_t index = 0; index < plane; ++index) {
-            const double transfer_re = table.t_cos[index];
-            const double transfer_im = dir * table.t_sin[index];
-            const double ar = p[index].real();
-            const double ai = p[index].imag();
-            p[index] = std::complex<float>(
-                static_cast<float>(ar * transfer_re - ai * transfer_im),
-                static_cast<float>(ar * transfer_im + ai * transfer_re));
-        }
-    }
-
-    /* Resolves every active band's transfer table, then multiplies each
-     * band's already-resident spectrum by its table -- the consolidated
-     * replacement for calling transfer_for() + multiply_transfer_band_
-     * inplace() per band from the band loop directly, shared by both
-     * angular_spectrum_exact and angular_spectrum_wide below.
+    /* Resolves every active band's transfer table, then complex-multiplies
+     * each band's already-resident spectrum by its table, in place, shared
+     * by both angular_spectrum_exact and angular_spectrum_wide below. The
+     * product is formed in double from the double table and rounded once to
+     * float. Index convention matches transfer_for(): index = y*nx + x.
      *
      * wavelengths_m[band] <= 0.0 marks an inactive band -- left untouched,
      * exactly as before: its already-zeroed spectrum passes through
@@ -333,12 +372,33 @@ struct FftfreeExecutor {
                     ? &transfer_for(nx, ny, dx, abs_dz, wavelength)
                     : nullptr;
         }
-        for (int band = 0; band < n_bands; ++band) {
-            const TransferTable* table =
-                band_tables_scratch[static_cast<std::size_t>(band)];
-            if (table)
-                multiply_transfer_band_inplace(band, nx, ny, *table, dir);
-        }
+        /* Every band's plane at once, on the shared pool. */
+        const std::size_t plane = static_cast<std::size_t>(nx) * ny;
+        const std::size_t total = plane * static_cast<std::size_t>(n_bands);
+        std::complex<float>* field = interleaved.data();
+        const TransferTable* const* tables = band_tables_scratch.data();
+        parallel_elements(total, [&](std::size_t start, std::size_t end) {
+            while (start < end) {
+                const std::size_t band = start / plane;
+                const std::size_t band_end = std::min(end, (band + 1) * plane);
+                const TransferTable* table = tables[band];
+                if (table) {
+                    const double* t_cos = table->t_cos.data();
+                    const double* t_sin = table->t_sin.data();
+                    for (std::size_t i = start; i < band_end; ++i) {
+                        const std::size_t index = i - band * plane;
+                        const double transfer_re = t_cos[index];
+                        const double transfer_im = dir * t_sin[index];
+                        const double ar = field[i].real();
+                        const double ai = field[i].imag();
+                        field[i] = std::complex<float>(
+                            static_cast<float>(ar * transfer_re - ai * transfer_im),
+                            static_cast<float>(ar * transfer_im + ai * transfer_re));
+                    }
+                }
+                start = band_end;
+            }
+        });
     }
 
     /* Inverse-transforms `interleaved` (already holding the post-multiply

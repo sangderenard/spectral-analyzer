@@ -299,8 +299,12 @@ def test_fixed_band_source_mode_seeds_both_components_and_full_coherence():
     p_field = tracer.wave_arena_field_snapshot(0, 0, 1, 0)
     s = np.asarray(s_field["re"]) + 1j*np.asarray(s_field["im"])
     p = np.asarray(p_field["re"]) + 1j*np.asarray(p_field["im"])
-    illuminated = np.abs(s) > float(np.max(np.abs(s))) * 1.0e-6
-    np.testing.assert_allclose(p[illuminated], 1j*s[illuminated], rtol=3e-5)
+    # p = i s to the float32 floor, measured against the field maximum
+    # (STUDIO_CALIBRATION_IMAGE_STANDARD.md 8.1: 1e-6 per step).  A per-pixel
+    # relative tolerance at pixels 1e-6 of the maximum held only while the
+    # transform commuted with i to the bit; FMA builds (AVX2/AVX-512) round the
+    # real and imaginary parts differently (2026-12-03: 1.8e-7 here).
+    assert np.abs(p - 1j*s).max() <= 1.0e-6*np.abs(s).max()
     arena = tracer.wave_arena_stats()[0]
     assert arena["lanes"][0]["coherence_id"] == coherence
     assert arena["field_active"][:2] == [1, 1]
@@ -1183,10 +1187,9 @@ def test_gpu_t1_routes_empty_space_continuous_cohort_to_t4():
         p_field = tracer.wave_arena_field_snapshot(0, 0, 1, lane)
         s = np.asarray(s_field["re"]) + 1j*np.asarray(s_field["im"])
         p = np.asarray(p_field["re"]) + 1j*np.asarray(p_field["im"])
-        illuminated = np.abs(s) > float(np.max(np.abs(s))) * 1.0e-6
-        np.testing.assert_allclose(
-            p[illuminated], 1j*s[illuminated], rtol=5e-5
-        )
+        # As in the fixed-band test: p = i s to the float32 floor against the
+        # field maximum (2026-12-03, AVX-512: up to 2.4e-7).
+        assert np.abs(p - 1j*s).max() <= 1.0e-6*np.abs(s).max()
     assert arena["boundary"]["output_ray_power"] == pytest.approx(
         arena["boundary"]["propagated_field_power"], rel=3.0e-5
     )

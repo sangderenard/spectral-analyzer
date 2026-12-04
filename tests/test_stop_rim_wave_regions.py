@@ -57,3 +57,34 @@ def test_a_patch_outside_the_assembly_is_refused():
         wave_context_nodes("p", 3, center_m=(.02, 3.99e-3, 0), axis=(1, 0, 0), radius_m=60e-6,
                            longitudinal_step_m=1e-6, longitudinal_steps=8, aperture_material=stop(),
                            aperture_center_m=(.02, 0, 0))
+
+
+def test_aperture_frame_is_the_native_arena_basis():
+    # ray_tracer.cpp WaveArena: x = axis x up, y = axis x x; up = +y unless the axis is near +-y.
+    for axis, up in (((0, 0, 1), (0, 1, 0)), ((1, 0, 0), (0, 1, 0)), ((0, 1, 0), (1, 0, 0))):
+        x, y, z = LivePhysicalAperture.frame(axis)
+        np.testing.assert_allclose(x, np.cross(axis, up)); np.testing.assert_allclose(y, np.cross(z, x))
+    x, y, _ = LivePhysicalAperture.frame((0, 0, 1))
+    np.testing.assert_allclose(x, (-1, 0, 0)); np.testing.assert_allclose(y, (0, -1, 0))
+
+
+@pytest.mark.parametrize("blades", (5, 6, 7))
+def test_iris_edge_patches_sit_on_the_blade_edges_in_the_arena_frame(blades):
+    from camera_software.optical_transport_graph import iris_edge_wave_regions
+    iris = LivePhysicalAperture.iris("iris", blade_count=blades, opening_radius_m=3e-4, assembly_radius_m=5e-4,
+                                     thickness_m=2e-6, rotation_rad=.1)
+    centre = np.array((.02, 1e-3, -2e-3)); axis = (1.0, 0.0, 0.0)
+    regions = iris_edge_wave_regions("iris", iris, centre, axis, patch_radius_m=25e-6,
+                                     longitudinal_step_m=1e-6, longitudinal_steps=4)
+    edge = np.linalg.norm(np.diff(iris.edge_segments()[0], axis=0))
+    assert len(regions) == blades * math.ceil(edge / 50e-6 - 1e-9)
+    ex, ey, ez = LivePhysicalAperture.frame(axis)
+    for _key, p in regions:
+        local = np.asarray(p["center_m"]) - centre
+        assert abs(local @ ez) < 1e-15 and p["aperture_center_m"] == tuple(centre)
+        lx, ly = local @ ex, local @ ey; out = np.array((lx, ly)) / math.hypot(lx, ly)
+        # open just inside the edge, blade just outside it
+        assert iris.open_mask(lx - 1e-6 * out[0], ly - 1e-6 * out[1])
+        assert not iris.open_mask(lx + 1e-6 * out[0], ly + 1e-6 * out[1])
+        nodes, _ = wave_context_nodes(_key, 1, **p)
+        assert next(n for n in nodes if n.key.endswith(".arena")).parameters["aperture_payload"][7] == 2.0

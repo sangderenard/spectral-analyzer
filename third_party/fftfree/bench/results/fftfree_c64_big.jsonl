@@ -1,0 +1,24 @@
+{"lib": "fftfree", "build": "msvc", "precision": "c64", "threads": 1, "bands": 8, "n": 4096, "seconds": 2.08098, "fwd_rel_err": 2.3e-07, "roundtrip_rel_err": 3.12e-07, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c64", "threads": 8, "bands": 8, "n": 4096, "seconds": 0.357629, "fwd_rel_err": 2.3e-07, "roundtrip_rel_err": 3.12e-07, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c64", "threads": 12, "bands": 8, "n": 4096, "seconds": 0.291461, "fwd_rel_err": 2.3e-07, "roundtrip_rel_err": 3.12e-07, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c64", "threads": 16, "bands": 8, "n": 4096, "seconds": 0.312976, "fwd_rel_err": 2.3e-07, "roundtrip_rel_err": 3.12e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c64", "threads": 1, "bands": 8, "n": 4096, "seconds": 1.70218, "fwd_rel_err": 2.18e-07, "roundtrip_rel_err": 3.96e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c64", "threads": 8, "bands": 8, "n": 4096, "seconds": 0.399562, "fwd_rel_err": 2.18e-07, "roundtrip_rel_err": 3.96e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c64", "threads": 24, "bands": 8, "n": 4096, "seconds": 0.377272, "fwd_rel_err": 2.18e-07, "roundtrip_rel_err": 3.96e-07, "inverse_scale": 1}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c64", "threads": 1, "bands": 8, "n": 4096, "seconds": 1.6116812000982463, "roundtrip_rel_err": 3.0110072657407727e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c64", "threads": 8, "bands": 8, "n": 4096, "seconds": 0.3668460000772029, "roundtrip_rel_err": 3.0110072657407727e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c64", "threads": 24, "bands": 8, "n": 4096, "seconds": 0.4134533000178635, "roundtrip_rel_err": 3.0110072657407727e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c64", "threads": 1, "bands": 8, "n": 4096, "seconds": 0.05205020005814731, "roundtrip_rel_err": 6.423816216738487e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c64", "threads": 1, "bands": 8, "n": 4096, "seconds": 0.23280479991808534, "roundtrip_rel_err": 6.423816216738487e-07}
+{"lib": "fftfree", "build": "msvc", "precision": "c64", "threads": 1, "bands": 32, "n": 2048, "seconds": 1.51012, "fwd_rel_err": 2.06e-07, "roundtrip_rel_err": 2.4e-07, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c64", "threads": 8, "bands": 32, "n": 2048, "seconds": 0.285578, "fwd_rel_err": 2.06e-07, "roundtrip_rel_err": 2.4e-07, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c64", "threads": 12, "bands": 32, "n": 2048, "seconds": 0.253756, "fwd_rel_err": 2.06e-07, "roundtrip_rel_err": 2.4e-07, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c64", "threads": 16, "bands": 32, "n": 2048, "seconds": 0.229546, "fwd_rel_err": 2.06e-07, "roundtrip_rel_err": 2.4e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c64", "threads": 1, "bands": 32, "n": 2048, "seconds": 1.68203, "fwd_rel_err": 2.22e-07, "roundtrip_rel_err": 3.02e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c64", "threads": 8, "bands": 32, "n": 2048, "seconds": 0.346361, "fwd_rel_err": 2.22e-07, "roundtrip_rel_err": 3.02e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c64", "threads": 24, "bands": 32, "n": 2048, "seconds": 0.313769, "fwd_rel_err": 2.22e-07, "roundtrip_rel_err": 3.02e-07, "inverse_scale": 1}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c64", "threads": 1, "bands": 32, "n": 2048, "seconds": 1.4709171000868082, "roundtrip_rel_err": 3.6037252471032843e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c64", "threads": 8, "bands": 32, "n": 2048, "seconds": 0.35095970006659627, "roundtrip_rel_err": 3.6037252471032843e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c64", "threads": 24, "bands": 32, "n": 2048, "seconds": 0.33258769987151027, "roundtrip_rel_err": 3.6037252471032843e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c64", "threads": 1, "bands": 32, "n": 2048, "seconds": 0.037321200128644705, "roundtrip_rel_err": 6.264788794396736e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c64", "threads": 1, "bands": 32, "n": 2048, "seconds": 0.23068749997764826, "roundtrip_rel_err": 6.264788794396736e-07}

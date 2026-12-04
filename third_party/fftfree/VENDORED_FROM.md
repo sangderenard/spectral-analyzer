@@ -122,7 +122,9 @@ against pocketfft C++ and MKL; the method and data are in `bench/README.md`.
   path's round trip is unchanged (c64 and c128, 1 and 8 threads, 512^2 to 2048^2, 1 and 8
   bands: 0.94-1.03x, within run-to-run noise), and fftfree's tests, `restore_test` and
   `threads_trace_test` pass. T4 uses the endpoints from 4 threads (`wave_t4.cpp`,
-  `transform_core`).
+  `transform_core`). In fftfree as `a4b44b7` (`claude/streaming-core`), merged onto
+  the C API sync as `feed85b`; every file here that fftfree also has (43) equals
+  `feed85b` apart from line endings.
 
 The useful T4-facing capabilities are:
 

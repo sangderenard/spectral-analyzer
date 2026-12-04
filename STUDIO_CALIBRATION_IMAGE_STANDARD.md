@@ -188,13 +188,26 @@ labelled uncalibrated until the `painted_iris` rows pass.
 | Talbot self-image | 0 (grating on grid frequencies) | 1024 @ 0.5 um | 0.8 s |
 | two-slit maxima positions (z = 400 um) | 0.03 um (0.1 % of the fringe spacing) | 131072 @ 0.125 um (1D) | 2 s |
 | Airy first dark ring | 0.9 nm of 16.84 um (5e-5), error bar 0.039 um | 8192 @ 0.125 um | 52 s |
-| on-axis intensity, Fresnel numbers 0.5-2.9 | 0.07-0.2 % (0.5 % at the on-axis minimum, z = 60 um), error bar 0.04-0.6 % | 8192 @ 0.0625 um | 314 s (6 distances) |
+| on-axis intensity, Fresnel numbers 0.5-2.9 | 0.0003-0.08 % (0.22 % at the on-axis minimum, z = 60 um), error bar 0.06-0.28 %, all PASS | 16384 @ 0.0625 um (1 mm window) near, 8192 @ 0.125 um far | 89 s (6 distances; 314 s before, 2026-12-03) |
+| on-axis intensity, 450 / 550 / 633 nm at z = 100 um | 0.05 / 0.07 / 0.04 %, error bar 0.07 / 0.07 / 0.3 % | 8192 @ 0.0625 um (512 um window) | 31 s (8 wavelengths) |
 | Fresnel on-axis minima positions | 0.008-0.014 %, error bar 0.0015 um | 4096 @ 0.125 um | in `z_sweep` |
 | near-field on-axis intensity, z >= 15 um | 0.010 I/I0 after Richardson | 4096 @ 0.125 um + 2048 @ 0.25 um | 981 s (100 distances) |
 
 The rows left INCONCLUSIVE (`undecided.txt`) are where the error bar is larger than a third of the
 tolerance at these grids. Each needs `samples_factor` times the resolution or window, and that
 factor sets its cost (8.3).
+
+Progressive refinement (`wave_t4_calibrations.refined`, 2026-12-04): an undecided row is refined
+again along the axis whose change costs more -- half the pitch, or twice the window -- until it is
+conclusive or the next value grid passes its memory cap; each row's JSON records the progression
+(grids, need, seconds, stop). The first version swapped the two changes (both - pitch holds the pitch
+and doubles the window), so window-limited rows were refined in pitch and their error bars stayed
+flat; corrected, the 450/550/633 nm rows became conclusive with one window doubling (error bars 23x,
+25x, 5x smaller) and `point_phase`'s phase need fell from 2612 to 188. Left INCONCLUSIVE, all at
+their memory caps: `airy` r = 6 um (1.5x, 8192 cap), `poisson_spot` z = 40 um (2.4x, 8192 cap: at
+16384 the disk mask, the 4.3 GB double transfer table and the pool buffer exhausted the machine),
+`point_phase` amplitude (1.9x) and phase (188x, ill-defined near the amplitude null), 16384 cap.
+Precision is not the limit: these error bars are 1e-3-5e-3 grid changes, float32 round-off 1e-7.
 
 ### 8.3 Cost model
 

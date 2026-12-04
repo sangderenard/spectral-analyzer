@@ -14,7 +14,7 @@ All wavelengths are in **micrometres (μm)**.  Distances are in metres.
 
 Material catalog
 ----------------
-air, BK7, SF5, SiO2, water, oil_immersion,
+air, BK7, SF5, SiO2, water, oil_immersion, NG1, NG3, NG9 (SCHOTT data sheets),
 flocking_black, aluminum_mirror, chrome_mirror, blackened_steel
 
 This catalog describes homogeneous bulk media used by camera geometry. It is
@@ -155,6 +155,7 @@ class OpticalMaterial:
 
 # Glass rows read their dispersion from the one glass catalog.
 from camera_designer.glass_catalog import glass as _catalog
+import datasheet_materials as _datasheet
 
 MATERIAL_CATALOG: dict[str, OpticalMaterial] = {
 
@@ -201,6 +202,26 @@ MATERIAL_CATALOG: dict[str, OpticalMaterial] = {
         B=(1.5, 0., 0.),
         C=(0.010, 0., 0.),
         tint=(0.7, 0.75, 0.5, 0.30)),
+
+    # SCHOTT neutral-density absorbing glasses (datasheet_materials.py holds the sheets;
+    # the canonical documents configs/materials/schott_ng*.yaml carry n and k per band).
+    # k here is the sheet's value at the d line, the one scalar this record has.
+    "NG1": OpticalMaterial(
+        name="NG1", n_d=_catalog("NG1").n_d,
+        B=_catalog("NG1").B,
+        C=_catalog("NG1").C,
+        k=float(_datasheet.extinction("schott_ng1", 587.5618)),
+        tint=(0.05, 0.05, 0.05, 0.9)),
+
+    "NG3": OpticalMaterial(
+        name="NG3", n_d=_datasheet.GLASSES["schott_ng3"]["n_d"],
+        k=float(_datasheet.extinction("schott_ng3", 587.5618)),
+        tint=(0.3, 0.3, 0.3, 0.6)),
+
+    "NG9": OpticalMaterial(
+        name="NG9", n_d=_datasheet.GLASSES["schott_ng9"]["n_d"],
+        k=float(_datasheet.extinction("schott_ng9", 587.5618)),
+        tint=(0.2, 0.2, 0.2, 0.7)),
 
     "flocking_black": OpticalMaterial(
         name="flocking_black", n_d=1.6,

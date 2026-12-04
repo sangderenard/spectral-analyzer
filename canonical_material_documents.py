@@ -247,6 +247,8 @@ def native_payload(document, *, profile_database=None):
         raise ValueError('spectral bands exceed native capacity or are not a list')
     known={'name','description','notes','gameplay','domain','albedo','albedo_rgb','pbr','roughness','smoothness','metallic','transmission','ior','opacity','emission','emission_rgb','ambient','spec_strength','shininess','grain','inner_color','bands','spectral_bands','enamel','texture_stack','reflectivity','diffusion','absorption','color_profile_name','emit_profile_name','emission_profile_name','remit_profile_name','color_profile_idx','emit_profile_idx','remit_profile_idx','reactive_shift_hz','mat_flags'}
     known.add('medium')
+    # Where each value came from (datasheet_materials.py); metadata, like notes.
+    known.add('provenance')
     uncompiled += [str(k) for k in source if k not in known]
     uncompiled += _nested_uncompiled(source)
     if 'medium' in source:

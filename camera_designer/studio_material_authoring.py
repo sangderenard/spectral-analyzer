@@ -11,6 +11,7 @@ SCENE_MATERIAL_CAPABILITIES = {
     "color_profile": "not consumed by Studio surface shader",
     "emission_profile": "requires spectral source adapter; RGB substitution forbidden",
     "notes": "metadata only",
+    "provenance": "metadata only",
     "gameplay": "metadata only",
 }
 

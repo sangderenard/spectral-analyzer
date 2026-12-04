@@ -5024,7 +5024,8 @@ struct PyRayTracer
                 static_cast<float*>(re.ptr),
                 static_cast<float*>(im.ptr)))
             throw std::runtime_error(
-                "T4 angular-spectrum step rejected its dimensions or lane count");
+                "T4 angular-spectrum step rejected its dimensions or lane count, "
+                "or could not allocate its FFT buffers or transfer table");
     }
 
     py::tuple t4_apply_rigid_field_interface(

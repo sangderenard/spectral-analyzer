@@ -473,15 +473,14 @@ bool angular_spectrum_exact(int nx,
      * so transforming them is harmless -- only the transfer-function
      * multiply, which would divide by that zero wavelength, must skip
      * them (multiply_transfer_all_bands does this internally). */
+    /* One guarded region: the transfer multiply allocates its table (4.3 GB of
+     * complex double at 16384^2), and an exception escaping this noexcept function
+     * terminated the process (2026-12-04, poisson_spot at 16384^2). */
     try {
         executor->forward_then_hold(re, im, nx, ny, B);
-    } catch (...) {
-        return false;
-    }
-    const double dir = signed_distance >= 0.0 ? 1.0 : -1.0;
-    executor->multiply_transfer_all_bands(
-        nx, ny, B, wavelengths_m, dx, std::abs(dz), dir);
-    try {
+        const double dir = signed_distance >= 0.0 ? 1.0 : -1.0;
+        executor->multiply_transfer_all_bands(
+            nx, ny, B, wavelengths_m, dx, std::abs(dz), dir);
         executor->hold_then_inverse(re, im, nx, ny, B);
     } catch (...) {
         return false;
@@ -519,19 +518,18 @@ bool angular_spectrum_wide(int bands,
     if (!executor) return false;
 
     const double signed_distance = direction_sign * dz;
+    /* One guarded region: the transfer multiply allocates its table (4.3 GB of
+     * complex double at 16384^2), and an exception escaping this noexcept function
+     * terminated the process (2026-12-04, poisson_spot at 16384^2). */
     try {
         executor->forward_then_hold(re, im, nx, ny, bands);
-    } catch (...) {
-        return false;
-    }
-    const double dir = signed_distance >= 0.0 ? 1.0 : -1.0;
-    /* Table resolution (sequential, cheap -- cohort lanes repeat a few
-     * distinct wavelengths so most lookups are cache hits) followed by the
-     * parallel per-band multiply, same as angular_spectrum_exact's
-     * UseFftfree path. */
-    executor->multiply_transfer_all_bands(
-        nx, ny, bands, wavelengths_m, dx, std::abs(dz), dir);
-    try {
+        const double dir = signed_distance >= 0.0 ? 1.0 : -1.0;
+        /* Table resolution (sequential, cheap -- cohort lanes repeat a few
+         * distinct wavelengths so most lookups are cache hits) followed by the
+         * parallel per-band multiply, same as angular_spectrum_exact's
+         * UseFftfree path. */
+        executor->multiply_transfer_all_bands(
+            nx, ny, bands, wavelengths_m, dx, std::abs(dz), dir);
         executor->hold_then_inverse(re, im, nx, ny, bands);
     } catch (...) {
         return false;

@@ -28,6 +28,7 @@ C_LINE_UM = 0.6562725   # hydrogen C line
 
 _SCHOTT_2017 = "SCHOTT Zemax catalog 2017-01-20b (via refractiveindex.info, read 2026-12-02)"
 _REPOSITORY = "repository glass table (Schott/Ohara catalog data), carried over unchanged"
+_SCHOTT_FILTER_2019 = "SCHOTT optical filter glass data sheet collection 11/2019 (sheet status 2018-12-03), read 2026-12-03"
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,9 @@ GLASSES = {g.name: g for g in (
     _g("N-LAK22", (1.14229781, 0.535138441, 1.04088385), (0.00585778594, 0.0198546147, 100.834017)),
     _g("N-SF10", (1.62153902, 0.256287842, 1.64447552), (0.0122241457, 0.0595736775, 147.468793), _SCHOTT_2017),
     _g("N-BAK4", (1.28834642, 0.132817724, 0.945395373), (0.00779980626, 0.0315631177, 105.965875), _SCHOTT_2017),
+    # Neutral-density filter glass. Its absorption lives in datasheet_materials (the
+    # configs/materials schott_ng1 document); the Sellmeier law is valid 440-1550 nm.
+    _g("NG1", (0.8361, 0.4344, 0.8624), (1.081e-2, 1.1185e-2, 100.0), _SCHOTT_FILTER_2019),
 )}
 
 # Earlier spellings in this repository, each naming one catalogued glass.

@@ -28,6 +28,7 @@ refined grid (``refined`` measures that grid last); ``picture`` draws one calibr
 from __future__ import annotations
 
 import math
+import time
 
 import numpy as np
 
@@ -36,6 +37,14 @@ from .studio_transport_calibrations import _info, _row as _transport_row
 
 def _sig(values):
     return [float(f"{v:.6g}") for v in np.atleast_1d(np.asarray(values, float))]
+
+
+def _need(expected, tol, relative=True):
+    """``need`` for ``refined``: the largest samples_factor of rows (value, error bar) gated at
+    ``tol`` (relative to ``expected`` unless relative=False), by the rule of ``_row``."""
+    bound = (tol * np.abs(np.asarray(expected, float)) if relative
+             else np.full(np.shape(expected), float(tol)))
+    return lambda value, change: float(np.max((np.asarray(change, float) / (bound / 3)) ** 2))
 
 
 def _row(name, measured, expected, se, tol, relative=True, **extra):
@@ -99,23 +108,47 @@ def grid(n, dx):
     return np.meshgrid(c, c)
 
 
+def _pixel(planes, y, x, band=0):
+    """One complex sample of propagate(..., planes=True)'s (re, im), as complex128."""
+    re, im = planes
+    return complex(float(re[band, y, x]), float(im[band, y, x]))
+
+
 def area_mask(inside, n, dx, oversample=8):
-    """Area fraction of each pixel inside a region (anti-aliased hard aperture)."""
+    """Area fraction of each pixel inside a region (anti-aliased hard aperture), by the rule of
+    the native aperture painter (wave_t4.cpp aperture_material_exact): a cell whose centre and
+    four corners agree is taken whole; the rest are measured on an oversample x oversample
+    lattice.  Only the cells an edge crosses pay for the lattice (2026-12-03: 13x faster than
+    measuring every cell, the same mask to the bit for the disk and annulus at 4096^2)."""
     sub = (np.arange(oversample) + 0.5) / oversample - 0.5
-    acc = np.zeros((n, n), np.float64)
+    sy, sx = np.meshgrid(sub * dx, sub * dx, indexing="ij")
+    sy = sy.ravel(); sx = sx.ravel()
+    out = np.empty((n, n), np.float64)
     c = (np.arange(n) - n // 2) * dx
+    h = 0.5 * dx
     block = 256                                   # rows per block: temporaries stay block-sized
+    cells = 16384                                 # edge cells per lattice batch
     for r0 in range(0, n, block):
         x, y = np.meshgrid(c, c[r0:r0 + block])
-        part = acc[r0:r0 + block]
-        for sy in sub:
-            for sx in sub:
-                part += inside(x + sx * dx, y + sy * dx)
-    return acc / oversample ** 2
+        centre = np.asarray(inside(x, y), bool)
+        whole = np.ones_like(centre)
+        for ox, oy in ((-h, -h), (h, -h), (-h, h), (h, h)):
+            whole &= np.asarray(inside(x + ox, y + oy), bool) == centre
+        part = centre.astype(np.float64)
+        iy, ix = np.nonzero(~whole)
+        for s in range(0, len(iy), cells):
+            ey, ex = iy[s:s + cells], ix[s:s + cells]
+            X = x[ey, ex][:, None] + sx[None, :]
+            Y = y[ey, ex][:, None] + sy[None, :]
+            part[ey, ex] = np.asarray(inside(X, Y), np.float64).sum(axis=1) / oversample ** 2
+        out[r0:r0 + block] = part
+    return out
 
 
-def propagate(field, dx, dz, wavelengths_m, *, fresh=True, tr=None):
-    """One native T4 step of a (bands, h, w) complex field."""
+def propagate(field, dx, dz, wavelengths_m, *, fresh=True, tr=None, planes=False):
+    """One native T4 step of a (bands, h, w) complex field.  planes=True returns T4's own float32
+    (re, im) planes instead of a complex128 copy: a measure that reads a few pixels does not pay
+    a full-grid complex128 array (4 GiB at 16384^2), and the values it reads are the same."""
     # Memory: the kernel's planes are float32, so they are built straight from the input (no
     # complex128 copy of a real mask) and the result is filled in place (one array, no temporaries).
     field = np.asarray(field)
@@ -128,24 +161,76 @@ def propagate(field, dx, dz, wavelengths_m, *, fresh=True, tr=None):
     tr = tr if tr is not None else tracer(wavelengths_m)
     tr.t4_angular_spectrum_step(bands, w, h, float(dx), float(abs(dz)), 1 if dz >= 0 else -1,
                                 np.asarray(wavelengths_m, np.float64), re, im)
+    if planes:
+        return re, im
     out = np.empty((bands, h, w), np.complex128)
     out.real = re; out.imag = im
     return out
 
 
-def refined(measure, n, dx):
+def refined(measure, n, dx, need=None, max_value_n=16384):
     """(value, base value, error bar).  T4's window is periodic and sampled, so both are refined:
     base (n, dx); half the pitch (2n, dx/2); twice the window (2n, dx); both (4n, dx/2).  The
     value is the doubly refined one; the error bar is the larger change made by the last
-    refinement along either axis."""
+    refinement along either axis.
+
+    Progressive refinement (2026-12-03): with ``need(value, change)`` -> the largest
+    ``samples_factor`` of the rows these values make for an error bar ``change``, a result that
+    is not yet conclusive (need > 1) is refined again along the axis whose change costs more:
+    half the pitch, or twice the window.  Two of the next four grids are ones already measured.
+    It stops when conclusive, or when the next value grid would pass ``max_value_n`` (memory);
+    ``_GRID['progression']`` records every value grid, its need and seconds, and the stop."""
     _GRID.clear()
-    _GRID.update(base_n=int(n), base_dx_m=float(dx), value_n=4 * int(n), value_dx_m=float(dx) / 2,
-                 value_window_m=2.0 * n * dx)
-    base = np.asarray(measure(n, dx), float)
-    pitch = np.asarray(measure(2 * n, dx / 2), float)
-    window = np.asarray(measure(2 * n, dx), float)
-    both = np.asarray(measure(4 * n, dx / 2), float)
-    return both, base, np.maximum(np.abs(both - pitch), np.abs(both - window))
+    seen = {}
+    def at(nn, h):
+        key = (int(nn), float(h))
+        if key not in seen:
+            seen[key] = np.asarray(measure(nn, h), float)
+        return seen[key]
+    progression = []
+    last = None
+    while True:
+        t0 = time.time()
+        try:
+            base = at(n, dx)
+            pitch = at(2 * n, dx / 2)
+            window = at(2 * n, dx)
+            both = at(4 * n, dx / 2)
+        except (RuntimeError, MemoryError) as exc:
+            # A refinement the machine cannot hold (T4 raises when its FFT buffers or
+            # transfer table cannot be allocated): keep the last conclusive-or-not level and
+            # record why it stopped. The first level has nothing to fall back on.
+            if last is None:
+                raise
+            progression[-1]["stop"] = f"next value grid {4 * int(n)} could not be allocated: {exc}"
+            _GRID.update(last[3])
+            _GRID["progression"] = progression
+            return last[:3]
+        # both - window: same window (2n dx), half the pitch -> the pitch's change.
+        # both - pitch: same pitch (dx/2), twice the window -> the window's change.
+        d_pitch = np.abs(both - window); d_window = np.abs(both - pitch)
+        se = np.maximum(d_pitch, d_window)
+        _GRID.update(base_n=int(n), base_dx_m=float(dx), value_n=4 * int(n), value_dx_m=float(dx) / 2,
+                     value_window_m=2.0 * n * dx)
+        if need is None:
+            return both, base, se
+        last = (both, base, se, dict(_GRID))
+        factor = float(need(both, se))
+        step = {"value_n": 4 * int(n), "value_dx_m": float(dx) / 2, "value_window_m": 2.0 * n * dx,
+                "samples_factor": round(factor, 3), "seconds": round(time.time() - t0, 1)}
+        progression.append(step)
+        if factor <= 1.0:
+            step["stop"] = "conclusive"
+            break
+        if 8 * n > max_value_n:
+            step["stop"] = f"next value grid {8 * n} passes the {max_value_n} memory cap"
+            break
+        if float(need(both, d_pitch)) >= float(need(both, d_window)):
+            n, dx = 2 * n, dx / 2          # pitch-limited: half the pitch, same window
+        else:
+            n = 2 * n                      # window-limited: twice the window, same pitch
+    _GRID["progression"] = progression
+    return both, base, se
 
 
 def rs_quadrature(points, aperture, weights, z, lam, chunk=4096):
@@ -187,12 +272,15 @@ def rs_on_axis(lam=550e-9, a=8e-6, zs=(40e-6, 60e-6, 90e-6, 116.4e-6, 150e-6, 25
     def measure_at(subset):
         def measure(n, dx):
             u0 = area_mask(lambda x, y: np.hypot(x, y) < a, n, dx)
-            return [abs(propagate(u0, dx, z, [lam])[0, n // 2, n // 2]) ** 2 for z in subset]
+            return [abs(_pixel(propagate(u0, dx, z, [lam], planes=True), n // 2, n // 2)) ** 2 for z in subset]
         return measure
+    def exact_at(z):
+        R = math.hypot(z, a)
+        return 1 + (z / R) ** 2 - 2 * (z / R) * math.cos(k * (R - z))
     parts, grids = [], []
     for sub, n, dx in ((near, 2048, 0.125e-6), (far, 2048, 0.25e-6)):
         if sub:
-            parts.append(refined(measure_at(sub), n, dx))
+            parts.append(refined(measure_at(sub), n, dx, need=_need([exact_at(z) for z in sub], .02)))
             grids += [dict(_GRID, wavelength_m=lam)] * len(sub)
     fine = np.concatenate([p[0] for p in parts]); se = np.concatenate([p[2] for p in parts])
     FIELDS["rs_on_axis"] = dict(lam=lam, a=a, z=np.asarray(near + far), measured=fine, se=se)
@@ -369,7 +457,10 @@ def airy(lam=550e-9, radius=4e-6, z=200e-6, mount=30e-6):
         return [dark(xr, row), *(np.interp(q, xr, row) / row[0] for q in (3e-6, 6e-6, 9e-6))]
     # Window 0.5 -> 1 mm (scan 0.26 -> 2 mm, 2026-12-03); the material edge is a pixel-centre
     # occupancy, so the pitch refinement carries its first-order staircase.
-    fine, base, se = refined(measure, 2048, 0.25e-6)
+    # Its half-pixel shift is a full-grid numpy FFT: a 16384^2 value grid would pass 20 GB.
+    airy_need = lambda v, ch: max(_need([1e6 * expected[0]], .01)(1e6 * v[:1], 1e6 * ch[:1]),
+                                  _need(expected[1:], .02)(v[1:], ch[1:]))
+    fine, base, se = refined(measure, 2048, 0.25e-6, need=airy_need, max_value_n=8192)
     FIELDS["airy"].update(lam=lam, radius=radius, z=z, r_exact=rr, exact=ref / ref[0], dark=fine[0],
                           dark_exact=expected[0])
     rows = [_row("first dark ring radius (um) vs exact Rayleigh-Sommerfeld", 1e6 * fine[0], 1e6 * expected[0],
@@ -885,15 +976,21 @@ def point_phase(lam=550e-9, a=2e-6, z=50e-6, zones=3):
     ref = rs_quadrature(np.column_stack([rs, np.zeros_like(rs)]), samples, weights, z, lam)
     ref = ref / ref[0]
     def measure(n, dx):
-        u = propagate(area_mask(lambda X, Y: np.hypot(X, Y) < a, n, dx), dx, z, [lam])[0]
+        re, im = propagate(area_mask(lambda X, Y: np.hypot(X, Y) < a, n, dx), dx, z, [lam], planes=True)
         idx = np.round(rs / dx).astype(int)
-        ratio = u[n // 2, n // 2 + idx] / u[n // 2, n // 2]
+        row = re[0, n // 2].astype(np.float64) + 1j * im[0, n // 2].astype(np.float64)
+        ratio = row[n // 2 + idx] / row[n // 2]
         return np.concatenate([ratio.real, ratio.imag])
     # The hole spreads widely (N_F = 0.15): a 128 um window moves the field 0.5 %, 512 um
     # converges (512 -> 1024 um changes it 2e-4); 0.25 um pitch is within 3e-4 of 0.125 um.
-    fine, base, se = refined(measure, 2048, 0.25e-6)
+    m = len(rs)
+    def phase_need(v, ch):
+        ratio = v[:m] + 1j * v[m:]; s = np.hypot(ch[:m], ch[m:])
+        return max(float(np.max((s / np.abs(ratio) / (1e-3 / 3)) ** 2)),
+                   float(np.max((s / (.01 * np.abs(ref) / 3)) ** 2)))
+    fine, base, se = refined(measure, 2048, 0.25e-6, need=phase_need)
     g = dict(_GRID, wavelength_m=lam)
-    m = len(rs); ratio = fine[:m] + 1j * fine[m:]
+    ratio = fine[:m] + 1j * fine[m:]
     phase = np.angle(ratio * np.conj(ref)); se_phase = np.hypot(se[:m], se[m:]) / np.abs(ratio)
     FIELDS["point_phase"] = dict(r=rs, t4=ratio, exact=ref)
     return [
@@ -994,14 +1091,17 @@ def poisson_spot(lam=550e-9, a=8e-6, zs=(40e-6, 116.4e-6, 250e-6)):
         def measure(n, dx):
             disk = 1.0 - area_mask(lambda X, Y: np.hypot(X, Y) < a, n, dx)
             tr = tracer([lam])
-            return [abs(propagate(disk, dx, z, [lam], tr=tr)[0, n // 2, n // 2]) ** 2 for z in subset]
+            return [abs(_pixel(propagate(disk, dx, z, [lam], tr=tr, planes=True), n // 2, n // 2)) ** 2 for z in subset]
         return measure
     rows = []
     fines = []
     for sub, n, dx in ((near, 2048, 0.125e-6), (far, 2048, 0.25e-6)):
         if not sub:
             continue
-        fine, base, se = refined(measure_at(sub), n, dx)
+        # 8192 cap (as airy): at 16384 the float64 disk mask, T4's 4.3 GB double transfer table
+        # and the pool buffer exhausted the 31 GB machine and the native step aborted (2026-12-04).
+        fine, base, se = refined(measure_at(sub), n, dx, need=_need([z * z / (z * z + a * a) for z in sub], .01),
+                                 max_value_n=8192)
         g = dict(_GRID, wavelength_m=lam)
         fines += list(fine)
         rows += [_row(f"on-axis intensity behind the disk at z = {z * 1e6:g} um vs z^2 / (z^2 + a^2)", f,
@@ -1061,8 +1161,9 @@ def wavelengths(lams_nm=(405, 450, 500, 550, 600, 633, 650, 780), a=8e-6, z=100e
         lam = nm * 1e-9; k = 2 * math.pi / lam; R = math.hypot(z, a)
         exact = 1 + (z / R) ** 2 - 2 * (z / R) * math.cos(k * (R - z))
         def measure(n, dx, lam=lam):
-            return [abs(propagate(area_mask(lambda X, Y: np.hypot(X, Y) < a, n, dx), dx, z, [lam])[0, n // 2, n // 2]) ** 2]
-        fine, base, se = refined(measure, 1024, 0.125e-6)
+            return [abs(_pixel(propagate(area_mask(lambda X, Y: np.hypot(X, Y) < a, n, dx), dx, z, [lam], planes=True),
+                               n // 2, n // 2)) ** 2]
+        fine, base, se = refined(measure, 1024, 0.125e-6, need=_need([exact], .02))
         measured.append(float(fine[0]))
         rows.append(_row(f"{nm} nm: on-axis intensity at z = {z * 1e6:g} um vs exact Rayleigh-Sommerfeld", fine[0], exact,
                          se[0], .02, grid=dict(_GRID, wavelength_m=lam)))

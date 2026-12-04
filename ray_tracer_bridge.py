@@ -1300,11 +1300,12 @@ def build_complex_reflectances(
 #     8..11: ior_imag, _pad, _pad, _pad
 #
 # The tracer derives the per-band reflectance phase from the complex IOR
-# (``r_F = (1 - n) / (1 + n)``) and multiplies it by ``reflectance_mag``.
-# To reproduce a target complex reflectance ``r = re + j·im`` exactly, set
-# ``n = (1 - r) / (1 + r)`` and ``reflectance_mag = |r|``: the tracer's
-# ``r_F`` then equals ``r`` and the recombined ``r_used = |r| · exp(i·arg r)``
-# matches the input.
+# (``r_F = (1 - n) / (1 + n)``) and multiplies it by sqrt(slot 2): slot 2 is
+# POWER reflectance (2026-12-04, as the material library fills it). To
+# reproduce a target complex reflectance ``r = re + j·im`` exactly, set
+# ``n = (1 - r) / (1 + r)`` and slot 2 = ``|r|^2``: the tracer's ``r_F`` then
+# equals ``r`` and the recombined ``r_used = |r| · exp(i·arg r)`` matches the
+# input.
 #
 # This helper bakes that transform plus per-tri byte-keyed deduplication so
 # legacy callers that hand us per-tri spectral arrays can hand the new ctor
@@ -1421,7 +1422,7 @@ def per_tri_spectral_to_mat_buf(
     rec = np.zeros((n_tri, _MAX_SPECTRAL_BANDS, 12), np.float32)
     rec[:, :n_bands, 0]  = freq_hz[None, :].astype(np.float32)
     rec[:, :n_bands, 1]  = bw[None, :].astype(np.float32)
-    rec[:, :n_bands, 2]  = mag.astype(np.float32)
+    rec[:, :n_bands, 2]  = (mag * mag).astype(np.float32)     # power; tracer takes sqrt
     rec[:, :n_bands, 3]  = transm.astype(np.float32)
     rec[:, :n_bands, 4]  = diff.astype(np.float32)
     rec[:, :n_bands, 5]  = emis.astype(np.float32)

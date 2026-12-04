@@ -12,6 +12,7 @@ SCENE_MATERIAL_CAPABILITIES = {
     "emission_profile": "requires spectral source adapter; RGB substitution forbidden",
     "notes": "metadata only",
     "provenance": "metadata only",
+    "surface_spectrum": "spectral_bands: Studio surfaces read the band reflectance",
     "gameplay": "metadata only",
 }
 

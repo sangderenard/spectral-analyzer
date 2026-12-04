@@ -203,10 +203,17 @@ conclusive or the next value grid passes its memory cap; each row's JSON records
 (grids, need, seconds, stop). The first version swapped the two changes (both - pitch holds the pitch
 and doubles the window), so window-limited rows were refined in pitch and their error bars stayed
 flat; corrected, the 450/550/633 nm rows became conclusive with one window doubling (error bars 23x,
-25x, 5x smaller) and `point_phase`'s phase need fell from 2612 to 188. Left INCONCLUSIVE, all at
-their memory caps: `airy` r = 6 um (1.5x, 8192 cap), `poisson_spot` z = 40 um (2.4x, 8192 cap: at
-16384 the disk mask, the 4.3 GB double transfer table and the pool buffer exhausted the machine),
-`point_phase` amplitude (1.9x) and phase (188x, ill-defined near the amplitude null), 16384 cap.
+25x, 5x smaller) and `point_phase`'s phase need fell from 2612 to 188. Memory (later 2026-12-04):
+one 16384^2 step peaked at 15.4 GiB committed -- a full double transfer table (4.3 GB per
+distance and wavelength) and four full-field FFT transpose scratches (8 GiB) the Stockham kernel
+never reads. T4 now holds the transfer table on the quarter |fx| <= nx/2, |fy| <= ny/2 (H depends
+on kx^2 + ky^2 only; 1.07 GB, the same doubles, the field the same to the bit) and lets fftfree's
+arena resizer grow the transpose scratch only if the Cooley-Tukey fallback runs; masks are
+float32 (exact multiples of 1/64). 7.4 GiB per 16384^2 step. With the 8192 caps lifted, `airy`
+(1.53x -> 0.023x) and `poisson_spot` z = 40 / 116 um (2.4x -> 0.15x) PASS at 16384. Left
+INCONCLUSIVE at the 16384 cap: `point_phase` amplitude (1.9x) and phase (188x, ill-defined near the
+amplitude null); one more level (32768^2, about 20 GiB of a 31 GB machine) cuts the phase need
+about 4x, not the 14x it needs.
 Precision is not the limit: these error bars are 1e-3-5e-3 grid changes, float32 round-off 1e-7.
 
 ### 8.3 Cost model

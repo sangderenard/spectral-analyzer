@@ -111,7 +111,15 @@ struct FftfreeExecutor {
      * elementwise complex multiply. Backward propagation is the conjugate:
      * the sign multiplies t_sin at apply time. Evanescent components decay
      * by exp(-|dz|sqrt(-kz2)) regardless of direction, stored in t_cos with
-     * t_sin = 0, exactly as the analytic loop produced. */
+     * t_sin = 0, exactly as the analytic loop produced.
+     *
+     * H depends on kx and ky only through kx^2 + ky^2, and the signed
+     * frequency index of a bin is f or f - n, so H(x, y) = H(|fx|, |fy|):
+     * the table holds the quarter 0 <= |fx| <= nx/2, 0 <= |fy| <= ny/2
+     * ((nx/2+1)(ny/2+1) entries, row stride nx/2+1), the same doubles the
+     * full plane held. 2026-12-04: a full double plane was 4.3 GB at
+     * 16384^2 per (distance, wavelength); the quarter is 1.07 GB, and the
+     * product is the same to the bit. */
     struct TransferTable {
         double distance = -1.0;
         double wavelength = -1.0;
@@ -157,24 +165,25 @@ struct FftfreeExecutor {
                 });
         }
         constexpr double tau = 6.283185307179586476925286766559;
-        const std::size_t plane =
-            static_cast<std::size_t>(nx) * ny;
+        const int qx = nx / 2 + 1, qy = ny / 2 + 1;
+        const std::size_t quarter = static_cast<std::size_t>(qx) * qy;
         slot->distance = abs_dz;
         slot->wavelength = wavelength;
         slot->pitch = dx;
         slot->last_use = transfer_clock;
-        slot->t_cos.resize(plane);
-        slot->t_sin.resize(plane);
+        /* Release a recycled slot's storage before the new one exists. */
+        std::vector<double>().swap(slot->t_cos);
+        std::vector<double>().swap(slot->t_sin);
+        slot->t_cos.resize(quarter);
+        slot->t_sin.resize(quarter);
         const double k = tau / wavelength;
-        for (int y = 0; y < ny; ++y) {
-            const int fy = y <= ny / 2 ? y : y - ny;
+        for (int fy = 0; fy < qy; ++fy) {
             const double ky = tau * fy / (static_cast<double>(ny) * dx);
-            for (int x = 0; x < nx; ++x) {
-                const int fx = x <= nx / 2 ? x : x - nx;
+            for (int fx = 0; fx < qx; ++fx) {
                 const double kx = tau * fx / (static_cast<double>(nx) * dx);
                 const double kz2 = k * k - kx * kx - ky * ky;
                 const std::size_t index =
-                    static_cast<std::size_t>(y) * nx + x;
+                    static_cast<std::size_t>(fy) * qx + fx;
                 if (kz2 >= 0.0) {
                     const double phase = abs_dz * std::sqrt(kz2);
                     slot->t_cos[index] = std::cos(phase);
@@ -213,7 +222,12 @@ struct FftfreeExecutor {
         config.threads = shared.threads;
         config.lanes =
             eigfft::Plan<float>::Limits::compile_time_max_lane_capacity();
-        config.transpose_capacity = interleaved.size();
+        /* No transpose scratch up front: the Stockham kernel reads each
+         * band's rows in place and never uses it, and fftfree's arena
+         * resizer (PlanEnvironment::ResizeArena) grows axis 0's on first use
+         * if the Cooley-Tukey measurement fallback runs. 2026-12-04: a
+         * full-field scratch in each of the four plans was 8 GiB at 16384^2. */
+        config.transpose_capacity = 0;
         config.allow_outer_parallel = shared.threads > 1;
         config.allow_inner_parallel = false;
         config.transform = 0;
@@ -378,7 +392,8 @@ struct FftfreeExecutor {
      * each band's already-resident spectrum by its table, in place, shared
      * by both angular_spectrum_exact and angular_spectrum_wide below. The
      * product is formed in double from the double table and rounded once to
-     * float. Index convention matches transfer_for(): index = y*nx + x.
+     * float. Pixel (x, y), index y*nx + x, reads the quarter table at
+     * (|fx|, |fy|) = (min(x, nx-x), min(y, ny-y)), row stride nx/2+1.
      *
      * wavelengths_m[band] <= 0.0 marks an inactive band -- left untouched,
      * exactly as before: its already-zeroed spectrum passes through
@@ -402,6 +417,9 @@ struct FftfreeExecutor {
         const std::size_t total = plane * static_cast<std::size_t>(n_bands);
         std::complex<float>* field = interleaved.data();
         const TransferTable* const* tables = band_tables_scratch.data();
+        const std::size_t row = static_cast<std::size_t>(nx);
+        const std::size_t qx = row / 2 + 1;
+        const std::size_t ny_size = static_cast<std::size_t>(ny);
         parallel_elements(total, [&](std::size_t start, std::size_t end) {
             while (start < end) {
                 const std::size_t band = start / plane;
@@ -410,15 +428,25 @@ struct FftfreeExecutor {
                 if (table) {
                     const double* t_cos = table->t_cos.data();
                     const double* t_sin = table->t_sin.data();
+                    std::size_t y = (start - band * plane) / row;
+                    std::size_t x = (start - band * plane) - y * row;
+                    const double* c_row = t_cos + std::min(y, ny_size - y) * qx;
+                    const double* s_row = t_sin + std::min(y, ny_size - y) * qx;
                     for (std::size_t i = start; i < band_end; ++i) {
-                        const std::size_t index = i - band * plane;
-                        const double transfer_re = t_cos[index];
-                        const double transfer_im = dir * t_sin[index];
+                        const std::size_t ax = std::min(x, row - x);
+                        const double transfer_re = c_row[ax];
+                        const double transfer_im = dir * s_row[ax];
                         const double ar = field[i].real();
                         const double ai = field[i].imag();
                         field[i] = std::complex<float>(
                             static_cast<float>(ar * transfer_re - ai * transfer_im),
                             static_cast<float>(ar * transfer_im + ai * transfer_re));
+                        if (++x == row) {
+                            x = 0; ++y;
+                            const std::size_t ay = std::min(y, ny_size - y);
+                            c_row = t_cos + ay * qx;
+                            s_row = t_sin + ay * qx;
+                        }
                     }
                 }
                 start = band_end;

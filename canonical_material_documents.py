@@ -249,6 +249,10 @@ def native_payload(document, *, profile_database=None):
     known.add('medium')
     # Where each value came from (datasheet_materials.py); metadata, like notes.
     known.add('provenance')
+    # Studio reads the surface reflectance from the band list (SURFACE_SPECTRUM_GLSL mode 3).
+    known.add('surface_spectrum')
+    if 'surface_spectrum' in source and (source['surface_spectrum']!='spectral_bands' or not bands):
+        raise ValueError("surface_spectrum: only 'spectral_bands', with authored bands, is defined")
     uncompiled += [str(k) for k in source if k not in known]
     uncompiled += _nested_uncompiled(source)
     if 'medium' in source:

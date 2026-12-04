@@ -189,6 +189,7 @@ spectral_bands:
   diffuse_frac: 1.0
   ior_real: 1.5
   ior_imag: 0.0
+surface_spectrum: spectral_bands
 provenance:
 - property: reflectance
   grade: plot-read
@@ -200,5 +201,5 @@ provenance:
   note: not published; 1.5 sets only the native tracer's reflection phase
 notes: 50 um aluminium foil with a matte black surface. Thorlabs gives total reflectance only; diffuse_frac
   1 is the model. Acktar's comparison page quotes 3-5 %. reflectivity is the D65 luminous reflectance
-  Y; pbr albedo is the spectrum's linear sRGB. Band reflectance is power reflectance. The native tracer's
-  dielectric branch multiplies field amplitude by it (power R^2); see datasheet_materials.py.
+  Y; pbr albedo is the spectrum's linear sRGB. Band reflectance is power reflectance; the native tracer's
+  field amplitude is its square root.

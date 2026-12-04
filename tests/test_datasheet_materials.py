@@ -93,13 +93,61 @@ def test_optical_material_catalog_carries_the_sheet(key):
         float(dm.absorption_coefficient(key, 587.5618)) * 1e-3, rel=1e-9)
 
 
-@pytest.mark.parametrize("key", [pytest.param(k, marks=pytest.mark.xfail(
-    strict=True, reason="Studio surfaces carry a 3-coefficient sigmoid spectrum fitted to the "
-                        "albedo; BFP1's 1.8 % blue rise at 400 nm is outside that family"))
-    if k == "thorlabs_bfp1_flocked_paper" else k for k in dm.SURFACES])
+def _studio_material_reflectance(rows, frequency):
+    """studio_boundary_media.studio_material_bracket + studio_material_reflectance, the GLSL
+    rule SURFACE_SPECTRUM_GLSL mode 3 evaluates: linear between the bracketing positive rows,
+    a row within 1e-4 (log) taken exactly, clamped to the end rows."""
+    f = rows[:, 0]; live = f > 0
+    out = []
+    for nu in np.atleast_1d(frequency):
+        error = np.where(live, np.abs(np.log(nu / np.where(live, f, 1.0))), np.inf)
+        if error.min() < 1e-4:
+            out.append(rows[error.argmin(), 2]); continue
+        below = np.where(live & (f <= nu))[0]; above = np.where(live & (f >= nu))[0]
+        lo = below[f[below].argmax()] if below.size else None
+        hi = above[f[above].argmin()] if above.size else None
+        if lo is None or hi is None:
+            out.append(rows[hi if lo is None else lo, 2]); continue
+        t = (nu - f[lo]) / (f[hi] - f[lo])
+        out.append((1 - t) * rows[lo, 2] + t * rows[hi, 2])
+    return np.clip(np.array(out), 0.0, 1.0)
+
+
+@pytest.mark.parametrize("key", dm.SURFACES)
 def test_studio_surface_spectrum_is_the_data_sheet(key):
-    from camera_designer.spectral_upsampling import reflectance_at
-    compiled, _ = _rows(key)
-    lam = np.linspace(400, 700, 31)
-    error = np.abs(reflectance_at(compiled.payload["albedo_rgb"], lam) - dm.reflectance(key, lam))
+    """Studio's surface spectrum is the band reflectance itself (mode 3), on Studio's three
+    transport lines and, through the appended knot rows, at any continuous frequency."""
+    from camera_designer.spectral_sensor_basis import FIXED3_WAVELENGTHS_NM
+    load_default_library()
+    compiled = native_payload(read_material_document(key))
+    db = MaterialDatabase(); db.register(key, compiled.payload)
+    assert db.build_tensors()["pbr"][0, 15] == 3.0
+    grid = dm.C_M_S / (np.asarray(FIXED3_WAVELENGTHS_NM, float) * 1e-9)
+    rows = db.build_mat_buf(freq_hz=grid).reshape(-1, 12)
+    lam = np.linspace(400, 700, 61)
+    studio = _studio_material_reflectance(rows, dm.C_M_S / (lam * 1e-9))
+    error = np.abs(studio - dm.reflectance(key, lam))
     assert np.all(error <= dm.reflectance_tolerance(key, lam)), (lam[error.argmax()], error.max())
+
+
+def test_surface_spectrum_requires_bands():
+    load_default_library()
+    doc = read_material_document("vantablack").with_field(("spectral_bands",), [])
+    with pytest.raises(ValueError, match="surface_spectrum"):
+        native_payload(doc)
+
+
+def test_histogram_bands_resolve_to_the_bin_values():
+    """SpectralHistogram.to_spectral_bands: the summed band list resolves to each bin's value
+    at its centre (one Gaussian per bin, amplitudes solved), not 1.25x a flat histogram."""
+    from spectral_material import SpectralHistogram, nm_to_hz
+    edges = np.array([nm_to_hz(nm) for nm in (780, 700, 620, 560, 500, 450, 400, 380)])
+    values = np.array([0.78, 0.84, 0.88, 0.86, 0.90, 0.94, 0.91])
+    for v in (np.full(7, 0.5), values):
+        bands = SpectralHistogram.from_array(edges, v).to_spectral_bands()
+        centres = 0.5 * (edges[:-1] + edges[1:])
+        db = MaterialDatabase(); db.register("histogram", {"name": "histogram", "spectral_bands": [
+            dict(center_hz=b.center_hz, bandwidth_hz=b.bandwidth_hz, reflectance=b.reflectance)
+            for b in bands]})
+        rows = db.build_mat_buf(freq_hz=centres).reshape(-1, 12)[:len(centres)]
+        assert np.allclose(rows[:, 2], v, atol=1e-6)

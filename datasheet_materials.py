@@ -16,11 +16,14 @@ Projection into the library's band list
 ``MaterialDatabase.build_mat_buf`` resolves a band list at any transport frequency f as
     summed fields (reflectance, transmittance):  sum_i a_i g_i(f)
     averaged fields (ior_real, ior_imag):         sum_i a_i g_i(f) / sum_i g_i(f)
-with g_i(f) = exp(-(f - c_i)^2 / (2 bandwidth_i^2)). The lobes here sit at ``LOBE_COUNT``
-centres evenly spaced in frequency over ``LOBE_RANGE_NM`` with bandwidth 0.6 x spacing
-(the comb's ripple is below 1e-3), and the amplitudes are fitted (non-negative least
-squares for summed fields, least squares for averaged ones) so the resolved value is
-the data sheet's value at every wavelength. A lobe's own number is a coefficient, not
+with g_i(f) = exp(-(f - c_i)^2 / (2 bandwidth_i^2)). The lobes sit at centres evenly
+spaced in frequency, one set per class (``LOBES``): surfaces 24 over 350-860 nm with
+bandwidth 0.6 x spacing (the comb's ripple is below 1e-3); glass 32 over 350-820 nm with
+bandwidth 1.0 x spacing, the set that holds the steep NG3/NG9 UV edge closest. The
+amplitudes are fitted so the resolved value is the data sheet's value at every wavelength:
+non-negative least squares for summed fields; least squares for ior_real; and for ior_imag,
+non-negative least squares in relative error (k spans the UV edge), weighted 1 over
+``CHECK_RANGE_NM`` and 0.1 outside it. A lobe's own number is a coefficient, not
 a reading; ``resolved()`` gives the reading, and tests/test_datasheet_materials.py holds
 every resolved value to its data sheet within the data's own uncertainty.
 
@@ -32,10 +35,9 @@ The surface reflectance is the normal-incidence Fresnel of n + ik. Surface absor
 reflectance, no transmission, no Beer-Lambert.
 
 Power, not amplitude: ``reflectance`` is power reflectance (the SpectralBand meaning,
-absorption = 1 - R - T). The native tracer's dielectric branch (ray_material.comp.glsl
-mat_refl_complex, ray_tracer.cpp mat_refl_complex) multiplies the field amplitude by this
-number, so its power reflectance is R squared; that is the tracer's open question,
-recorded in the documents' notes, not corrected here.
+absorption = 1 - R - T). Every consumer reads it so: Studio, T5's endpoint BSDF, and since
+2026-12-04 the native tracer's dielectric branch (ray_material.comp.glsl and ray_tracer.cpp
+mat_refl_complex, mat_refl_for_ray), whose field amplitude is sqrt(R).
 """
 from __future__ import annotations
 
@@ -45,11 +47,11 @@ from pathlib import Path
 import numpy as np
 
 C_M_S = 299792458.0
-LOBE_COUNT = 24
-LOBE_RANGE_NM = (350.0, 860.0)
-LOBE_WIDTH = 0.6                     # bandwidth / centre spacing
+# One lobe set per class: (count, range nm, bandwidth / centre spacing).
+LOBES = dict(surface=(24, (350.0, 860.0), 0.6), glass=(32, (350.0, 820.0), 1.0))
 CHECK_RANGE_NM = (380.0, 780.0)      # where resolved values are held to the data sheet
-ABSORPTION_RESOLUTION = 0.015        # band-list resolution of alpha, relative (absorption_tolerance)
+ABSORPTION_RESOLUTION = 0.009        # band-list resolution of alpha, relative (absorption_tolerance)
+OUTSIDE_CHECK_WEIGHT = 0.1           # ior_imag fit weight outside CHECK_RANGE_NM
 MATERIAL_DIRECTORY = Path(__file__).resolve().parent / "configs" / "materials"
 
 SCHOTT_SHEETS = ("SCHOTT optical filter glass data sheet collection 11/2019, sheet status "
@@ -224,38 +226,51 @@ def reflectance(key, wavelength_nm):
 
 # --------------------------------------------------------------------------- projection
 
-def lobe_centres_hz():
-    lo, hi = C_M_S / (np.array(LOBE_RANGE_NM[::-1]) * 1e-9)
-    return np.linspace(lo, hi, LOBE_COUNT)
+def _lobe_set(key):
+    return LOBES["glass" if key in GLASSES else "surface"]
 
 
-def lobe_bandwidth_hz():
-    c = lobe_centres_hz()
-    return LOBE_WIDTH * (c[1] - c[0])
+def lobe_centres_hz(key):
+    count, (lo_nm, hi_nm), _ = _lobe_set(key)
+    return np.linspace(C_M_S / (hi_nm * 1e-9), C_M_S / (lo_nm * 1e-9), count)
 
 
-def _fit_grid_hz():
-    lo, hi = C_M_S / (np.array(LOBE_RANGE_NM[::-1]) * 1e-9)
-    return np.linspace(lo, hi, 4 * 512)
+def lobe_bandwidth_hz(key):
+    c = lobe_centres_hz(key)
+    return _lobe_set(key)[2] * (c[1] - c[0])
 
 
-def _gauss(f_hz):
-    c = lobe_centres_hz(); s = lobe_bandwidth_hz()
+def _fit_grid_hz(key):
+    _, (lo_nm, hi_nm), _ = _lobe_set(key)
+    return np.linspace(C_M_S / (hi_nm * 1e-9), C_M_S / (lo_nm * 1e-9), 4 * 512)
+
+
+def _gauss(key, f_hz):
+    c = lobe_centres_hz(key); s = lobe_bandwidth_hz(key)
     return np.exp(-0.5 * ((np.asarray(f_hz, float)[:, None] - c[None, :]) / s) ** 2)
 
 
-def _fit_summed(values):
+def _fit_summed(key, values):
     from scipy.optimize import nnls
-    G = _gauss(_fit_grid_hz())
+    G = _gauss(key, _fit_grid_hz(key))
     scale = float(np.max(np.abs(values))) or 1.0
     a, _ = nnls(G, np.asarray(values, float) / scale)
     return a * scale
 
 
-def _fit_averaged(values):
-    G = _gauss(_fit_grid_hz()); W = G / G.sum(1, keepdims=True)
+def _fit_averaged(key, values):
+    G = _gauss(key, _fit_grid_hz(key)); W = G / G.sum(1, keepdims=True)
     a, *_ = np.linalg.lstsq(W, np.asarray(values, float), rcond=None)
     return a
+
+
+def _fit_extinction(key, k):
+    """ior_imag: non-negative, least squares in relative error, weighted to CHECK_RANGE_NM."""
+    from scipy.optimize import lsq_linear
+    f = _fit_grid_hz(key); lam = C_M_S / f * 1e9
+    G = _gauss(key, f); W = G / G.sum(1, keepdims=True)
+    w = np.where((lam >= CHECK_RANGE_NM[0]) & (lam <= CHECK_RANGE_NM[1]), 1.0, OUTSIDE_CHECK_WEIGHT)
+    return lsq_linear(W * (w / k)[:, None], w, bounds=(0.0, np.inf)).x
 
 
 def resolved(bands, wavelength_nm, field):
@@ -274,17 +289,18 @@ def _round(x, digits=6):
 
 
 def bands(key):
-    lam = C_M_S / _fit_grid_hz() * 1e9
-    centres, width = lobe_centres_hz(), lobe_bandwidth_hz()
+    lam = C_M_S / _fit_grid_hz(key) * 1e9
+    centres, width = lobe_centres_hz(key), lobe_bandwidth_hz(key)
+    count = len(centres)
     if key in GLASSES:
         n = refractive_index(key, lam); k = extinction(key, lam); R = fresnel_normal(n, k)
-        fields = dict(reflectance=_fit_summed(R), transmittance=_fit_summed(1.0 - R),
-                      ior_real=_fit_averaged(n), ior_imag=_fit_averaged(k))
+        fields = dict(reflectance=_fit_summed(key, R), transmittance=_fit_summed(key, 1.0 - R),
+                      ior_real=_fit_averaged(key, n), ior_imag=_fit_extinction(key, k))
         diffuse = 0.0
     else:
         R = reflectance(key, lam)
-        fields = dict(reflectance=_fit_summed(R), transmittance=np.zeros(LOBE_COUNT),
-                      ior_real=np.full(LOBE_COUNT, 1.5), ior_imag=np.zeros(LOBE_COUNT))
+        fields = dict(reflectance=_fit_summed(key, R), transmittance=np.zeros(count),
+                      ior_real=np.full(count, 1.5), ior_imag=np.zeros(count))
         diffuse = SURFACES[key]["diffuse_frac"]
     out = []
     for i, c in enumerate(centres):
@@ -324,9 +340,11 @@ def reflectance_tolerance(key, wavelength_nm):
 
 def absorption_tolerance(key, wavelength_nm):
     """How closely the band list holds alpha: ``ABSORPTION_RESOLUTION`` of alpha. Averaged
-    Gaussian lobes ~17 nm wide cannot follow NG3's steep 380-400 nm edge or its 10 nm
-    wiggles closer than 1.3 % (32 lobes or narrower ones do not do better; measured
-    2026-12-04). The sheet itself gives tau_i to 4 digits as 'reference values'."""
+    Gaussian lobes are smooth; the sheet's alpha bends by up to 40 % per 10 nm row on NG3's
+    and NG9's 380-400 nm UV edge, and the closest a well-conditioned non-negative lobe set
+    comes there is 0.88 % (glass ``LOBES``; 24 lobes held 1.26 %; unconstrained fits reach
+    0.5 % only with coefficients 1e6 x k that cancel, measured 2026-12-04). Elsewhere the
+    lobes hold alpha to 0.2 %. The sheet itself gives tau_i to 4 digits as 'reference values'."""
     return ABSORPTION_RESOLUTION * absorption_coefficient(key, wavelength_nm)
 
 
@@ -344,8 +362,8 @@ def surface_albedo(key):
 _HEADER = ("# Generated by datasheet_materials.py from manufacturer data sheet tables.\n"
            "# Do not edit: change the tables there and run `python datasheet_materials.py`.\n")
 
-_POWER_NOTE = ("Band reflectance is power reflectance. The native tracer's dielectric branch "
-               "multiplies field amplitude by it (power R^2); see datasheet_materials.py.")
+_POWER_NOTE = ("Band reflectance is power reflectance; the native tracer's field amplitude "
+               "is its square root.")
 
 
 def document(key):
@@ -393,6 +411,9 @@ def document(key):
             pbr=dict(albedo=[_round(v, 4) for v in np.clip(albedo, 0.0, 1.0)], roughness=1.0,
                      metallic=0.0, transmission=0.0, opacity=1.0, emission_rgb=[0.0, 0.0, 0.0]),
             spectral_bands=bands(key),
+            # Studio reads this band reflectance itself (SURFACE_SPECTRUM_GLSL mode 3), not a
+            # three-coefficient sigmoid of the albedo, which cannot hold BFP1's blue/NIR rises.
+            surface_spectrum="spectral_bands",
             provenance=[
                 dict(property="reflectance", grade=s["grade"], source=s["source"],
                      note=(f"total reflectance at {s['aoi_deg']:g} deg AOI, read to "

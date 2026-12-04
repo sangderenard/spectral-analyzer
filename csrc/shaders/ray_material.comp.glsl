@@ -89,7 +89,7 @@
  *
  * MatBand  (MAT_BAND_STRIDE = 12 floats per band per material,
  *           row = mat_idx * MAT_FULL_BANDS + band_idx):
- *   [0]  center_hz     [1]  bandwidth_hz   [2]  reflectance_mag  [3]  transmittance
+ *   [0]  center_hz     [1]  bandwidth_hz   [2]  reflectance (power) [3] transmittance
  *   [4]  diffuse_frac  [5]  emission       [6]  reemission       [7]  ior_real
  *   [8]  ior_imag      [9] reactive_shift_hz [10] ggx_alpha [11] metallic
  */
@@ -285,9 +285,10 @@ vec2 mat_refl_complex(int mat, int b) {
          * reflectance, making k inert in the magnitude reduction.) */
         return vec2(rr, ri);
     }
-    /* Dielectric (k≈0): authored amplitude reflectance magnitude, Fresnel
-     * phase only — preserves RGB-tinted reflectance for non-metals. */
-    float mag = max(0.0, mat_band_field(mat, b, 2, 0.0));
+    /* Dielectric (k≈0): slot 2 is POWER reflectance R; amplitude sqrt(R),
+     * Fresnel phase only — preserves RGB-tinted reflectance for non-metals
+     * (ray_tracer.cpp mat_refl_complex; 2026-12-04, was R, i.e. power R^2). */
+    float mag = sqrt(max(0.0, mat_band_field(mat, b, 2, 0.0)));
     float len = sqrt(rr * rr + ri * ri);
     if (len <= 1.0e-12) return vec2(mag, 0.0);
     return mag * vec2(rr, ri) / len;

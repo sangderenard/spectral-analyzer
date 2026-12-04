@@ -18,180 +18,236 @@ pbr:
   - 0.0
   - 0.0
 spectral_bands:
-- center_hz: 348595881000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0319563
-  transmittance: 0.742083
+- center_hz: 365600559000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0343854
+  transmittance: 0.798492
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 0.000101725
-- center_hz: 370680838000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0260299
-  transmittance: 0.604462
+  ior_imag: 9.78377e-05
+- center_hz: 381437633000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.00285214
+  transmittance: 0.0662319
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 9.08393e-05
-- center_hz: 392765794000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0280689
-  transmittance: 0.651812
+  ior_imag: 8.73849e-05
+- center_hz: 397274708000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0263714
+  transmittance: 0.612393
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 8.89001e-05
-- center_hz: 414850751000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0271527
-  transmittance: 0.630536
+  ior_imag: 8.71939e-05
+- center_hz: 413111783000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.00919689
+  transmittance: 0.213569
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 8.67824e-05
-- center_hz: 436935707000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0275979
-  transmittance: 0.640874
+  ior_imag: 9.02212e-05
+- center_hz: 428948858000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.021905
+  transmittance: 0.508673
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 9.81528e-05
-- center_hz: 459020664000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0273771
-  transmittance: 0.635748
+  ior_imag: 8.40028e-05
+- center_hz: 444785933000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0123556
+  transmittance: 0.286919
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 0.000110082
-- center_hz: 481105620000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0274872
-  transmittance: 0.638303
+  ior_imag: 0.000111057
+- center_hz: 460623008000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0196119
+  transmittance: 0.455424
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 0.0001049
-- center_hz: 503190577000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0274323
-  transmittance: 0.637028
+  ior_imag: 0.000110442
+- center_hz: 476460083000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0140622
+  transmittance: 0.32655
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 0.000108339
-- center_hz: 525275533000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0274596
-  transmittance: 0.637663
+  ior_imag: 0.000102969
+- center_hz: 492297158000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0183166
+  transmittance: 0.425346
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 0.00010128
-- center_hz: 547360490000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0274461
-  transmittance: 0.63735
+  ior_imag: 0.000107703
+- center_hz: 508134233000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0150603
+  transmittance: 0.349729
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 9.5409e-05
-- center_hz: 569445446000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0274526
-  transmittance: 0.637499
+  ior_imag: 0.000109214
+- center_hz: 523971307000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0175373
+  transmittance: 0.407248
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 9.42937e-05
-- center_hz: 591530402000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.02745
-  transmittance: 0.637439
+  ior_imag: 0.000101214
+- center_hz: 539808382000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0156774
+  transmittance: 0.364057
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 9.12712e-05
-- center_hz: 613615359000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.02745
-  transmittance: 0.637439
+  ior_imag: 9.61921e-05
+- center_hz: 555645457000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0170403
+  transmittance: 0.395706
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 8.71119e-05
-- center_hz: 635700315000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0274526
-  transmittance: 0.637499
+  ior_imag: 9.43912e-05
+- center_hz: 571482532000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0160873
+  transmittance: 0.373576
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 8.1014e-05
-- center_hz: 657785272000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0274461
-  transmittance: 0.63735
+  ior_imag: 9.50135e-05
+- center_hz: 587319607000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0166909
+  transmittance: 0.387594
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 8.0468e-05
-- center_hz: 679870228000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0274596
-  transmittance: 0.637663
+  ior_imag: 9.11134e-05
+- center_hz: 603156682000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0163983
+  transmittance: 0.3808
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 8.28573e-05
-- center_hz: 701955185000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0274323
-  transmittance: 0.637028
+  ior_imag: 9.10168e-05
+- center_hz: 618993757000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0163983
+  transmittance: 0.3808
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 8.34263e-05
-- center_hz: 724040141000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0274872
-  transmittance: 0.638303
+  ior_imag: 8.28914e-05
+- center_hz: 634830832000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0166909
+  transmittance: 0.387594
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 8.4857e-05
-- center_hz: 746125098000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0273771
-  transmittance: 0.635748
+  ior_imag: 8.60166e-05
+- center_hz: 650667906000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0160873
+  transmittance: 0.373576
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 8.47354e-05
-- center_hz: 768210054000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0275979
-  transmittance: 0.640874
+  ior_imag: 7.11883e-05
+- center_hz: 666504981000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0170403
+  transmittance: 0.395706
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 9.2347e-05
-- center_hz: 790295011000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0271527
-  transmittance: 0.630536
+  ior_imag: 9.19762e-05
+- center_hz: 682342056000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0156774
+  transmittance: 0.364057
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 0.000119627
-- center_hz: 812379967000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0280689
-  transmittance: 0.651812
+  ior_imag: 7.15468e-05
+- center_hz: 698179131000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0175373
+  transmittance: 0.407248
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 0.000117875
-- center_hz: 834464924000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0260299
-  transmittance: 0.604462
+  ior_imag: 9.59827e-05
+- center_hz: 714016206000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0150603
+  transmittance: 0.349729
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 0.000147905
+  ior_imag: 6.99123e-05
+- center_hz: 729853281000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0183166
+  transmittance: 0.425346
+  diffuse_frac: 0.0
+  ior_real: 1.51
+  ior_imag: 0.000101586
+- center_hz: 745690356000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0140622
+  transmittance: 0.32655
+  diffuse_frac: 0.0
+  ior_real: 1.51
+  ior_imag: 6.45307e-05
+- center_hz: 761527431000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0196119
+  transmittance: 0.455424
+  diffuse_frac: 0.0
+  ior_real: 1.51
+  ior_imag: 0.000112936
+- center_hz: 777364506000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0123556
+  transmittance: 0.286919
+  diffuse_frac: 0.0
+  ior_real: 1.51
+  ior_imag: 6.04512e-05
+- center_hz: 793201580000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.021905
+  transmittance: 0.508673
+  diffuse_frac: 0.0
+  ior_real: 1.51
+  ior_imag: 0.000185969
+- center_hz: 809038655000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.00919688
+  transmittance: 0.213569
+  diffuse_frac: 0.0
+  ior_real: 1.51
+  ior_imag: 4.63428e-05
+- center_hz: 824875730000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0263714
+  transmittance: 0.612393
+  diffuse_frac: 0.0
+  ior_real: 1.51
+  ior_imag: 0.000191131
+- center_hz: 840712805000000.0
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.00285214
+  transmittance: 0.0662319
+  diffuse_frac: 0.0
+  ior_real: 1.51
+  ior_imag: 0.000107389
 - center_hz: 856549880000000.0
-  bandwidth_hz: 13250973900000.0
-  reflectance: 0.0319563
-  transmittance: 0.742083
+  bandwidth_hz: 15837074900000.0
+  reflectance: 0.0343854
+  transmittance: 0.798492
   diffuse_frac: 0.0
   ior_real: 1.51
-  ior_imag: 0.000199582
+  ior_imag: 0.000246688
 provenance:
 - property: ior_imag
   grade: tabulated
   source: SCHOTT optical filter glass data sheet collection 11/2019, sheet status 2018-12-03; https://www.schott.com/en-se/products/optical-filter-glass/-/media/project/onex/products/o/optical-filter-glass/downloads/schott-datasheet-collection-filter-en_112019.pdf
     (read 2026-12-03)
-  note: band list holds alpha to 1.5%; k = alpha lambda / 4 pi, alpha = -ln(tau_i) / d, tau_i every 10
+  note: band list holds alpha to 0.9%; k = alpha lambda / 4 pi, alpha = -ln(tau_i) / d, tau_i every 10
     nm at d = 1 mm, linear in wavelength between rows
 - property: ior_real
   grade: tabulated
@@ -205,5 +261,5 @@ provenance:
   note: normal-incidence Fresnel of n + ik per surface; sheet reflection factor P_d = 0.921 = (1 - R)^2
 notes: 'SCHOTT NG3 absorbing glass, density 2.44 g/cm3. A volume medium: tag its mesh with boundary media
   so Studio applies Beer-Lambert from k (studio_medium_transmittance). At 550 nm alpha = 22.1 /cm. pbr
-  albedo is the neutral surface Fresnel 0.0413. Band reflectance is power reflectance. The native tracer''s
-  dielectric branch multiplies field amplitude by it (power R^2); see datasheet_materials.py.'
+  albedo is the neutral surface Fresnel 0.0413. Band reflectance is power reflectance; the native tracer''s
+  field amplitude is its square root.'

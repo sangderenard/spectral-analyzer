@@ -114,16 +114,29 @@ def _pixel(planes, y, x, band=0):
     return complex(float(re[band, y, x]), float(im[band, y, x]))
 
 
+def _power(re, im=None, block=1024):
+    """sum(re^2 + im^2) of float32 planes, accumulated in float64 a row block at a time."""
+    re = re.reshape(-1, re.shape[-1]); im = None if im is None else im.reshape(-1, im.shape[-1])
+    total = 0.0
+    for r0 in range(0, re.shape[0], block):
+        a = re[r0:r0 + block].astype(np.float64); total += float(np.einsum("ij,ij->", a, a))
+        if im is not None:
+            b = im[r0:r0 + block].astype(np.float64); total += float(np.einsum("ij,ij->", b, b))
+    return total
+
+
 def area_mask(inside, n, dx, oversample=8):
     """Area fraction of each pixel inside a region (anti-aliased hard aperture), by the rule of
     the native aperture painter (wave_t4.cpp aperture_material_exact): a cell whose centre and
     four corners agree is taken whole; the rest are measured on an oversample x oversample
     lattice.  Only the cells an edge crosses pay for the lattice (2026-12-03: 13x faster than
-    measuring every cell, the same mask to the bit for the disk and annulus at 4096^2)."""
+    measuring every cell, the same mask to the bit for the disk and annulus at 4096^2).
+    float32: every value is a multiple of 1/oversample^2, exact in float32, and T4's planes are
+    float32 (2026-12-04: 1 GiB at 16384^2, not 2)."""
     sub = (np.arange(oversample) + 0.5) / oversample - 0.5
     sy, sx = np.meshgrid(sub * dx, sub * dx, indexing="ij")
     sy = sy.ravel(); sx = sx.ravel()
-    out = np.empty((n, n), np.float64)
+    out = np.empty((n, n), np.float32)
     c = (np.arange(n) - n // 2) * dx
     h = 0.5 * dx
     block = 256                                   # rows per block: temporaries stay block-sized
@@ -155,7 +168,8 @@ def propagate(field, dx, dz, wavelengths_m, *, fresh=True, tr=None, planes=False
     if field.ndim == 2:
         field = field[None]
     bands, h, w = field.shape
-    re = np.ascontiguousarray(np.real(field), np.float32)
+    # T4 overwrites re/im in place: re is always a copy, never the caller's float32 mask.
+    re = np.array(np.real(field), np.float32, order="C", copy=True)
     im = (np.ascontiguousarray(np.imag(field), np.float32) if np.iscomplexobj(field)
           else np.zeros((bands, h, w), np.float32))
     tr = tr if tr is not None else tracer(wavelengths_m)
@@ -433,34 +447,45 @@ def airy(lam=550e-9, radius=4e-6, z=200e-6, mount=30e-6):
         sel = np.flatnonzero((r > 10e-6) & (r < 19e-6)); return peak(r, -prof, sel[np.argmax(-prof[sel])])
     expected = [dark(rr, ref), *(ref[np.searchsorted(rr, q)] / ref[0] for q in (3e-6, 6e-6, 9e-6))]
     def measure(n, dx):
-        x, y = grid(n, dx); r = np.hypot(x, y)
-        # Light only inside the plate (a margin keeps every lit pixel on the plate for either
-        # centring convention): the hole in an otherwise opaque infinite screen.
-        re = (r < mount - 4e-6).astype(np.float32)[None].copy(); im = np.zeros_like(re)
-        p_in = float((re.astype(np.float64) ** 2).sum())
+        # Memory (2026-12-04): float32 planes stepped in place, the plate built in row blocks,
+        # and the half-pixel shift a single-precision in-place FFT with separable phases --
+        # about 5 GiB at 16384^2 where full-grid float64/complex128 temporaries passed 20 GB.
+        c = (np.arange(n) - n // 2) * dx
+        re = np.empty((1, n, n), np.float32)
+        for r0 in range(0, n, 1024):
+            # Light only inside the plate (a margin keeps every lit pixel on the plate for either
+            # centring convention): the hole in an otherwise opaque infinite screen.
+            re[0, r0:r0 + 1024] = np.hypot(c[None, :], c[r0:r0 + 1024, None]) < mount - 4e-6
+        im = np.zeros_like(re)
+        p_in = _power(re)
         tr = tracer([lam])
         tr.t4_apply_aperture_material(1, n, n, dx, aperture.thickness_m, 1, np.asarray([lam]),
                                       aperture.wave_payload(), re, im)
-        p_mat = float((re.astype(np.float64) ** 2 + im.astype(np.float64) ** 2).sum())
-        u = propagate(re + 1j * im, dx, z, [lam], tr=tr)[0]
-        p_out = float((np.abs(u) ** 2).sum())
+        p_mat = _power(re, im)
+        tr.t4_angular_spectrum_step(1, n, n, float(dx), float(abs(z)), 1 if z >= 0 else -1,
+                                    np.asarray([lam], np.float64), re, im)
+        p_out = _power(re, im)
         LEDGER["airy"] = {"in": 1.0, "transmitted_by_material": p_mat / p_in, "absorbed_by_material": 1 - p_mat / p_in,
                           "after_propagation": p_out / p_in, "hole_area_fraction": radius ** 2 / (mount - 4e-6) ** 2}
+        u = np.empty((n, n), np.complex64); u.real = re[0]; u.imag = im[0]
+        del re, im
         # Native centres the plate at (n - 1) / 2; move that centre onto index n // 2 by an exact
         # (band-limited, periodic) half-pixel shift before reading the radial profile.
-        k = np.fft.fftfreq(n); KX, KY = np.meshgrid(k, k)
-        u = np.fft.ifft2(np.fft.fft2(u) * np.exp(-1j * math.pi * (KX + KY)))
-        row = np.abs(u[n // 2, n // 2:]) ** 2; xr = np.arange(len(row)) * dx
+        import scipy.fft as sfft
+        shift = np.exp(-1j * math.pi * np.fft.fftfreq(n)).astype(np.complex64)
+        u = sfft.fft2(u, overwrite_x=True, workers=8)
+        u *= shift[None, :]; u *= shift[:, None]
+        u = sfft.ifft2(u, overwrite_x=True, workers=8)
+        row = np.abs(u[n // 2, n // 2:]).astype(np.float64) ** 2; xr = np.arange(len(row)) * dx
         h = int(round(28e-6 / dx))
-        FIELDS["airy"] = dict(image=np.abs(u[n // 2 - h:n // 2 + h, n // 2 - h:n // 2 + h]) ** 2 / row[0],
+        FIELDS["airy"] = dict(image=np.abs(u[n // 2 - h:n // 2 + h, n // 2 - h:n // 2 + h]).astype(np.float64) ** 2 / row[0],
                               half_width=h * dx, r=xr[xr < 22e-6], profile=row[xr < 22e-6] / row[0])
         return [dark(xr, row), *(np.interp(q, xr, row) / row[0] for q in (3e-6, 6e-6, 9e-6))]
     # Window 0.5 -> 1 mm (scan 0.26 -> 2 mm, 2026-12-03); the material edge is a pixel-centre
     # occupancy, so the pitch refinement carries its first-order staircase.
-    # Its half-pixel shift is a full-grid numpy FFT: a 16384^2 value grid would pass 20 GB.
     airy_need = lambda v, ch: max(_need([1e6 * expected[0]], .01)(1e6 * v[:1], 1e6 * ch[:1]),
                                   _need(expected[1:], .02)(v[1:], ch[1:]))
-    fine, base, se = refined(measure, 2048, 0.25e-6, need=airy_need, max_value_n=8192)
+    fine, base, se = refined(measure, 2048, 0.25e-6, need=airy_need)
     FIELDS["airy"].update(lam=lam, radius=radius, z=z, r_exact=rr, exact=ref / ref[0], dark=fine[0],
                           dark_exact=expected[0])
     rows = [_row("first dark ring radius (um) vs exact Rayleigh-Sommerfeld", 1e6 * fine[0], 1e6 * expected[0],
@@ -1098,10 +1123,10 @@ def poisson_spot(lam=550e-9, a=8e-6, zs=(40e-6, 116.4e-6, 250e-6)):
     for sub, n, dx in ((near, 2048, 0.125e-6), (far, 2048, 0.25e-6)):
         if not sub:
             continue
-        # 8192 cap (as airy): at 16384 the float64 disk mask, T4's 4.3 GB double transfer table
-        # and the pool buffer exhausted the 31 GB machine and the native step aborted (2026-12-04).
-        fine, base, se = refined(measure_at(sub), n, dx, need=_need([z * z / (z * z + a * a) for z in sub], .01),
-                                 max_value_n=8192)
+        # 2026-12-04: at 16384 the float64 disk mask, T4's full double transfer table, four
+        # full-field FFT transpose scratches and the pool buffer exhausted the 31 GB machine; the
+        # mask is float32 and T4 holds a quarter table and no idle scratch (7.4 GiB per step).
+        fine, base, se = refined(measure_at(sub), n, dx, need=_need([z * z / (z * z + a * a) for z in sub], .01))
         g = dict(_GRID, wavelength_m=lam)
         fines += list(fine)
         rows += [_row(f"on-axis intensity behind the disk at z = {z * 1e6:g} um vs z^2 / (z^2 + a^2)", f,

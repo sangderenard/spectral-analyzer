@@ -555,22 +555,35 @@ class SpectralHistogram:
         return out
 
     def to_spectral_bands(self) -> list:
-        """Convert histogram bins to SpectralBand Gaussians (one per bin)."""
+        """Convert histogram bins to SpectralBand Gaussians (one per bin).
+
+        Each bin's Gaussian sits at the bin centre with sigma = half the bin
+        width. Band lists are summed where they are resolved
+        (MaterialDatabase.build_mat_buf), and neighbouring Gaussians overlap,
+        so the amplitudes are solved (non-negative least squares) for the
+        resolved value at every bin centre to be that bin's value. Taking the
+        bin value itself as the amplitude overstated a flat histogram by 1.25x
+        (2026-12-04)."""
         if self.freq_edges_hz is None or self.values is None:
             return []
+        from scipy.optimize import nnls
+        edges = np.asarray(self.freq_edges_hz, np.float64)
+        values = np.asarray(self.values, np.float64)
+        centres = 0.5 * (edges[:-1] + edges[1:])
+        widths = np.maximum(0.5 * np.abs(np.diff(edges)), centres * 0.01)
+        if not len(values):
+            return []
+        overlap = np.exp(-0.5 * ((centres[:, None] - centres[None, :]) / widths[None, :]) ** 2)
+        amplitudes, _ = nnls(overlap, np.clip(values, 0.0, None))
         bands = []
         q = self.quantity
-        for i in range(len(self.values)):
-            v = float(self.values[i])
+        for center, bw, v in zip(centres, widths, amplitudes):
+            v = float(v)
             if v < 1e-9:
                 continue
-            center = 0.5 * (float(self.freq_edges_hz[i])
-                            + float(self.freq_edges_hz[i + 1]))
-            bw     = 0.5 * abs(float(self.freq_edges_hz[i + 1])
-                               - float(self.freq_edges_hz[i]))
             bands.append(SpectralBand(
-                center_hz     = center,
-                bandwidth_hz  = max(bw, center * 0.01),
+                center_hz     = float(center),
+                bandwidth_hz  = float(bw),
                 reflectance   = v if q == "reflectance"   else 0.0,
                 transmittance = v if q == "transmittance" else 0.0,
                 diffuse_frac  = 0.5,

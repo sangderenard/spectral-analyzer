@@ -190,6 +190,7 @@ spectral_bands:
   diffuse_frac: 1.0
   ior_real: 1.5
   ior_imag: 0.0
+surface_spectrum: spectral_bands
 provenance:
 - property: reflectance
   grade: secondary
@@ -203,5 +204,4 @@ notes: No data sheet was retrieved (the S-VIS qualification document is not publ
   total hemispherical reflectance < 0.2 % over 220-1400 nm; an independent paper reports about 0.05 %.
   Modelled flat at the vendor's 0.2 % bound. Treat as unverified until a data sheet is read. reflectivity
   is the D65 luminous reflectance Y; pbr albedo is the spectrum's linear sRGB. Band reflectance is power
-  reflectance. The native tracer's dielectric branch multiplies field amplitude by it (power R^2); see
-  datasheet_materials.py.
+  reflectance; the native tracer's field amplitude is its square root.

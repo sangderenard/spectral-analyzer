@@ -1877,9 +1877,16 @@ class MaterialDatabase:
         # sigmoid-polynomial upsampling of its final albedo, packed in the reserved vec4 so
         # every shader evaluates the same spectrum at any wavelength
         # (studio_surface_spectrum): [12:15] coefficients, [15] mode 1 = sigmoid,
-        # 2 = constant (value in [14]).
+        # 2 = constant (value in [14]), 3 = the material's own band reflectance in MatBuf
+        # (declared `surface_spectrum: spectral_bands`, e.g. a data-sheet spectrum the
+        # three-coefficient sigmoid cannot hold; datasheet_materials.py).
         from camera_designer.spectral_upsampling import fit_reflectance
         for i in range(N):
+            mat = self._materials[self._order[i]]
+            if (isinstance(mat, dict) and mat.get('surface_spectrum') == 'spectral_bands'
+                    and n_bands_np[i] > 0):
+                pbr_np[i, 12:16] = (0.0, 0.0, 0.0, 3.0)
+                continue
             coefficients, _ = fit_reflectance(pbr_np[i, 0:3])
             if np.isnan(coefficients[0]):
                 pbr_np[i, 12:16] = (0.0, 0.0, coefficients[2], 2.0)
@@ -1911,12 +1918,12 @@ class MaterialDatabase:
         Row r = `mat_idx * MAX_SPECTRAL_BANDS + band` carries one
         `SpectralBandRecord` (12 float32):
 
-            slot 0..3 : center_hz, bandwidth_hz, reflectance_mag, transmittance
+            slot 0..3 : center_hz, bandwidth_hz, reflectance (power), transmittance
             slot 4..7 : diffuse_frac, emission, reemission, ior_real
             slot 8..11: ior_imag, reactive_shift_hz, ggx_alpha, metallic
 
         Both tracers compute the per-band complex reflectance from
-        (reflectance_mag, ior_real, ior_imag) at lookup time using identical
+        (power reflectance, ior_real, ior_imag) at lookup time using identical
         Fresnel/impedance code, eliminating the parallel-derivation drift
         between `build_complex_reflectances_spectral` (CPU) and the GLSL
         approximation that prompted this unification.
@@ -1999,7 +2006,7 @@ class MaterialDatabase:
                             # surface colour) and calibration_cyan (0,30,30) emitted 11.94 in
                             # all three bands (white light into the room, cyan to the camera).
                             # Conductors (k = 3*metallic > 0.1, the native tracer's own test in
-                            # mat_refl_complex) never read this amplitude; they keep the
+                            # mat_refl_complex) never read this reflectance; they keep the
                             # existing law until metal colour has its own step.
                             wavelength_nm = 299792458.0 / float(frequency) * 1e9
                             albedo = pbr[i, 0:3].astype(np.float64, copy=False)
@@ -2024,11 +2031,18 @@ class MaterialDatabase:
             # fixed-band readers never look past the band count, and the Studio
             # medium lookup interpolates n/k by a ray's own frequency over every
             # positive-frequency row (the native mat_field_at_frequency rule).
+            # A declared band-spectrum surface (`surface_spectrum: spectral_bands`, Studio
+            # mode 3) gets the same knots, so a continuous-frequency ray reads its spectrum
+            # through the same bracket rule instead of between the transport rows only.
             knots = dispersion_knots_hz(grid)
             if knots.size:
+                def declared_surface(i):
+                    mat = self._materials[self._order[i]]
+                    return isinstance(mat, dict) and mat.get('surface_spectrum') == 'spectral_bands'
                 dispersive = [i for i in range(spec.shape[0])
                               if int(tensors['n_bands'][i]) >= 2
-                              and np.ptp(spec[i, :int(tensors['n_bands'][i]), 7]) > 0.0
+                              and (np.ptp(spec[i, :int(tensors['n_bands'][i]), 7]) > 0.0
+                                   or declared_surface(i))
                               and not np.any(spec[i, :int(tensors['n_bands'][i]), 5] > 0.0)]
                 if dispersive:
                     extended = resolve(np.r_[grid, knots], dispersive)

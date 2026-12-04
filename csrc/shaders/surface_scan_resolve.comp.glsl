@@ -68,10 +68,10 @@ void main() {
     int bands = min(n_bands, MAX_BANDS);
     for (int band = 0; band < bands; ++band) {
         int off = mat_off(mat, band);
-        float refl_amp = max(0.0, mat_bands[off + 2]);
+        float refl = max(0.0, mat_bands[off + 2]);    /* power reflectance */
         float emission = max(0.0, mat_bands[off + 5]);
         vec3 w = max(rgb_w[band], vec3(0.0));
-        rgb += w * (scan_light * refl_amp * refl_amp + emission);
+        rgb += w * (scan_light * refl + emission);
         weight += max(w.r, max(w.g, w.b));
     }
     if (weight > 0.0) rgb /= weight;

@@ -190,6 +190,7 @@ spectral_bands:
   diffuse_frac: 0.9
   ior_real: 1.5
   ior_imag: 0.0
+surface_spectrum: spectral_bands
 provenance:
 - property: reflectance
   grade: vendor-text
@@ -203,5 +204,5 @@ notes: The data sheet's hemispherical-reflection spectrum is an embedded plot wi
   text gives total visible reflectance 'typically < 1 %' and specular absorptance 99.9 %. Modelled flat
   at the 1 % bound (the conservative value for stray-light budgets) with the specular 0.1 % as diffuse_frac
   0.9. BRDF data are sold separately. reflectivity is the D65 luminous reflectance Y; pbr albedo is the
-  spectrum's linear sRGB. Band reflectance is power reflectance. The native tracer's dielectric branch
-  multiplies field amplitude by it (power R^2); see datasheet_materials.py.
+  spectrum's linear sRGB. Band reflectance is power reflectance; the native tracer's field amplitude is
+  its square root.

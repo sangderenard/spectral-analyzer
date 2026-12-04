@@ -190,6 +190,7 @@ spectral_bands:
   diffuse_frac: 1.0
   ior_real: 1.5
   ior_imag: 0.0
+surface_spectrum: spectral_bands
 provenance:
 - property: reflectance
   grade: plot-read
@@ -202,5 +203,5 @@ provenance:
 notes: 'Fibre pile: near-Lambertian (diffuse_frac 1 is the model, the plot gives total reflectance only).
   Thorlabs: not for laser safety. 0.305 mm thick without backing. Its near-infrared rise (46 % at 780
   nm) matters to any red/NIR laser. reflectivity is the D65 luminous reflectance Y; pbr albedo is the
-  spectrum''s linear sRGB. Band reflectance is power reflectance. The native tracer''s dielectric branch
-  multiplies field amplitude by it (power R^2); see datasheet_materials.py.'
+  spectrum''s linear sRGB. Band reflectance is power reflectance; the native tracer''s field amplitude
+  is its square root.'

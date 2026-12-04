@@ -14,7 +14,7 @@
  * material accessor functions.
  *
  * MatBand layout (MAT_BAND_STRIDE = 12 floats, row = mat * MAX_BANDS + band):
- *   [0]  center_hz      [1]  bandwidth_hz    [2]  reflectance_mag
+ *   [0]  center_hz      [1]  bandwidth_hz    [2]  reflectance (power)
  *   [3]  transmittance  [4]  diffuse_frac    [5]  emission
  *   [6]  reemission     [7]  ior_real        [8]  ior_imag
  *   [9]  reactive_shift [10] ggx_alpha       [11] metallic

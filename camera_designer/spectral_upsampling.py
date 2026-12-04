@@ -117,15 +117,20 @@ def fit_reflectance(linear_srgb):
 
 
 # Shared GLSL: the per-material spectrum packed by MaterialDatabase.build_tensors into the
-# PBR record's reserved vec4 ([12:15] coefficients, [15] mode: 1 sigmoid, 2 constant).
+# PBR record's reserved vec4 ([12:15] coefficients, [15] mode: 1 sigmoid, 2 constant,
+# 3 the material's own MatBuf band reflectance -- declared by `surface_spectrum:
+# spectral_bands`, read at the ray frequency by studio_material_reflectance, the bracket rule
+# STUDIO_BOUNDARY_GLSL defines for media).
 # Installed by demo_pluck_gl after STUDIO_REFLECTOR_GLSL (which declares the StudioNativePbr
 # buffer); STUDIO_DIFFUSE_GLSL forward-declares it. Mode 0 or a material outside the buffer falls
 # back to the authored-RGB Gaussian rule.
 SURFACE_SPECTRUM_GLSL = r'''
+float studio_material_reflectance(int material,float frequency);  // studio_boundary_media
 float studio_surface_spectrum(Tri t,float frequency){
     int m=int(floatBitsToUint(t.emissive.z))*16;
     if(m+15<studio_native_pbr.length()){
         float mode=studio_native_pbr[m+15];
+        if(mode==3.0)return studio_material_reflectance(m/16,frequency);
         if(mode==2.0)return clamp(studio_native_pbr[m+14],0.0,1.0);
         if(mode==1.0){
             float x=(2.99792458e17/max(frequency,1.0)-555.0)/100.0;

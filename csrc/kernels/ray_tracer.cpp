@@ -897,7 +897,7 @@ static inline void rt_maybe_emit_pulse(
 /* ── MatBuf accessors ─────────────────────────────────────────────────────────
  * Phase 2 unification: per-band physics is read from the flat MatBuf shared
  * with the GLSL backend.  Layout per row (12 float32):
- *   [0] center_hz   [1] bandwidth_hz   [2] reflectance_mag  [3] transmittance
+ *   [0] center_hz   [1] bandwidth_hz   [2] reflectance (power) [3] transmittance
  *   [4] diffuse_frac[5] emission       [6] reemission       [7] ior_real
  *   [8] ior_imag    [9..11] pad
  * Row stride per band: 12; per material: MAX_SPECTRAL_BANDS * 12 = 384.
@@ -906,8 +906,11 @@ static inline void rt_maybe_emit_pulse(
  * Fresnel amplitude r_F = (1 - n_complex)/(1 + n_complex) is used DIRECTLY — its
  * magnitude |r_F| = sqrt(((n-1)^2+k^2)/((n+1)^2+k^2)) is the measured amplitude
  * reflectance, so per-band (n,k) drive both brightness and colour (B.3a).  For a
- * DIELECTRIC (k≈0) the amplitude is the authored `reflectance_mag` and only the
- * Fresnel phase is taken: r_used = mag · exp(i · arg(r_F)).
+ * DIELECTRIC (k≈0) slot [2] is the authored POWER reflectance R (the material
+ * library's albedo/reflectance, and T5's meval_endpoint_response reads it so):
+ * the amplitude is sqrt(R) and only the Fresnel phase is taken:
+ * r_used = sqrt(R) · exp(i · arg(r_F)), so |r_used|^2 = R.  2026-12-04: the
+ * amplitude was R itself, so dielectric surfaces reflected R^2 of the power.
  * This matches the GLSL inline derivation for both backends.
  */
 static constexpr int MAT_BUF_BAND_STRIDE = 12;
@@ -942,8 +945,8 @@ static inline cd mat_refl_complex(const RayTracerState& st, int mat_idx, int b) 
          * k inert once betas are reduced to magnitudes). */
         return r_fresnel;
     }
-    /* Dielectric: authored amplitude magnitude, Fresnel phase only. */
-    double mag  = static_cast<double>(r[2]);
+    /* Dielectric: amplitude sqrt(power reflectance), Fresnel phase only. */
+    double mag  = std::sqrt(std::max(0.0, static_cast<double>(r[2])));
     double phase = (std::abs(r_fresnel) > 1e-12) ? std::arg(r_fresnel) : 0.0;
     return cd(mag * std::cos(phase), mag * std::sin(phase));
 }
@@ -2854,7 +2857,8 @@ static inline cd mat_refl_for_ray(
     const cd n(nr, ni), one(1.0, 0.0);
     const cd fresnel = (one - n) / (one + n);
     if (ni > 0.1) return fresnel;
-    const double mag = mat_field_at_frequency(st, mat_idx, lane, frequency, 2);
+    /* Slot 2 is power reflectance: amplitude sqrt(R) (mat_refl_complex). */
+    const double mag = std::sqrt(std::max(0.0, mat_field_at_frequency(st, mat_idx, lane, frequency, 2)));
     const double phase = std::abs(fresnel) > 1.0e-12 ? std::arg(fresnel) : 0.0;
     return std::polar(mag, phase);
 }

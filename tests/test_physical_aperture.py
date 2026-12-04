@@ -1,3 +1,4 @@
+import math
 import numpy as np
 import pytest
 
@@ -250,8 +251,18 @@ def test_native_scientific_scrims_have_open_and_finite_material_sites(factory):
         wavelength, aperture.wave_payload(), re, im,
     )
 
-    assert re[0, 16, 16] == pytest.approx(1.0)
-    assert 0.0 < abs(complex(
-        re[(0, *material_site)], im[(0, *material_site)]
-    )) < 1.0
+    # The painter averages each pixel over its cell (wave_t4.cpp
+    # aperture_material_exact, since 236bcec): t = f + (1 - f) t_material for
+    # open fraction f. The plate centre is index 15.5, so pixel (16, 16) is the
+    # cell [0, 1] x [0, 1] um: open for the 3 um hole, the 1 x 1.5 um slot
+    # half-widths and the 1 um half-slit; a quarter disk (f = pi/4) for the
+    # 1 um holes, which no 1 um pixel fits inside. The material sites are
+    # wholly material. The painter measures a cut cell on a kSub = 8 lattice,
+    # so f holds to 1 / (2 kSub).
+    t_material = complex(re[(0, *material_site)], im[(0, *material_site)])
+    assert 0.0 < abs(t_material) < 1.0
+    f = math.pi/4 if factory == "holes" else 1.0
+    t_open = complex(re[0, 16, 16], im[0, 16, 16])
+    tolerance = 1e-6 if f == 1.0 else abs(1.0 - t_material) / 16
+    assert abs(t_open - (f + (1.0 - f) * t_material)) <= tolerance
     assert result["absorbed_power"] > 0.0

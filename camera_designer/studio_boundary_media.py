@@ -23,16 +23,16 @@ int studio_origin_medium(vec3 ro, vec3 rd) {
     Tri b=load_tri(hit);
     return int((dot(rd,b.normal.xyz)<0.0 ? b.v0.w : b.e1.w))-2;
 }
-// n and k at a ray's own frequency: linear between the two positive-frequency
-// rows that bracket it (transport bands plus, for dispersive media, the
-// dispersion knots material_db appends after them), clamped to the end rows
-// outside -- the native mat_field_at_frequency rule over unordered rows. A row
-// within 1e-4 (log) of the frequency is taken exactly, so a band-centre
-// frequency reads its own transport row as before.
-vec2 studio_medium_row(int row){return vec2(max(mat_buf[row+7],1e-6),max(mat_buf[row+8],0.0));}
-vec2 studio_medium_optics(int medium, float frequency) {
-    if(medium<0) return vec2(1.0,0.0);
-    int base=medium*__STUDIO_MAX_BANDS__*12;
+// A MatBuf material at a ray's own frequency: linear between the two
+// positive-frequency rows that bracket it (transport bands plus, for dispersive
+// media, the dispersion knots material_db appends after them), clamped to the
+// end rows outside -- the native mat_field_at_frequency rule over unordered
+// rows. A row within 1e-4 (log) of the frequency is taken exactly, so a
+// band-centre frequency reads its own transport row as before. Media read n
+// and k through it; declared band-spectrum surfaces (SURFACE_SPECTRUM_GLSL
+// mode 3) read their reflectance through it.
+void studio_material_bracket(int material,float frequency,out int lo_row,out int hi_row,out float t) {
+    int base=material*__STUDIO_MAX_BANDS__*12;
     int lo=-1,hi=-1,exact=-1; float flo=-1.0,fhi=1e38,best=1e-4;
     for(int band=0;band<__STUDIO_MAX_BANDS__;++band) {
         float f=mat_buf[base+band*12];
@@ -42,12 +42,23 @@ vec2 studio_medium_optics(int medium, float frequency) {
         if(f<=frequency&&f>flo) {flo=f;lo=band;}
         if(f>=frequency&&f<fhi) {fhi=f;hi=band;}
     }
-    if(exact>=0) return studio_medium_row(base+exact*12);
-    if(lo<0&&hi<0) return studio_medium_row(base);
-    if(lo<0) return studio_medium_row(base+hi*12);
-    if(hi<0) return studio_medium_row(base+lo*12);
-    float t=clamp((frequency-flo)/max(fhi-flo,1.0),0.0,1.0);
-    return mix(studio_medium_row(base+lo*12),studio_medium_row(base+hi*12),t);
+    t=0.0;
+    if(exact>=0) {lo=exact;hi=exact;}
+    else if(lo<0&&hi<0) {lo=0;hi=0;}
+    else if(lo<0) lo=hi;
+    else if(hi<0) hi=lo;
+    else t=clamp((frequency-flo)/max(fhi-flo,1.0),0.0,1.0);
+    lo_row=base+lo*12; hi_row=base+hi*12;
+}
+vec2 studio_medium_row(int row){return vec2(max(mat_buf[row+7],1e-6),max(mat_buf[row+8],0.0));}
+vec2 studio_medium_optics(int medium, float frequency) {
+    if(medium<0) return vec2(1.0,0.0);
+    int lo,hi; float t; studio_material_bracket(medium,frequency,lo,hi,t);
+    return t==0.0 ? studio_medium_row(lo) : mix(studio_medium_row(lo),studio_medium_row(hi),t);
+}
+float studio_material_reflectance(int material,float frequency) {
+    int lo,hi; float t; studio_material_bracket(material,frequency,lo,hi,t);
+    return clamp(t==0.0 ? mat_buf[lo+2] : mix(mat_buf[lo+2],mat_buf[hi+2],t),0.0,1.0);
 }
 float studio_medium_transmittance(int medium,float frequency,float distance) {
     if(medium<0) return 1.0;

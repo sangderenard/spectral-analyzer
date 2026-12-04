@@ -84,6 +84,11 @@ struct FftfreeExecutor {
      *      WorkerPool has ONE job slot, so two callers sharing a pool without a
      *      lock overwrite each other's job: a candidate cause.
      *
+     * The race of 1 was WorkerPool::worker_loop re-joining a drained job
+     * (VENDORED_FROM.md), fixed 2026-12-03: the same restore_test case (CT,
+     * N=256, B=32, through a WorkerPool) then passed 20 of 20 runs at 4 and 8
+     * threads (rel_err 1.8e-7), so the CT measurement fallback keeps the pool.
+     *
      * 2026-12-03: the plans run fftfree's Stockham kernel (not CT, so not the
      * race of 1), and only fftfree's own kernel work uses the pool, through
      * T4FftPool, which serializes callers (2). The per-band loops here stay

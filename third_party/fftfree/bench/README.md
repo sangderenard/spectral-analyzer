@@ -40,3 +40,18 @@ Known go-to fault: torch 2.5.1's MKL CPU `ifft2` at 2048^2 normalises twice at 2
   With host copies counted, it is faster than cuFFT in every cell. Round-trip error is 5-8e-16, the
   same as the other libraries.
 - **c128, 1 thread:** behind in every cell but 1 x 512^2: 1.07-2.04x pocketfft's time, 1.01-1.50x MKL's.
+
+### Why c128 is behind on one core (measured 2026-12-03, `ff_timing ... c128`)
+
+- Per point and stage, the c128 transform costs twice what c64 costs: 0.25-0.41 against 0.13-0.15 ns.
+  A complex<double> packet (`Packet4cd`) holds half as many points as a complex<float> packet
+  (`Packet8cf`), and each complex multiply still needs its permutes and `fmaddsub`.
+- pocketfft keeps the real and imaginary parts in separate vectors. Its complex multiply needs no
+  permutes, so its double transform runs close to its float speed (1 x 4096^2, one core, clang: 210 ms
+  c128 against 217 ms c64).
+- Two changes were tried and rejected. Radix 8 does not change the c128 cost per point and stage
+  (0.265 ns). A lane capacity of 8 for double is slower (1024^2: 21 against 15 ms).
+- At 4096^2 the strided axis adds more: its load is 41 ms against 12.5 ms for the contiguous axis.
+- The remaining lever is a Stockham arena with real and imaginary parts held separately.
+- For comparison, on one core c64 fftfree beats pocketfft at 4096^2 (186 against 217 ms). pocketfft
+  built with MSVC is 2.2-3.5x slower than with clang, which is why the matrix uses the clang build.

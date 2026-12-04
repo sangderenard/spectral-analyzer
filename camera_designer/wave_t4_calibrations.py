@@ -543,8 +543,41 @@ def invariants(n=256, dx=0.5e-6):
     return rows
 
 
+def iris_scene_tracer(iris, lam, axis=(0.0, 0.0, 1.0), blade_z=0.0, obstacle="analytic"):
+    """The calibration scene: an absorbing far plane at z = 1 m and, with ``obstacle="mesh"``,
+    the iris's own solid (``LivePhysicalAperture.triangle_mesh`` in the arena frame, its
+    centre at z = ``blade_z``) with a material row carrying the blade's complex index.
+    Returns the tracer and the payload tail its edge patches append: none for the analytic
+    pattern, else a painted SOLD trailer naming the iris triangles (one solid), which
+    replaces the pattern in every arena that declares it."""
+    import _spectral_kernels as kernels
+    from camera_software.optical_transport_graph import wave_solid_trailer
+    from ray_tracer_bridge import per_tri_spectral_to_mat_buf
+    if obstacle not in ("analytic", "mesh"):
+        raise ValueError("obstacle is 'analytic' or 'mesh'")
+    freq = np.array([C_LIGHT / lam])
+    verts = np.asarray([[-1, -1, 1.0, 1, -1, 1.0, 0, 1, 1.0]], np.float64)   # absorbing far plane
+    normals = np.asarray([[0, 0, -1.0]])
+    ior = None
+    tail = ()
+    if obstacle == "mesh":
+        mesh_v, mesh_n = iris.triangle_mesh(axis=axis, center_m=np.asarray(axis, float) * blade_z)
+        tail = wave_solid_trailer([(1, len(mesh_v))], painted=True)
+        verts = np.vstack([verts, mesh_v]); normals = np.vstack([normals, mesh_n])
+        ior = (np.r_[1.0, np.full(len(mesh_v), iris.material_n_real)][:, None],
+               np.r_[0.0, np.full(len(mesh_v), iris.material_n_imag)][:, None])
+    zero = np.zeros((len(verts), 1))
+    mat_idx, mat_buf, mat_count = per_tri_spectral_to_mat_buf(
+        zero, zero, zero, freq, **({} if ior is None else
+                                   {"ior_real_bands": ior[0], "ior_imag_bands": ior[1]}))
+    tr = kernels.RayTracer(len(verts), verts, normals, mat_idx, mat_buf, int(mat_count), freq, C_LIGHT,
+                           np.zeros(1))
+    return tr, tail
+
+
 def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-6, rays_per_patch=200, strip=4e-6,
-                 seed=1, rotation_deg=0.0, exit_rays_per_contribution=8.0, declared_tube=True):
+                 seed=1, rotation_deg=0.0, exit_rays_per_contribution=8.0, declared_tube=True, edge_aligned=False,
+                 obstacle="analytic"):
     """The handoff, rays in -> waves through -> rays out, on an iris painted only along its
     blade edges (``iris_edge_wave_regions``).  Collimated rays from one laser mode (one declared
     coherence identity) cross each edge patch; each patch receives them coherently
@@ -562,6 +595,9 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
     depend on the strip).  Rows: the spike count, and each spike's power-weighted
     azimuth against its edge normal (error bar: a bootstrap over the edge patches, since the
     rays through one patch share one wave solve).
+    ``obstacle="mesh"``: each patch's obstacle is the iris solid in the scene (its triangles'
+    chords and silhouette, ``iris_scene_tracer``) in place of the analytic pattern; for this
+    extruded iris the two are expected to agree.
     The pitch carries angles to asin(lambda / 2 dx) = %.0f deg; the spikes are read within 150 mrad."""
     import time
     from camera_software.optical_transport_graph import (
@@ -570,26 +606,24 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
         ComplexOperatorStateBlock, ComplexOpticalOperator, ComplexSourceMode, TransverseBasis,
         install_source_mode_block)
     from camera_software.physical_aperture import LivePhysicalAperture
-    import _spectral_kernels as kernels
-    from ray_tracer_bridge import per_tri_spectral_to_mat_buf
     axis = (0.0, 0.0, 1.0)
     rows, field = [], {"lam": lam, "blades": {}}
     for n in blades:
-        freq = np.array([C_LIGHT / lam]); zero = np.zeros((1, 1))
-        mat_idx, mat_buf, mat_count = per_tri_spectral_to_mat_buf(zero, zero, zero, freq)
-        far = np.asarray([[-1, -1, 1.0, 1, -1, 1.0, 0, 1, 1.0]], np.float64)      # absorbing far plane
-        tr = kernels.RayTracer(1, far, np.asarray([[0, 0, -1.0]]), mat_idx, mat_buf, int(mat_count), freq, C_LIGHT,
-                               np.zeros(1))
         iris = LivePhysicalAperture.iris(f"wave.calibration.iris{n}", blade_count=n, opening_radius_m=radius,
                                          assembly_radius_m=radius + 0.2e-3, thickness_m=2e-6,
                                          rotation_rad=math.radians(rotation_deg))
+        tr, solid_tail = iris_scene_tracer(iris, lam, axis, 0.0, obstacle)
         regions = iris_edge_wave_regions(iris.key, iris, (0.0, 0.0, 0.0), axis, patch_radius_m=patch,
-                                         longitudinal_step_m=1e-6, longitudinal_steps=4)
+                                         longitudinal_step_m=1e-6, longitudinal_steps=4,
+                                         edge_aligned=edge_aligned)
         reception = WaveReceptionContract(policy=WaveReceptionPolicy.COHERENCE_CLASSES,
                                           exit_rays_per_contribution=exit_rays_per_contribution)
-        payload = np.ascontiguousarray([*iris.wave_payload(axis, center_m=(0.0, 0.0, 0.0)),
-                                        *reception.trailer()], np.float64)
         for _key, region in regions:
+            # With edge_aligned, each patch's transverse x axis runs along its blade edge
+            # (payload version 3), so every edge lies on the march grid.
+            payload = np.ascontiguousarray([*iris.wave_payload(axis, center_m=(0.0, 0.0, 0.0),
+                                                               frame_x=region.get("aperture_frame_x")),
+                                            *reception.trailer(), *solid_tail], np.float64)
             tr.add_scale_context(pos=np.asarray(region["center_m"]), radius=region["radius_m"], scale_type=1,
                                  dt_m=region["longitudinal_step_m"], n_substeps=region["longitudinal_steps"],
                                  n_real=1.0, n_imag=0.0, context_kind=1, payload=payload)
@@ -632,7 +666,11 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
         for stats in tr.wave_arena_stats():
             for key, value in stats["reception"].items():
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    reception_ledger[key] = reception_ledger.get(key, 0) + value
+                    reception_ledger[key] = (max(reception_ledger.get(key, 0), value) if key.endswith("_max_m")
+                                             else reception_ledger.get(key, 0) + value)
+                elif isinstance(value, tuple):     # world-frame vectors (transverse momentum)
+                    reception_ledger[key] = [a + float(b) for a, b in
+                                             zip(reception_ledger.get(key, [0.0] * len(value)), value)]
         floats = np.asarray(tr.drain_wave_exit_states(10 ** 7)).reshape(-1, 160).view(np.float32).reshape(-1, 40)
         d = floats[:, 12:15].astype(np.float64)
         # Each exit's patch: the region centre nearest its exit position (patches are 2 radii apart).
@@ -687,7 +725,7 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
         LEDGER.setdefault("painted_iris", {})[f"{n} blades"] = {
             "rays_in": int(len(origins)), "exit_records": int(len(floats)), "exit_power": float(power.sum()),
             "exit_power_per_ray": float(power.sum() / max(len(origins), 1)), "diffracted_power": float(w.sum()),
-            "rotation_deg": float(rotation_deg), "dx_m": float(dx),
+            "rotation_deg": float(rotation_deg), "dx_m": float(dx), "edge_aligned": bool(edge_aligned), "obstacle": str(obstacle),
             "exit_rays_per_contribution": float(exit_rays_per_contribution), "declared_tube": bool(declared_tube), "reception": reception_ledger,
             "normals_deg": [float(e) for e in normals], "spike_offsets_deg": [float(o) for o in offsets],
             "spike_offset_se_deg": [float(v) for v in ses],

@@ -3832,6 +3832,16 @@ struct PyRayTracer
                 reception["geometric_power"] = r.geometric_power;
                 reception["diffracted_power"] = r.diffracted_power;
                 reception["evanescent_power"] = r.evanescent_power;
+                reception["shadow_line_fits"] = r.shadow_line_fits;
+                reception["shadow_line_bracket_hits"] = r.shadow_line_bracket_hits;
+                reception["shadow_line_offset_sum_m"] = r.shadow_line_offset_sum_m;
+                reception["shadow_line_offset_abs_max_m"] = r.shadow_line_offset_abs_max_m;
+                reception["marched_transverse_momentum"] = py::make_tuple(
+                    r.marched_transverse_momentum[0], r.marched_transverse_momentum[1],
+                    r.marched_transverse_momentum[2]);
+                reception["exit_transverse_momentum"] = py::make_tuple(
+                    r.exit_transverse_momentum[0], r.exit_transverse_momentum[1],
+                    r.exit_transverse_momentum[2]);
                 d["reception"] = std::move(reception);
             }
             py::list lanes;

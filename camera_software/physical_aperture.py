@@ -23,6 +23,11 @@ APERTURE_PAYLOAD_VALUES = 19
 # for a wave patch painted on part of an aperture larger than the patch.
 APERTURE_PAYLOAD_VERSION_CENTRED = 2.0
 APERTURE_PAYLOAD_VALUES_CENTRED = 22
+# Version 3 also declares the arena's transverse x axis in world coordinates
+# (3 values), e.g. along the edge a patch is painted on, so that edge lies on
+# the march grid.
+APERTURE_PAYLOAD_VERSION_FRAMED = 3.0
+APERTURE_PAYLOAD_VALUES_FRAMED = 25
 
 
 class AperturePattern(IntEnum):
@@ -339,6 +344,7 @@ class LivePhysicalAperture:
     def wave_payload(
         self, axis: Sequence[float] = (0.0, 0.0, 1.0),
         center_m: Sequence[float] | None = None,
+        frame_x: Sequence[float] | None = None,
     ) -> np.ndarray:
         """Return the fixed 19-double live T4 payload.
 
@@ -348,6 +354,14 @@ class LivePhysicalAperture:
         With ``center_m`` (the aperture's own centre, world coordinates) the
         payload is version 2, 22 doubles: the arena holding it may be a patch
         painted on the aperture's edge, away from its centre.
+
+        With ``frame_x`` as well (a world direction, not parallel to the axis)
+        the payload is version 3, 25 doubles: the arena's transverse x axis is
+        that direction projected off the axis instead of the default
+        ``frame(axis)`` x.  A patch painted along a straight edge declares the
+        edge's tangent, so the edge lies on the march grid.  The authored
+        ``rotation_rad`` keeps its meaning in the default frame; the native
+        side re-expresses it.
         """
 
         self.validate()
@@ -381,6 +395,17 @@ class LivePhysicalAperture:
                 raise ValueError("aperture centre must contain three finite values")
             payload = np.concatenate([payload, centre])
             payload[7] = APERTURE_PAYLOAD_VERSION_CENTRED
+        if frame_x is not None:
+            if center_m is None:
+                raise ValueError("a declared frame_x needs the aperture centre_m (version 3 extends 2)")
+            tangent = np.asarray(frame_x, np.float64).reshape(-1)
+            if tangent.size != 3 or not np.all(np.isfinite(tangent)):
+                raise ValueError("aperture frame_x must contain three finite values")
+            across = tangent - direction*float(tangent @ direction)
+            if float(np.linalg.norm(across)) <= 1.0e-6*max(float(np.linalg.norm(tangent)), 1.0e-300):
+                raise ValueError("aperture frame_x must not be parallel to the axis")
+            payload = np.concatenate([payload, across/float(np.linalg.norm(across))])
+            payload[7] = APERTURE_PAYLOAD_VERSION_FRAMED
         return np.ascontiguousarray(payload)
 
     @staticmethod
@@ -438,13 +463,24 @@ class LivePhysicalAperture:
             "ideal_mask": False,
         }
 
-    def triangle_mesh(self, *, z_center_m: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    def triangle_mesh(
+        self, *, z_center_m: float = 0.0,
+        axis: Sequence[float] | None = None,
+        center_m: Sequence[float] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Build finite-thickness material geometry for the live iris.
 
         The returned arrays match the camera scene builder's triangle ABI:
         flattened vertices ``(T, 9)`` and one normal ``(T, 3)``. Repeated CRT
         sheets remain parametric/instanced and are intentionally not exploded
         into a giant CPU triangle soup by this method.
+
+        Without ``axis`` the mesh is in the aperture's local frame (x, y across,
+        z along ``z_center_m``). With ``axis`` (and ``center_m``, default the
+        origin) it is placed in world coordinates through ``frame(axis)``, the
+        frame of the native wave arena, ``open_mask``, ``edge_segments`` and every
+        painted patch, so a wave arena declaring these triangles as its solid
+        (``wave_solid_trailer``) sees the blades where its pattern puts them.
         """
 
         self.validate()
@@ -493,10 +529,18 @@ class LivePhysicalAperture:
                 nxt = (edge+1) % 4
                 add(bottom[edge], bottom[nxt], top[nxt])
                 add(bottom[edge], top[nxt], top[edge])
-        return (
-            np.ascontiguousarray(triangles, np.float64),
-            np.ascontiguousarray(normals, np.float64),
-        )
+        vertices = np.ascontiguousarray(triangles, np.float64)
+        unit_normals = np.ascontiguousarray(normals, np.float64)
+        if axis is not None:
+            basis = np.stack(type(self).frame(axis), axis=1)      # columns: x, y, z
+            origin = (np.zeros(3) if center_m is None
+                      else np.asarray(center_m, np.float64).reshape(3))
+            vertices = np.ascontiguousarray(
+                (vertices.reshape(-1, 3) @ basis.T + origin).reshape(-1, 9))
+            unit_normals = np.ascontiguousarray(unit_normals @ basis.T)
+        elif center_m is not None:
+            raise ValueError("center_m places the mesh in world coordinates and needs its axis")
+        return vertices, unit_normals
 
 
 __all__ = [

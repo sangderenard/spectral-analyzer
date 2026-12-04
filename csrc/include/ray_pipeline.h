@@ -920,6 +920,12 @@ struct WaveArena {
      * the aperture centre away from the patch): its exit follows the geometric
      * theory of diffraction instead of the representative mean ray. */
     bool             aperture_painted = false;
+    /* The obstacle as the scene's own triangles (the payload's SOLD trailer): chords
+     * measured once at build, the material's law applied per band in the march. A
+     * painted solid patch exits by Keller with the solid's silhouette as its shadow. */
+    wave_t4::SolidObstacle solid_obstacle;
+    bool             has_solid_obstacle = false;
+    bool             solid_painted = false;
     /* Coherent reception (WaveReceptionContract; the payload's RCPT trailer).
      * PerRay keeps one march and one representative exit per ray. Coherence-
      * Classes pools every ray whose source declares a coherence identity (a
@@ -952,6 +958,20 @@ struct WaveArena {
         double geometric_power = 0.0;      /* carried by geometric exits       */
         double diffracted_power = 0.0;     /* carried by spectrum-drawn exits  */
         double evanescent_power = 0.0;     /* non-propagating spectrum, kept   */
+        /* Keller exits: the shadow line fitted by projection, one per class lane
+         * (m, + = the opening moved inward). A fit at the search's end (thickness
+         * plus a wavelength) is counted: the true line may lie beyond it. */
+        uint64_t shadow_line_fits = 0;
+        uint64_t shadow_line_bracket_hits = 0;
+        double shadow_line_offset_sum_m = 0.0;
+        double shadow_line_offset_abs_max_m = 0.0;
+        /* Transverse momentum, world frame, in units of power x (transverse
+         * direction sine): of the marched field E (its propagating spectrum) and
+         * of every exit ray (geometric and diffracted). They must agree: the exits
+         * stand for E's far field. Their difference is momentum the split lost,
+         * e.g. the G-S cross term when G's shadow is not where E's edge is. */
+        double marched_transverse_momentum[3] = {0.0, 0.0, 0.0};
+        double exit_transverse_momentum[3] = {0.0, 0.0, 0.0};
     } reception_ledger;
     wave_t4::Progress       progress;
     wave_t4::AngularSpectrumPlan angular_plan;

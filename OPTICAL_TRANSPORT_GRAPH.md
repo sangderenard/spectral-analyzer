@@ -91,6 +91,23 @@ backend, reserved split-step spans, and Maxwell-patch artifacts. A declaration
 selects an existing backend; it does not put that backend's numerical
 implementation in the graph.
 
+An arena's obstacle may be the scene's own solid (SOLD trailer,
+`wave_solid_trailer(ranges, painted=)`; `aperture_solids` on
+`wave_context_nodes`). Each range of the tracer's triangles is one closed,
+outward-wound solid whose triangles share one material row; its complex index
+is the solid's. At build the arena takes every triangle whose projection meets
+its padded plane, in its own frame, and measures each cell's column along the
+axis: whole when its centre and four corners agree, else 8 x 8 sub-columns, each
+a list of intervals inside the solid. In the march each slice applies the screen
+`mean over sub-columns of exp(i k0 (n - n_bg) L - k0 kappa L)` with L the
+sub-column's chord in that slice and k0 the vacuum wavenumber. The Keller exit
+reads the solid's silhouette (projected edges whose two sides differ in
+occupancy) as its shadow. A declared solid replaces the analytic pattern; a
+payload may still carry APTR for its frame. Measured 2026-12-04: an extruded
+iris declared as its mesh marches as its pattern (fitted lines equal, powers to
+3e-8), and a bevelled blade absorbs its chord integral (0.1133 against 0.1143;
+the same blade extruded, 0.1634) (`tests/test_wave_solid_obstacle.py`).
+
 ## FFT and border policy
 
 `angular-spectrum-fft` is the default propagation style, not a declaration of
@@ -159,12 +176,36 @@ chosen so a class of one phase and amplitude keeps exactly its carried power),
 which leaves the random sampling's density ripple in the field. On a patch
 painted on an aperture edge the exit follows Keller: the geometric field is the
 class's incident field propagated freely and cut by the opening's shadow, its
-rays continue on their own lines; the edge-diffracted remainder leaves as rays
+rays continue on their own lines. The shadow's line is fitted by projection, as
+the geometric amplitude is: the opening moved inward by the offset whose cut
+field takes the most of the marched field (`aperture_open_distance`, cell
+fractions on the march's 8 x 8 lattice, searched within the blade's thickness
+plus a wavelength). A blade the march cuts at more than one plane has its wave
+edge inside the geometric line (0.15 um for a 2 um blade at 1 um slices, more
+as the slices are refined); cut at the geometric line, the sliver between them
+left as one-sided diffraction. The edge-diffracted remainder leaves as rays
 drawn from its angular spectrum, `exit_rays_per_contribution` per held ray
 whatever its share of the power (at most `max_exit_rays`), each carrying its
 share of that power. The arena's `wave_arena_stats()[i]["reception"]` ledger
 reports carried, reconstructed, marched, absorbed, geometric, diffracted and
-evanescent power.
+evanescent power, and the fitted shadow lines (`shadow_line_fits`,
+`shadow_line_offset_sum_m`, `shadow_line_offset_abs_max_m`,
+`shadow_line_bracket_hits`: a fit at the search's end). It also reports the
+transverse momentum, in world coordinates, of the marched field (its angular
+spectrum, sum of power times sin) and of every exit (power times the exit
+direction's transverse part): `marched_transverse_momentum` and
+`exit_transverse_momentum`. Geometric rays leave straight, so the difference is
+the momentum the split did not carry out, including the lost cross term of
+G and S.
+
+A painted patch may declare its transverse x axis (aperture payload version 3:
+`wave_payload(axis, center_m, frame_x)`, `aperture_frame_x` on a wave region,
+`edge_aligned` in `iris_edge_wave_regions` / `stop_rim_wave_regions`); the
+material's rotation is re-expressed in that frame. Measured 2026-12-04: an edge
+laid on the march grid does not help. Its fitted line and two-sidedness depend
+on where the edge falls inside a cell (balance -0.59 to +0.46 over a half-cell
+shift), while an oblique edge crosses every phase along its length and gives one
+answer. The default frame stays; see WAVE_T4_CALIBRATION_FAILURES_2026-12-04.md.
 
 ## Ray bundles: what an emitter declares
 

@@ -15888,6 +15888,44 @@ static int wave_reception_trailer(const RtScaleContext& ctx, WaveReceptionContra
     return (count - 6) * static_cast<int>(sizeof(double));
 }
 
+/* The arena's declared solids, a third end-of-payload trailer: the obstacle as the
+ * scene's own triangles instead of an analytic pattern.
+ *   [..., (tri_start, tri_count) x S, painted, S, record_length (2S + 4), SOLD]
+ * Each solid is a range of the tracer's triangles: one closed, outward-wound mesh
+ * whose triangles share one material row (its complex index is the solid's). painted
+ * = 1 declares a patch on the edge of a larger obstacle: its exit follows Keller with
+ * the solid's silhouette as the shadow. */
+struct WaveSolidContract {
+    bool declared = false;
+    bool painted = false;
+    std::vector<std::pair<int, int>> ranges;
+};
+
+static int wave_solid_trailer(const RtScaleContext& ctx, WaveSolidContract* out)
+{
+    constexpr double solid_magic = 1397705796.0; /* "SOLD" */
+    const int count = ctx.payload
+        ? ctx.payload_size_bytes / static_cast<int>(sizeof(double)) : 0;
+    if (count < 6) return ctx.payload_size_bytes;
+    const double* p = static_cast<const double*>(ctx.payload);
+    if (p[count - 1] != solid_magic) return ctx.payload_size_bytes;
+    const int solids = static_cast<int>(p[count - 3]);
+    const int length = 2*solids + 4;
+    if (solids < 1 || solids > wave_t4::SolidObstacle::kMaxSolids
+        || p[count - 2] != static_cast<double>(length) || length > count)
+        return ctx.payload_size_bytes;
+    const double* r = p + (count - length);
+    out->ranges.clear();
+    for (int s = 0; s < solids; ++s) {
+        const double start = r[2*s], tris = r[2*s + 1];
+        if (!(start >= 0.0) || !(tris >= 1.0)) return ctx.payload_size_bytes;
+        out->ranges.emplace_back(static_cast<int>(start), static_cast<int>(tris));
+    }
+    out->painted = r[2*solids] != 0.0;
+    out->declared = true;
+    return (count - length) * static_cast<int>(sizeof(double));
+}
+
 static bool wave_arena_build(
     WaveArena&               arena,
     int                      id,
@@ -15897,11 +15935,14 @@ static bool wave_arena_build(
 {
     WaveBoundaryContract boundary_contract;
     WaveReceptionContract reception_contract;
+    WaveSolidContract solid_contract;
     RtScaleContext ctx = declared_ctx;
-    for (int trailer = 0; trailer < 2; ++trailer) {
+    for (int trailer = 0; trailer < 3; ++trailer) {
         int stripped = wave_boundary_trailer(ctx, &boundary_contract);
         if (stripped == ctx.payload_size_bytes)
             stripped = wave_reception_trailer(ctx, &reception_contract);
+        if (stripped == ctx.payload_size_bytes)
+            stripped = wave_solid_trailer(ctx, &solid_contract);
         if (stripped == ctx.payload_size_bytes) break;
         ctx.payload_size_bytes = stripped;
     }
@@ -15951,17 +15992,30 @@ static bool wave_arena_build(
      * (values 19:22); it is projected into the arena frame below, once the
      * arena's transverse axes exist. Version 1 is unchanged. */
     constexpr int aperture_payload_values_v2 = 22;
+    /* Version 3 also declares the arena's transverse x axis in world
+     * coordinates (values 22:25), e.g. along an iris blade's edge so the
+     * edge lies on the march grid. The material's rotation is re-expressed
+     * in that frame below. */
+    constexpr int aperture_payload_values_v3 = 25;
     bool aperture_center_world = false;
     V3d aperture_center(0.0, 0.0, 0.0);
+    bool aperture_frame_declared = false;
+    V3d aperture_frame_x(0.0, 0.0, 0.0);
     if (ctx.payload
         && ctx.payload_size_bytes >= aperture_payload_values*(int)sizeof(double)) {
         const double* p = static_cast<const double*>(ctx.payload);
         const bool v2 = p[7] == 2.0
             && ctx.payload_size_bytes >= aperture_payload_values_v2*(int)sizeof(double);
-        if (p[6] == aperture_payload_magic && (p[7] == 1.0 || v2)) {
-            if (v2) {
+        const bool v3 = p[7] == 3.0
+            && ctx.payload_size_bytes >= aperture_payload_values_v3*(int)sizeof(double);
+        if (p[6] == aperture_payload_magic && (p[7] == 1.0 || v2 || v3)) {
+            if (v2 || v3) {
                 aperture_center_world = true;
                 aperture_center = V3d(p[19], p[20], p[21]);
+            }
+            if (v3) {
+                aperture_frame_declared = true;
+                aperture_frame_x = V3d(p[22], p[23], p[24]);
             }
             const int pattern = static_cast<int>(p[8]);
             if (pattern >= static_cast<int>(wave_t4::AperturePattern::IrisPolygon)
@@ -15990,6 +16044,22 @@ static bool wave_arena_build(
            ? V3d(0,1,0) : V3d(1,0,0);
     arena.axis_x = arena.axis_z.cross(up).normalized();
     arena.axis_y = arena.axis_z.cross(arena.axis_x).normalized();
+    if (aperture_frame_declared) {
+        const V3d declared = aperture_frame_x
+            - arena.axis_z * aperture_frame_x.dot(arena.axis_z);
+        if (declared.norm() > 1.0e-6) {
+            const V3d default_x = arena.axis_x;
+            const V3d default_y = arena.axis_y;
+            arena.axis_x = declared.normalized();
+            arena.axis_y = arena.axis_z.cross(arena.axis_x).normalized();
+            /* The authored rotation is about axis_z from the default x axis;
+             * the declared axis sits beta further round, so the material
+             * turns back by beta in the new frame. */
+            if (arena.has_aperture_material)
+                arena.aperture_material.rotation_rad -= std::atan2(
+                    arena.axis_x.dot(default_y), arena.axis_x.dot(default_x));
+        }
+    }
     if (aperture_center_world && arena.has_aperture_material) {
         const V3d offset = aperture_center - arena.center;
         arena.aperture_material.center_x_m = offset.dot(arena.axis_x);
@@ -16014,10 +16084,11 @@ static bool wave_arena_build(
          * [lane_count, lane_indices...] tail describes the surrounding
          * medium when the aperture lies inside a dispersive lens element. */
         const bool aperture_v2 = p[6] == aperture_payload_magic && p[7] == 2.0;
-        const int aperture_values = aperture_v2
-            ? aperture_payload_values_v2 : aperture_payload_values;
+        const bool aperture_v3 = p[6] == aperture_payload_magic && p[7] == 3.0;
+        const int aperture_values = aperture_v3 ? aperture_payload_values_v3
+            : aperture_v2 ? aperture_payload_values_v2 : aperture_payload_values;
         const bool aperture_lanes = p[6] == aperture_payload_magic
-            && (p[7] == 1.0 || aperture_v2)
+            && (p[7] == 1.0 || aperture_v2 || aperture_v3)
             && ctx.payload_size_bytes >= (int)((aperture_values+1)*sizeof(double));
         const int count_offset = aperture_lanes ? aperture_values : 8;
         const int indices_offset = count_offset + 1;
@@ -16139,6 +16210,70 @@ static bool wave_arena_build(
         cursor += arena.plane_size;
     }
     arena.state_block.assign(cursor, 0.0f);
+    /* Declared solids (SOLD trailer): the obstacle is the scene's own triangles. Every
+     * triangle of a solid whose projection along the axis meets the padded plane is
+     * taken whole (its z need not lie in the arena: a column must see both faces), in
+     * the arena frame. The solid's complex index is its triangles' material row. */
+    if (solid_contract.declared) {
+        auto& o = arena.solid_obstacle;
+        o = wave_t4::SolidObstacle{};
+        const double half_x = (0.5*arena.fft_nx + 1.0)*arena.dx;
+        const double half_y = (0.5*arena.fft_ny + 1.0)*arena.dx;
+        for (size_t s = 0; s < solid_contract.ranges.size(); ++s) {
+            const int start = solid_contract.ranges[s].first;
+            const int count = solid_contract.ranges[s].second;
+            if (start < 0 || count < 1
+                || static_cast<size_t>(start) + static_cast<size_t>(count) > st.tris.size()) {
+                fprintf(stderr, "[T4] arena %d: solid %zu names triangles [%d, %d) "
+                        "outside the scene's %zu\n", id, s, start, start + count, st.tris.size());
+                fflush(stderr);
+                return false;
+            }
+            const int material = st.tris[static_cast<size_t>(start)].mat_idx;
+            for (int i = start; i < start + count; ++i) {
+                const Triangle& tri = st.tris[static_cast<size_t>(i)];
+                if (tri.mat_idx != material) {
+                    fprintf(stderr, "[T4] arena %d: solid %zu mixes material rows %d and %d; "
+                            "a solid is one material\n", id, s, material, tri.mat_idx);
+                    fflush(stderr);
+                    return false;
+                }
+                const V3d world[3] = {tri.v0, tri.v0 + tri.edge1, tri.v0 + tri.edge2};
+                std::array<double, 9> local{};
+                double lx0 = 1e300, lx1 = -1e300, ly0 = 1e300, ly1 = -1e300;
+                for (int v = 0; v < 3; ++v) {
+                    const V3d off = world[v] - arena.center;
+                    local[3*v] = off.dot(arena.axis_x);
+                    local[3*v + 1] = off.dot(arena.axis_y);
+                    local[3*v + 2] = off.dot(arena.axis_z);
+                    lx0 = std::min(lx0, local[3*v]); lx1 = std::max(lx1, local[3*v]);
+                    ly0 = std::min(ly0, local[3*v + 1]); ly1 = std::max(ly1, local[3*v + 1]);
+                }
+                if (lx1 < -half_x || lx0 > half_x || ly1 < -half_y || ly0 > half_y) continue;
+                o.triangles.push_back(local);
+                o.normal_z.push_back(tri.normal.dot(arena.axis_z));
+                o.triangle_solid.push_back(static_cast<int>(s));
+            }
+            for (int b = 0; b < arena.n_bands; ++b) {
+                const double frequency = arena.spectral_lanes[static_cast<size_t>(b)].frequency_hz;
+                o.n_real[s][static_cast<size_t>(b)] =
+                    mat_field_at_frequency(st, material, b, frequency, 7);
+                o.n_imag[s][static_cast<size_t>(b)] = std::max(0.0,
+                    mat_field_at_frequency(st, material, b, frequency, 8));
+            }
+        }
+        o.solids = static_cast<int>(solid_contract.ranges.size());
+        if (!o.triangles.empty()) {
+            if (!wave_t4::build_solid_obstacle(&o, arena.fft_nx, arena.fft_ny,
+                    arena.pad_x, arena.pad_y, arena.nx, arena.ny, arena.dx)) {
+                fprintf(stderr, "[T4] arena %d: could not measure its solids\n", id);
+                fflush(stderr);
+                return false;
+            }
+            arena.has_solid_obstacle = true;
+            arena.solid_painted = solid_contract.painted;
+        }
+    }
     return true;
 }
 
@@ -16146,6 +16281,35 @@ static V3d wave_arena_to_local(const WaveArena& a, const V3d& wp)
 {
     V3d off = wp - a.center;
     return V3d(off.dot(a.axis_x), off.dot(a.axis_y), off.dot(a.axis_z));
+}
+
+/* The arena's obstacle as the exits read it: a declared solid (its silhouette along
+ * the axis) when there is one, else the analytic aperture. A painted patch holds the
+ * edge of a larger obstacle and exits by Keller. */
+static bool wave_arena_painted_edge(const WaveArena& a)
+{
+    return (a.has_solid_obstacle && a.solid_painted)
+        || (!a.has_solid_obstacle && a.aperture_painted && a.has_aperture_material);
+}
+
+static double wave_arena_open_distance(const WaveArena& a, double x_m, double y_m)
+{
+    return a.has_solid_obstacle
+        ? wave_t4::solid_open_distance(a.solid_obstacle, x_m, y_m)
+        : wave_t4::aperture_open_distance(a.aperture_material, x_m, y_m);
+}
+
+static bool wave_arena_transmits(const WaveArena& a, double x_m, double y_m)
+{
+    return a.has_solid_obstacle
+        ? wave_t4::solid_transmits(a.solid_obstacle, x_m, y_m)
+        : wave_t4::aperture_transmits(a.aperture_material, x_m, y_m);
+}
+
+static double wave_arena_obstacle_thickness(const WaveArena& a)
+{
+    return a.has_solid_obstacle ? a.solid_obstacle.max_chord_m
+                                : a.aperture_material.thickness_m;
 }
 
 static bool wave_arena_ports_compatible(
@@ -16745,8 +16909,10 @@ static bool wave_arena_tick(WaveArena& arena)
                     sign, &arena.angular_plan, re, im);
             };
             std::array<double, 32> slice_material_distance{};
+            std::array<double, 32> slice_lo{}, slice_hi{};
+            std::array<bool, 32> slice_solid{};
             bool any_material = false;
-            if (arena.has_aperture_material) {
+            if (arena.has_aperture_material || arena.has_solid_obstacle) {
                 for (int lane0 = 0; lane0 < active; lane0 += arena.n_bands) {
                     const int slice = lane0 / arena.n_bands;
                     const int lstep = arena.lane_step[static_cast<size_t>(slice)];
@@ -16756,15 +16922,29 @@ static bool wave_arena_tick(WaveArena& arena)
                         :  arena.half_depth - (lstep+0.5)*arena.dz;
                     const double segment_lo = segment_center-0.5*arena.dz;
                     const double segment_hi = segment_center+0.5*arena.dz;
-                    const double material_lo = arena.aperture_center_z_m
-                        - 0.5*arena.aperture_material.thickness_m;
-                    const double material_hi = arena.aperture_center_z_m
-                        + 0.5*arena.aperture_material.thickness_m;
-                    const double dist = std::max(
-                        0.0, std::min(segment_hi, material_hi)
-                           - std::max(segment_lo, material_lo));
-                    slice_material_distance[static_cast<size_t>(slice)] = dist;
-                    if (dist > 0.0) any_material = true;
+                    slice_lo[static_cast<size_t>(slice)] = segment_lo;
+                    slice_hi[static_cast<size_t>(slice)] = segment_hi;
+                    /* A declared solid replaces the analytic pattern: the payload may
+                     * still carry APTR for its frame, but the obstacle is the mesh. */
+                    if (arena.has_aperture_material && !arena.has_solid_obstacle) {
+                        const double material_lo = arena.aperture_center_z_m
+                            - 0.5*arena.aperture_material.thickness_m;
+                        const double material_hi = arena.aperture_center_z_m
+                            + 0.5*arena.aperture_material.thickness_m;
+                        const double dist = std::max(
+                            0.0, std::min(segment_hi, material_hi)
+                               - std::max(segment_lo, material_lo));
+                        slice_material_distance[static_cast<size_t>(slice)] = dist;
+                        if (dist > 0.0) any_material = true;
+                    }
+                    /* A declared solid: its chords in this slice (the screen skips cells
+                     * whose columns miss it). */
+                    if (arena.has_solid_obstacle
+                        && segment_hi > arena.solid_obstacle.z_min
+                        && segment_lo < arena.solid_obstacle.z_max) {
+                        slice_solid[static_cast<size_t>(slice)] = true;
+                        any_material = true;
+                    }
                 }
             }
             if (any_material) {
@@ -16773,14 +16953,44 @@ static bool wave_arena_tick(WaveArena& arena)
                 for (int lane0 = 0; lane0 < active;
                      lane0 += arena.n_bands) {
                     const int slice = lane0 / arena.n_bands;
+                    if (slice_solid[static_cast<size_t>(slice)]) {
+                        std::array<double, 32> vacuum{};
+                        for (int b = 0; b < arena.n_bands; ++b)
+                            vacuum[static_cast<size_t>(b)] =
+                                arena.wavelengths_m[lane0 + b] * arena.n_real_by_lane[b];
+                        wave_t4::Progress solid_progress{};
+                        if (!wave_t4::apply_solid_screen(
+                                arena.n_bands, arena.fft_nx, arena.fft_ny,
+                                vacuum.data(), arena.n_real_by_lane, sign,
+                                arena.solid_obstacle,
+                                slice_lo[static_cast<size_t>(slice)],
+                                slice_hi[static_cast<size_t>(slice)],
+                                re + static_cast<size_t>(lane0) * npix,
+                                im + static_cast<size_t>(lane0) * npix,
+                                &solid_progress))
+                            return false;
+                        arena.progress.absorbed_power += solid_progress.absorbed_power;
+                        arena.progress.material_absorbed_power +=
+                            solid_progress.material_absorbed_power;
+                    }
                     const double dist =
                         slice_material_distance[static_cast<size_t>(slice)];
                     if (!(dist > 0.0)) continue;
+                    /* The thin-element law's k0 is the vacuum wavenumber: the slice's
+                     * phase is k0 (n_mat - n_bg) d. The arena's lanes carry the
+                     * wavelength in its medium, so they are restored here. The cells
+                     * are the arena's own: its window sits at (pad_x, pad_y). */
+                    std::array<double, 32> vacuum{};
+                    for (int b = 0; b < arena.n_bands; ++b)
+                        vacuum[static_cast<size_t>(b)] =
+                            arena.wavelengths_m[lane0 + b] * arena.n_real_by_lane[b];
                     wave_t4::Progress material_progress{};
-                    if (!wave_t4::apply_aperture_material(
+                    if (!wave_t4::apply_aperture_material_at(
                             arena.n_bands, arena.fft_nx, arena.fft_ny,
-                            arena.dx, arena.wavelengths_m + lane0, sign,
+                            arena.dx, vacuum.data(), sign,
                             arena.aperture_material, dist,
+                            (arena.pad_x + 0.5*(arena.nx - 1))*arena.dx,
+                            (arena.pad_y + 0.5*(arena.ny - 1))*arena.dx,
                             re + static_cast<size_t>(lane0) * npix,
                             im + static_cast<size_t>(lane0) * npix,
                             &material_progress))
@@ -16986,10 +17196,9 @@ static ChildRay wave_arena_extract(
      * spread of edge diffraction reaches the rays instead of averaging out. */
     bool geometric_branch = false;
     V3d geometric_exit(0.0, 0.0, 0.0);
-    if (arena.aperture_painted && arena.has_aperture_material) {
+    if (wave_arena_painted_edge(arena)) {
         const V3d local = wave_arena_to_local(arena, src.pos);
-        const bool entered_open = wave_t4::aperture_transmits(
-            arena.aperture_material, local.x(), local.y());
+        const bool entered_open = wave_arena_transmits(arena, local.x(), local.y());
         const double dir_z = src.dir.dot(arena.axis_z);
         const int dir_sign = dir_z >= 0.0 ? 1 : -1;
         const int bands_here = band_end - band_begin;
@@ -17675,9 +17884,14 @@ static void wave_arena_complete(RayPipelineState& ps,
  *
  * Exit: on a patch painted on an aperture edge (Keller), the geometric field
  * G = alpha F is the class's whole incident field propagated freely and cut by
- * the opening's geometric shadow at the exit plane, projected on the marched
- * field E; each ray whose line leaves through the opening continues on it with
- * its share of |G|^2. The edge-diffracted field S = E - G is then the
+ * the opening's shadow at the exit plane, projected on the marched field E. The
+ * shadow's line is projected too: the opening offset l along its normal, each
+ * cell's open fraction on the march's 8 x 8 lattice, l the offset whose G takes
+ * the most of E. A blade cut at several planes (a thick blade) has its wave edge
+ * inside the geometric line, and a G cut at the geometric line leaves the sliver
+ * between them as one-sided diffraction (G's rays do not interfere with S). Each
+ * ray whose line leaves through that opening continues on it with its share of
+ * |G|^2; the ledger reports the fitted lines. The edge-diffracted field S = E - G is then the
  * difference between the exact and the geometric shadow boundary; the beam's
  * own finite extent and its sampling ripple are the same in E and G and cancel. The edge-diffracted field S = E - G (the whole E elsewhere) leaves
  * as rays drawn from its angular spectrum |FFT S|^2: a bin (and lane) by its
@@ -18057,7 +18271,7 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
         ledger.marched_power += arena.progress.field_power;
         ledger.absorbed_power += arena.progress.absorbed_power;
 
-        const bool keller = arena.aperture_painted && arena.has_aperture_material;
+        const bool keller = wave_arena_painted_edge(arena);
         for (size_t c = c0; c < c1; ++c) {
             const int lane0 = static_cast<int>(c - c0) * width;
             const int begin = classes[c].first, end = classes[c].second;
@@ -18071,14 +18285,107 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
             float* f_si = f_sr + static_cast<size_t>(width) * npix;
             float* f_pr = f_si + static_cast<size_t>(width) * npix;
             float* f_pi = f_pr + static_cast<size_t>(width) * npix;
+            /* The marched field's transverse momentum: its propagating spectrum, both
+             * components, every lane of the class (the momentum balance's reference). */
+            {
+                thread_local std::vector<float> spectrum;
+                spectrum.resize(2 * npix);
+                for (int b = 0; b < width; ++b) {
+                    const double k = reception_k(arena, lane0 + b);
+                    if (!(k > 0.0)) continue;
+                    const size_t lane_off = static_cast<size_t>(lane0 + b) * npix;
+                    for (int comp = 0; comp < 2; ++comp) {
+                        const float* er = (comp == 0 ? s_re : p_re) + lane_off;
+                        const float* ei = (comp == 0 ? s_im : p_im) + lane_off;
+                        std::copy_n(er, npix, spectrum.data());
+                        std::copy_n(ei, npix, spectrum.data() + npix);
+                        wave_t4::forward_spectrum(1, arena.fft_nx, arena.fft_ny, &arena.angular_plan,
+                                                  spectrum.data(), spectrum.data() + npix);
+                        double mx_sum = 0.0, my_sum = 0.0;
+                        for (int jy = 0; jy < arena.fft_ny; ++jy) {
+                            const int my = jy < arena.fft_ny / 2 ? jy : jy - arena.fft_ny;
+                            const double sy = TWO_PI * my / (arena.fft_ny * arena.dx) / k;
+                            for (int jx = 0; jx < arena.fft_nx; ++jx) {
+                                const int mx = jx < arena.fft_nx / 2 ? jx : jx - arena.fft_nx;
+                                const double sx = TWO_PI * mx / (arena.fft_nx * arena.dx) / k;
+                                if (sx * sx + sy * sy >= 1.0) continue;
+                                const size_t q = static_cast<size_t>(jy) * arena.fft_nx + jx;
+                                const double w = (static_cast<double>(spectrum[q]) * spectrum[q]
+                                    + static_cast<double>(spectrum[npix + q]) * spectrum[npix + q])
+                                    / static_cast<double>(npix);
+                                mx_sum += w * sx;
+                                my_sum += w * sy;
+                            }
+                        }
+                        const V3d p = arena.axis_x * mx_sum + arena.axis_y * my_sum;
+                        for (int a = 0; a < 3; ++a) ledger.marched_transverse_momentum[a] += p[a];
+                    }
+                }
+            }
+            auto book_exit_momentum = [&](const V3d& dir, double power) {
+                const V3d t = dir - arena.axis_z * dir.dot(arena.axis_z);
+                for (int a = 0; a < 3; ++a) ledger.exit_transverse_momentum[a] += power * t[a];
+            };
             std::array<std::array<cd, 2>, 32> alpha{};
             std::array<double, 32> geo_lane{};
+            /* The fitted shadow line by lane: the opening moved this far inward (m). */
+            std::array<double, 32> shadow_line{};
             double p_geo = 0.0;
             if (keller) {
                 /* The class's lanes land at [0, width) of scratch. */
                 const ptrdiff_t shift = static_cast<ptrdiff_t>(lane0) * static_cast<ptrdiff_t>(npix);
                 reception_deposit(arena, pending, items, begin, end, lane0, width, continuous,
                                   f_sr - shift, f_si - shift, f_pr - shift, f_pi - shift);
+                /* The shadow line is fitted, not drawn. A blade the march cuts at more
+                 * than one plane (a thick blade: every slice it occupies) has its wave
+                 * edge inside the geometric line, by an amount the march decides; with
+                 * G cut at the geometric line, the sliver between the two leaves as
+                 * one-sided "diffracted" light, because G's rays do not interfere with
+                 * S. So the line is a projection parameter, as alpha is: the opening
+                 * moved l along its normal (aperture_open_distance > l), each cell's
+                 * mask its open fraction on the march's own 8 x 8 cell lattice, and l
+                 * the offset whose G takes the most of E (least |S|^2). Searched within
+                 * the blade's thickness plus a wavelength, nearest-zero on ties. */
+                constexpr int kSub = 8;
+                constexpr int kSubCells = kSub * kSub;
+                double longest = 0.0;
+                for (int b = 0; b < width; ++b)
+                    longest = std::max(longest, arena.wavelengths_m[lane0 + b]);
+                const double bracket = wave_arena_obstacle_thickness(arena) + longest;
+                const double reach = bracket + 0.75 * arena.dx;  /* a cell's corner, distance being 1-Lipschitz */
+                thread_local std::vector<uint8_t> cell_kind;     /* 0 shut, 1 open, 2 crossed by the bracket */
+                thread_local std::vector<uint32_t> crossed;      /* plane index of each crossed cell */
+                thread_local std::vector<double> crossed_dist;   /* kSubCells distances per crossed cell */
+                const size_t plane_cells = static_cast<size_t>(arena.fft_nx) * arena.fft_ny;
+                cell_kind.assign(plane_cells, 0u);
+                crossed.clear();
+                crossed_dist.clear();
+                for (int jy = 0; jy < arena.fft_ny; ++jy) {
+                    const double y = (jy - arena.pad_y) * arena.dx - oy;
+                    for (int jx = 0; jx < arena.fft_nx; ++jx) {
+                        const double x = (jx - arena.pad_x) * arena.dx - ox;
+                        const size_t q = static_cast<size_t>(jy) * arena.fft_nx + jx;
+                        const double centre = wave_arena_open_distance(arena, x, y);
+                        if (centre > reach) { cell_kind[q] = 1u; continue; }
+                        if (centre < -reach) continue;
+                        cell_kind[q] = 2u;
+                        crossed.push_back(static_cast<uint32_t>(q));
+                        for (int sy = 0; sy < kSub; ++sy)
+                            for (int sx = 0; sx < kSub; ++sx)
+                                crossed_dist.push_back(wave_arena_open_distance(
+                                    arena,
+                                    x + ((sx + 0.5) / kSub - 0.5) * arena.dx,
+                                    y + ((sy + 0.5) / kSub - 0.5) * arena.dx));
+                    }
+                }
+                auto open_fraction = [&](size_t k, double line) {
+                    const double* d = crossed_dist.data() + k * kSubCells;
+                    int open = 0;
+                    for (int s = 0; s < kSubCells; ++s) open += d[s] >= line ? 1 : 0;
+                    return static_cast<double>(open) / kSubCells;
+                };
+                thread_local std::vector<cd> crossed_overlap;   /* conj(F) E per crossed cell, S then P */
+                thread_local std::vector<double> crossed_norm;  /* |F|^2 per crossed cell, S then P */
                 for (int b = 0; b < width; ++b) {
                     double wavelength = arena.wavelengths_m[lane0 + b];
                     if (!(wavelength > 0.0)) continue;
@@ -18089,17 +18396,84 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                     wave_t4::angular_spectrum_step(1, arena.fft_nx, arena.fft_ny, arena.dx,
                         2.0 * arena.half_depth, &wavelength, dir_sign, &arena.angular_plan,
                         f_pr + off, f_pi + off);
-                    /* The geometric shadow: the opening's transmission at the exit plane. */
-                    for (int jy = 0; jy < arena.fft_ny; ++jy) {
-                        const double y = (jy - arena.pad_y) * arena.dx - oy;
-                        for (int jx = 0; jx < arena.fft_nx; ++jx) {
-                            const double x = (jx - arena.pad_x) * arena.dx - ox;
-                            if (wave_t4::aperture_transmits(arena.aperture_material, x, y)) continue;
-                            const size_t q = off + static_cast<size_t>(jy) * arena.fft_nx + jx;
-                            f_sr[q] = f_si[q] = f_pr[q] = f_pi[q] = 0.0f;
+                    const size_t lane_off = static_cast<size_t>(lane0 + b) * npix;
+                    /* Projection sums: the open cells' part is fixed; the crossed cells'
+                     * part follows the line. */
+                    std::array<cd, 2> open_overlap{};
+                    std::array<double, 2> open_norm{};
+                    crossed_overlap.assign(2 * crossed.size(), cd(0.0, 0.0));
+                    crossed_norm.assign(2 * crossed.size(), 0.0);
+                    for (int comp = 0; comp < 2; ++comp) {
+                        const float* fr = (comp == 0 ? f_sr : f_pr) + off;
+                        const float* fi = (comp == 0 ? f_si : f_pi) + off;
+                        const float* er = (comp == 0 ? s_re : p_re) + lane_off;
+                        const float* ei = (comp == 0 ? s_im : p_im) + lane_off;
+                        for (size_t q = 0; q < plane_cells; ++q) {
+                            if (cell_kind[q] != 1u) continue;
+                            const cd f(fr[q], fi[q]);
+                            open_norm[static_cast<size_t>(comp)] += std::norm(f);
+                            open_overlap[static_cast<size_t>(comp)] += std::conj(f) * cd(er[q], ei[q]);
+                        }
+                        for (size_t k = 0; k < crossed.size(); ++k) {
+                            const size_t q = crossed[k];
+                            const cd f(fr[q], fi[q]);
+                            crossed_norm[2 * k + comp] = std::norm(f);
+                            crossed_overlap[2 * k + comp] = std::conj(f) * cd(er[q], ei[q]);
                         }
                     }
-                    const size_t lane_off = static_cast<size_t>(lane0 + b) * npix;
+                    auto taken = [&](double line) {
+                        std::array<cd, 2> overlap = open_overlap;
+                        std::array<double, 2> norm = open_norm;
+                        for (size_t k = 0; k < crossed.size(); ++k) {
+                            const double m = open_fraction(k, line);
+                            if (!(m > 0.0)) continue;
+                            for (int comp = 0; comp < 2; ++comp) {
+                                overlap[static_cast<size_t>(comp)] += m * crossed_overlap[2 * k + comp];
+                                norm[static_cast<size_t>(comp)] += m * m * crossed_norm[2 * k + comp];
+                            }
+                        }
+                        double power = 0.0;
+                        for (int comp = 0; comp < 2; ++comp)
+                            if (norm[static_cast<size_t>(comp)] > 0.0)
+                                power += std::norm(overlap[static_cast<size_t>(comp)])
+                                       / norm[static_cast<size_t>(comp)];
+                        return power;
+                    };
+                    /* Coarse scan from zero outward (ties keep the nearer line), then a
+                     * fine scan about the best: steps of dx/16, then dx/128. */
+                    const double coarse = arena.dx / 16.0;
+                    const int reach_steps = static_cast<int>(std::ceil(bracket / coarse));
+                    double best_line = 0.0, best = taken(0.0);
+                    for (int s = 1; s <= reach_steps; ++s)
+                        for (int sense = 1; sense >= -1; sense -= 2) {
+                            const double line = sense * std::min(bracket, s * coarse);
+                            const double value = taken(line);
+                            if (value > best) { best = value; best_line = line; }
+                        }
+                    const double centre_line = best_line;
+                    for (int s = 1; s <= 8; ++s)
+                        for (int sense = 1; sense >= -1; sense -= 2) {
+                            const double line = std::max(-bracket, std::min(bracket,
+                                centre_line + sense * s * (coarse / 8.0)));
+                            const double value = taken(line);
+                            if (value > best) { best = value; best_line = line; }
+                        }
+                    shadow_line[static_cast<size_t>(b)] = best_line;
+                    ++ledger.shadow_line_fits;
+                    ledger.shadow_line_offset_sum_m += best_line;
+                    ledger.shadow_line_offset_abs_max_m =
+                        std::max(ledger.shadow_line_offset_abs_max_m, std::abs(best_line));
+                    if (std::abs(best_line) >= bracket) ++ledger.shadow_line_bracket_hits;
+                    /* G: the free field cut at the fitted line. */
+                    for (size_t q = 0; q < plane_cells; ++q) {
+                        if (cell_kind[q] != 0u) continue;
+                        f_sr[off + q] = f_si[off + q] = f_pr[off + q] = f_pi[off + q] = 0.0f;
+                    }
+                    for (size_t k = 0; k < crossed.size(); ++k) {
+                        const size_t q = off + crossed[k];
+                        const float m = static_cast<float>(open_fraction(k, best_line));
+                        f_sr[q] *= m; f_si[q] *= m; f_pr[q] *= m; f_pi[q] *= m;
+                    }
                     for (int comp = 0; comp < 2; ++comp) {
                         const float* fr = (comp == 0 ? f_sr : f_pr) + off;
                         const float* fi = (comp == 0 ? f_si : f_pi) + off;
@@ -18217,22 +18591,26 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
             };
 
             /* Geometric continuations: each ray whose own line leaves through the
-             * opening, on that line, with its share of |G|^2 by lane. */
-            auto leaves_open = [&](const RayIntent& ray) {
+             * opening as G has it (inside the fitted line of its lane), on that
+             * line, with its share of |G|^2 by lane. */
+            auto exit_open_distance = [&](const RayIntent& ray, double* distance) {
                 const V3d local = wave_arena_to_local(arena, ray.pos);
                 const double dir_z = ray.dir.dot(arena.axis_z);
                 if (std::abs(dir_z) <= 1.0e-12) return false;
                 const V3d at = wave_arena_to_local(
                     arena, ray.pos + ray.dir * ((sign * arena.half_depth - local.z()) / dir_z));
-                return wave_t4::aperture_transmits(arena.aperture_material, at.x(), at.y());
+                *distance = wave_arena_open_distance(arena, at.x(), at.y());
+                return true;
             };
             if (keller && p_geo > 0.0) {
                 std::array<double, 32> open_share{};
                 for (int i = begin; i < end; ++i) {
                     const ReceptionItem& item = items[static_cast<size_t>(i)];
                     const RayIntent& ray = pending[static_cast<size_t>(item.index)].ray;
-                    if (!leaves_open(ray)) continue;
+                    double distance = 0.0;
+                    if (!exit_open_distance(ray, &distance)) continue;
                     for (int b = 0; b < width; ++b) {
+                        if (distance < shadow_line[static_cast<size_t>(b)]) continue;
                         const int source = reception_source_slot(ray, b, continuous);
                         if (source < 0) continue;
                         open_share[static_cast<size_t>(b)] +=
@@ -18244,7 +18622,8 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                     const ReceptionItem& item = items[static_cast<size_t>(i)];
                     WaveIntent& wi = pending[static_cast<size_t>(item.index)];
                     const RayIntent& ray = wi.ray;
-                    if (!leaves_open(ray)) continue;
+                    double distance = 0.0;
+                    if (!exit_open_distance(ray, &distance)) continue;
                     const V3d local = wave_arena_to_local(arena, ray.pos);
                     const double dir_z = ray.dir.dot(arena.axis_z);
                     if (std::abs(dir_z) <= 1.0e-12) continue;
@@ -18262,6 +18641,7 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                     double out_power = 0.0;
                     for (int b = 0; b < width; ++b) {
                         if (!(open_share[static_cast<size_t>(b)] > 0.0)) continue;
+                        if (distance < shadow_line[static_cast<size_t>(b)]) continue;
                         const int source = reception_source_slot(ray, b, continuous);
                         if (source < 0) continue;
                         const double g = std::sqrt(geo_lane[static_cast<size_t>(b)]
@@ -18282,6 +18662,7 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                     if (out_power <= 0.0) continue;
                     ledger.geometric_power += out_power;
                     ++ledger.geometric_rays;
+                    book_exit_momentum(child.intent.dir, out_power);
                     wave_arena_publish_terminal(ps, wi, child, arena.id, records, record_count);
                 }
             }
@@ -18344,6 +18725,7 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
                                      continuous, each * js, each * jp, records, &record_count);
                     ledger.diffracted_power += each * each;
                     ++ledger.diffracted_rays;
+                    book_exit_momentum(child.intent.dir, each * each);
                     wave_arena_publish_terminal(ps, rep, child, arena.id, records, record_count);
                 }
             }

@@ -852,6 +852,8 @@ bool aperture_material_exact(int nx,
                              int direction_sign,
                              const ApertureMaterial& material,
                              double distance_m,
+                             double origin_x,
+                             double origin_y,
                              float* re,
                              float* im,
                              Progress* progress) noexcept
@@ -865,8 +867,6 @@ bool aperture_material_exact(int nx,
         return false;
     constexpr double tau = 6.283185307179586476925286766559;
     const std::size_t plane = static_cast<std::size_t>(nx) * ny;
-    const double origin_x = 0.5 * static_cast<double>(nx - 1) * dx;
-    const double origin_y = 0.5 * static_cast<double>(ny - 1) * dx;
     const double assembly_r2 =
         material.assembly_radius_m * material.assembly_radius_m;
     const AperturePixelTest pixel_test = build_aperture_pixel_test(material);
@@ -946,6 +946,390 @@ bool aperture_transmits(const ApertureMaterial& material, double x_m, double y_m
     if (x*x + y*y > material.assembly_radius_m*material.assembly_radius_m)
         return true;
     return aperture_open_fast(build_aperture_pixel_test(material), x, y);
+}
+
+double aperture_open_distance(const ApertureMaterial& material, double x_m, double y_m) noexcept
+{
+    constexpr double unbounded = 1.0e30;
+    const double x = x_m - material.center_x_m;
+    const double y = y_m - material.center_y_m;
+    /* Beyond the assembly rim everything transmits: that boundary is its own. */
+    const double rim = std::sqrt(x*x + y*y) - material.assembly_radius_m;
+    const AperturePixelTest test = build_aperture_pixel_test(material);
+    const double u = test.cos_rot*x + test.sin_rot*y;
+    const double v = -test.sin_rot*x + test.cos_rot*y;
+    double inner = -unbounded;
+    switch (test.pattern) {
+        case AperturePattern::IrisPolygon: {
+            if (test.edge_count < 3) break;
+            /* Convex polygon, open side to each edge's left: the smallest signed
+             * perpendicular distance (the same cross product as the open test). */
+            inner = unbounded;
+            for (int edge = 0; edge < test.edge_count; ++edge) {
+                const std::size_t e = static_cast<std::size_t>(edge);
+                const double ex = test.edge_x1[e]-test.edge_x0[e];
+                const double ey = test.edge_y1[e]-test.edge_y0[e];
+                const double length = std::sqrt(ex*ex + ey*ey);
+                if (!(length > 0.0)) continue;
+                inner = std::min(inner, (ex*(v-test.edge_y0[e]) - ey*(u-test.edge_x0[e])) / length);
+            }
+            break;
+        }
+        case AperturePattern::ShadowMask: {
+            if (test.pitch_x_m <= 0.0 || test.pitch_y_m <= 0.0
+                || test.opening_x_m <= 0.0 || test.opening_y_m <= 0.0)
+                break;
+            const double cell_x = u - std::round(u/test.pitch_x_m)*test.pitch_x_m;
+            const double cell_y = v - std::round(v/test.pitch_y_m)*test.pitch_y_m;
+            const double ex = cell_x/test.opening_x_m;
+            const double ey = cell_y/test.opening_y_m;
+            inner = (1.0 - std::sqrt(ex*ex + ey*ey)) * std::min(test.opening_x_m, test.opening_y_m);
+            break;
+        }
+        case AperturePattern::SlotMask: {
+            if (test.pitch_x_m <= 0.0 || test.pitch_y_m <= 0.0) break;
+            const double cell_x = u - std::round(u/test.pitch_x_m)*test.pitch_x_m;
+            const double cell_y = v - std::round(v/test.pitch_y_m)*test.pitch_y_m;
+            inner = std::min(test.opening_x_m - std::abs(cell_x), test.opening_y_m - std::abs(cell_y));
+            break;
+        }
+        case AperturePattern::ApertureGrille: {
+            if (test.pitch_x_m <= 0.0) break;
+            const double cell_x = u - std::round(u/test.pitch_x_m)*test.pitch_x_m;
+            inner = test.opening_x_m - std::abs(cell_x);
+            break;
+        }
+        case AperturePattern::CircularHole:
+            if (test.opening_x_m > 0.0) inner = test.opening_x_m - std::sqrt(u*u + v*v);
+            break;
+        case AperturePattern::None:
+        default:
+            inner = unbounded;
+            break;
+    }
+    return std::max(inner, rim);
+}
+
+/* ── Solid obstacles: the arena's obstacle as the scene's own triangles ───────── */
+
+namespace {
+
+struct SolidCrossing {
+    double z;
+    int solid;
+    int sign;       /* +1 entering (bottom face, outward normal -z), -1 leaving */
+};
+
+/* Projected signed area of a triangle (twice), and its point test: closed, so a
+ * column on an edge shared by two faces of one surface meets both (the duplicate is
+ * merged below), and a column on a silhouette edge meets the top and the bottom. */
+inline double solid_projected_area(const std::array<double, 9>& t) noexcept
+{
+    return (t[3]-t[0])*(t[7]-t[1]) - (t[4]-t[1])*(t[6]-t[0]);
+}
+
+inline bool solid_triangle_z(const std::array<double, 9>& t, double area,
+                             double x, double y, double* z) noexcept
+{
+    const double w0 = (t[3]-x)*(t[7]-y) - (t[4]-y)*(t[6]-x);   /* opposite a */
+    const double w1 = (t[6]-x)*(t[1]-y) - (t[7]-y)*(t[0]-x);   /* opposite b */
+    const double w2 = (t[0]-x)*(t[4]-y) - (t[1]-y)*(t[3]-x);   /* opposite c */
+    if (area > 0.0) {
+        if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) return false;
+    } else {
+        if (w0 > 0.0 || w1 > 0.0 || w2 > 0.0) return false;
+    }
+    *z = (w0*t[2] + w1*t[5] + w2*t[8]) / area;
+    return true;
+}
+
+bool solid_intervals_equal(const SolidInterval* a, int na,
+                           const SolidInterval* b, int nb, double eps) noexcept
+{
+    if (na != nb) return false;
+    for (int i = 0; i < na; ++i)
+        if (a[i].solid != b[i].solid || std::abs(a[i].z_lo-b[i].z_lo) > eps
+            || std::abs(a[i].z_hi-b[i].z_hi) > eps)
+            return false;
+    return true;
+}
+
+}  // namespace
+
+int solid_column(const SolidObstacle& obstacle, double x_m, double y_m,
+                 SolidInterval* out, int capacity) noexcept
+{
+    if (obstacle.bins_x <= 0 || obstacle.bins_y <= 0) return 0;
+    const double fx = (x_m - obstacle.bin_x0) / obstacle.bin_size;
+    const double fy = (y_m - obstacle.bin_y0) / obstacle.bin_size;
+    if (!(fx >= 0.0) || !(fy >= 0.0)) return 0;
+    const int bx = static_cast<int>(fx), by = static_cast<int>(fy);
+    if (bx >= obstacle.bins_x || by >= obstacle.bins_y) return 0;
+    constexpr int kMaxCrossings = 64;
+    SolidCrossing crossings[kMaxCrossings];
+    int count = 0;
+    for (uint32_t index : obstacle.bins[static_cast<std::size_t>(by)*obstacle.bins_x + bx]) {
+        const auto& t = obstacle.triangles[index];
+        const double area = solid_projected_area(t);
+        double z = 0.0;
+        if (!solid_triangle_z(t, area, x_m, y_m, &z)) continue;
+        if (count == kMaxCrossings) break;
+        crossings[count++] = {z, obstacle.triangle_solid[index],
+                              obstacle.normal_z[index] < 0.0 ? 1 : -1};
+    }
+    std::sort(crossings, crossings + count, [](const SolidCrossing& a, const SolidCrossing& b) {
+        return a.z < b.z || (a.z == b.z && a.solid < b.solid);
+    });
+    /* One crossing of one surface met twice (a column on an edge the surface's two
+     * triangles share) is one crossing. */
+    const double eps = 1.0e-9 * std::max(obstacle.z_max - obstacle.z_min, 1.0e-300);
+    int merged = 0;
+    for (int i = 0; i < count; ++i) {
+        if (merged > 0 && crossings[merged-1].solid == crossings[i].solid
+            && crossings[merged-1].sign == crossings[i].sign
+            && std::abs(crossings[merged-1].z - crossings[i].z) <= eps)
+            continue;
+        crossings[merged++] = crossings[i];
+    }
+    int depth[SolidObstacle::kMaxSolids] = {};
+    double start[SolidObstacle::kMaxSolids] = {};
+    int written = 0;
+    for (int i = 0; i < merged; ++i) {
+        const int s = crossings[i].solid;
+        if (s < 0 || s >= SolidObstacle::kMaxSolids) continue;
+        if (crossings[i].sign > 0) {
+            if (depth[s]++ == 0) start[s] = crossings[i].z;
+        } else if (depth[s] > 0 && --depth[s] == 0) {
+            if (written < capacity) out[written] = {start[s], crossings[i].z, s};
+            ++written;
+        }
+    }
+    return std::min(written, capacity);
+}
+
+bool solid_transmits(const SolidObstacle& obstacle, double x_m, double y_m) noexcept
+{
+    SolidInterval column[16];
+    return solid_column(obstacle, x_m, y_m, column, 16) == 0;
+}
+
+double solid_open_distance(const SolidObstacle& obstacle, double x_m, double y_m) noexcept
+{
+    constexpr double unbounded = 1.0e30;
+    double best = unbounded;
+    for (const auto& s : obstacle.silhouette) {
+        const double ex = s[2]-s[0], ey = s[3]-s[1];
+        const double length_sq = ex*ex + ey*ey;
+        double t = length_sq > 0.0 ? ((x_m-s[0])*ex + (y_m-s[1])*ey) / length_sq : 0.0;
+        t = std::max(0.0, std::min(1.0, t));
+        const double dx = x_m - (s[0] + t*ex), dy = y_m - (s[1] + t*ey);
+        best = std::min(best, std::sqrt(dx*dx + dy*dy));
+    }
+    return solid_transmits(obstacle, x_m, y_m) ? best : -best;
+}
+
+bool build_solid_obstacle(SolidObstacle* obstacle, int fft_nx, int fft_ny,
+                          int pad_x, int pad_y, int nx, int ny, double dx) noexcept
+{
+    if (!obstacle || fft_nx <= 0 || fft_ny <= 0 || !(dx > 0.0)) return false;
+    auto& o = *obstacle;
+    const std::size_t n = o.triangles.size();
+    if (n == 0 || o.normal_z.size() != n || o.triangle_solid.size() != n) return false;
+    try {
+        /* Bounds, and bins of the projected triangles (side walls project to lines and
+         * carry no chord: they are left out). */
+        double x0 = 1e300, x1 = -1e300, y0 = 1e300, y1 = -1e300;
+        o.z_min = 1e300; o.z_max = -1e300;
+        for (const auto& t : o.triangles)
+            for (int v = 0; v < 3; ++v) {
+                x0 = std::min(x0, t[3*v]); x1 = std::max(x1, t[3*v]);
+                y0 = std::min(y0, t[3*v+1]); y1 = std::max(y1, t[3*v+1]);
+                o.z_min = std::min(o.z_min, t[3*v+2]); o.z_max = std::max(o.z_max, t[3*v+2]);
+            }
+        const double extent = std::max(x1-x0, y1-y0);
+        o.bin_size = std::max(4.0*dx, extent / 64.0);
+        o.bin_x0 = x0 - 1.0e-9*o.bin_size;
+        o.bin_y0 = y0 - 1.0e-9*o.bin_size;
+        o.bins_x = std::min(256, static_cast<int>(std::ceil((x1-o.bin_x0)/o.bin_size)) + 1);
+        o.bins_y = std::min(256, static_cast<int>(std::ceil((y1-o.bin_y0)/o.bin_size)) + 1);
+        o.bin_size = std::max(o.bin_size, std::max((x1-o.bin_x0)/(o.bins_x-1),
+                                                   (y1-o.bin_y0)/(o.bins_y-1)));
+        o.bins.assign(static_cast<std::size_t>(o.bins_x)*o.bins_y, {});
+        const double flat = 1.0e-12 * std::max(extent*extent, 1.0e-300);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& t = o.triangles[i];
+            if (std::abs(solid_projected_area(t)) <= flat) continue;
+            const double tx0 = std::min({t[0], t[3], t[6]}), tx1 = std::max({t[0], t[3], t[6]});
+            const double ty0 = std::min({t[1], t[4], t[7]}), ty1 = std::max({t[1], t[4], t[7]});
+            const int bx0 = std::max(0, static_cast<int>((tx0-o.bin_x0)/o.bin_size));
+            const int bx1 = std::min(o.bins_x-1, static_cast<int>((tx1-o.bin_x0)/o.bin_size));
+            const int by0 = std::max(0, static_cast<int>((ty0-o.bin_y0)/o.bin_size));
+            const int by1 = std::min(o.bins_y-1, static_cast<int>((ty1-o.bin_y0)/o.bin_size));
+            for (int by = by0; by <= by1; ++by)
+                for (int bx = bx0; bx <= bx1; ++bx)
+                    o.bins[static_cast<std::size_t>(by)*o.bins_x + bx].push_back(
+                        static_cast<uint32_t>(i));
+        }
+        /* Chords of every cell: centre and corners agreeing take the cell whole (the
+         * aperture's rule), otherwise kSub x kSub sub-columns. */
+        const double ox = 0.5*static_cast<double>(nx-1)*dx;
+        const double oy = 0.5*static_cast<double>(ny-1)*dx;
+        const double eps = 1.0e-9 * std::max(o.z_max - o.z_min, 1.0e-300);
+        constexpr int kCap = 16;
+        constexpr int kSub = SolidObstacle::kSub;
+        o.cell_pixel.clear(); o.cell_first_column.clear(); o.cell_columns.clear();
+        o.column_first_interval.clear(); o.column_intervals.clear(); o.intervals.clear();
+        o.max_chord_m = 0.0;
+        auto push_column = [&](const SolidInterval* list, int count) {
+            o.column_first_interval.push_back(static_cast<uint32_t>(o.intervals.size()));
+            o.column_intervals.push_back(static_cast<uint16_t>(count));
+            double chord = 0.0;
+            for (int i = 0; i < count; ++i) {
+                o.intervals.push_back(list[i]);
+                chord += list[i].z_hi - list[i].z_lo;
+            }
+            o.max_chord_m = std::max(o.max_chord_m, chord);
+        };
+        SolidInterval centre[kCap], corner[kCap];
+        std::vector<SolidInterval> sub(static_cast<std::size_t>(kSub*kSub*kCap));
+        int sub_count[kSub*kSub];
+        for (int jy = 0; jy < fft_ny; ++jy) {
+            const double y = (jy - pad_y)*dx - oy;
+            if (y + dx < y0 || y - dx > y1) continue;
+            for (int jx = 0; jx < fft_nx; ++jx) {
+                const double x = (jx - pad_x)*dx - ox;
+                if (x + dx < x0 || x - dx > x1) continue;
+                const int nc = solid_column(o, x, y, centre, kCap);
+                bool whole = true;
+                for (int k = 0; k < 4 && whole; ++k) {
+                    const int nk = solid_column(o, x + ((k & 1) ? 0.5 : -0.5)*dx,
+                                                y + ((k & 2) ? 0.5 : -0.5)*dx, corner, kCap);
+                    whole = solid_intervals_equal(centre, nc, corner, nk, eps);
+                }
+                const uint32_t pixel = static_cast<uint32_t>(jy*fft_nx + jx);
+                if (whole) {
+                    if (nc == 0) continue;
+                    o.cell_pixel.push_back(pixel);
+                    o.cell_first_column.push_back(
+                        static_cast<uint32_t>(o.column_first_interval.size()));
+                    o.cell_columns.push_back(1);
+                    push_column(centre, nc);
+                    continue;
+                }
+                bool any = false;
+                for (int sy = 0; sy < kSub; ++sy)
+                    for (int sx = 0; sx < kSub; ++sx) {
+                        const int k = sy*kSub + sx;
+                        sub_count[k] = solid_column(o,
+                            x + ((sx+0.5)/kSub - 0.5)*dx, y + ((sy+0.5)/kSub - 0.5)*dx,
+                            &sub[static_cast<std::size_t>(k*kCap)], kCap);
+                        any = any || sub_count[k] > 0;
+                    }
+                if (!any) continue;
+                o.cell_pixel.push_back(pixel);
+                o.cell_first_column.push_back(
+                    static_cast<uint32_t>(o.column_first_interval.size()));
+                o.cell_columns.push_back(static_cast<uint16_t>(kSub*kSub));
+                for (int k = 0; k < kSub*kSub; ++k)
+                    push_column(&sub[static_cast<std::size_t>(k*kCap)], sub_count[k]);
+            }
+        }
+        /* The silhouette: projected edges with the solid on one side only (the seams
+         * where two pieces of one solid meet have it on both). */
+        o.silhouette.clear();
+        const double side = 1.0e-4 * dx;
+        for (const auto& t : o.triangles)
+            for (int e = 0; e < 3; ++e) {
+                const int a = e, b = (e+1) % 3;
+                const double ax = t[3*a], ay = t[3*a+1], bx = t[3*b], by = t[3*b+1];
+                const double ex = bx-ax, ey = by-ay;
+                const double length = std::sqrt(ex*ex + ey*ey);
+                if (!(length > 1.0e-6*dx)) continue;
+                bool duplicate = false;
+                for (const auto& s : o.silhouette)
+                    if ((s[0] == ax && s[1] == ay && s[2] == bx && s[3] == by)
+                        || (s[0] == bx && s[1] == by && s[2] == ax && s[3] == ay)) {
+                        duplicate = true; break;
+                    }
+                if (duplicate) continue;
+                const double mx = 0.5*(ax+bx), my = 0.5*(ay+by);
+                const double px = -ey/length*side, py = ex/length*side;
+                if (solid_transmits(o, mx+px, my+py) != solid_transmits(o, mx-px, my-py))
+                    o.silhouette.push_back({ax, ay, bx, by});
+            }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+bool apply_solid_screen(int bands, int fft_nx, int fft_ny,
+                        const double* vacuum_wavelengths_m,
+                        const double* background_n_real,
+                        int direction_sign,
+                        const SolidObstacle& obstacle,
+                        double z_lo, double z_hi,
+                        float* re, float* im, Progress* progress) noexcept
+{
+    if (bands <= 0 || bands > 32 || !re || !im || !progress || !vacuum_wavelengths_m
+        || !background_n_real || (direction_sign != 1 && direction_sign != -1)
+        || obstacle.solids <= 0 || obstacle.solids > SolidObstacle::kMaxSolids)
+        return false;
+    if (!(z_hi > z_lo) || z_hi <= obstacle.z_min || z_lo >= obstacle.z_max) return true;
+    constexpr double tau = 6.283185307179586476925286766559;
+    const std::size_t plane = static_cast<std::size_t>(fft_nx) * fft_ny;
+    /* Per band and solid, the exponent per metre of chord. */
+    std::array<std::array<std::complex<double>, SolidObstacle::kMaxSolids>, 32> rate{};
+    for (int b = 0; b < bands; ++b) {
+        const double wavelength = vacuum_wavelengths_m[b];
+        if (!(wavelength > 0.0)) continue;
+        const double k0 = tau / wavelength;
+        for (int s = 0; s < obstacle.solids; ++s)
+            rate[static_cast<std::size_t>(b)][static_cast<std::size_t>(s)] = {
+                -k0 * obstacle.n_imag[static_cast<std::size_t>(s)][static_cast<std::size_t>(b)],
+                direction_sign * k0 * (obstacle.n_real[static_cast<std::size_t>(s)][static_cast<std::size_t>(b)]
+                                       - background_n_real[b])};
+    }
+    constexpr int kColumns = SolidObstacle::kSub * SolidObstacle::kSub;
+    double chord[kColumns][SolidObstacle::kMaxSolids];
+    double removed = 0.0;
+    for (std::size_t c = 0; c < obstacle.cell_pixel.size(); ++c) {
+        const int columns = obstacle.cell_columns[c];
+        const uint32_t first = obstacle.cell_first_column[c];
+        bool any = false;
+        for (int k = 0; k < columns; ++k) {
+            for (int s = 0; s < obstacle.solids; ++s) chord[k][s] = 0.0;
+            const uint32_t column = first + static_cast<uint32_t>(k);
+            const uint32_t i0 = obstacle.column_first_interval[column];
+            for (uint32_t i = i0; i < i0 + obstacle.column_intervals[column]; ++i) {
+                const SolidInterval& v = obstacle.intervals[i];
+                const double length = std::min(z_hi, v.z_hi) - std::max(z_lo, v.z_lo);
+                if (length > 0.0) { chord[k][v.solid] += length; any = true; }
+            }
+        }
+        if (!any) continue;
+        const std::size_t pixel = obstacle.cell_pixel[c];
+        for (int b = 0; b < bands; ++b) {
+            if (!(vacuum_wavelengths_m[b] > 0.0)) continue;
+            std::complex<double> t(0.0, 0.0);
+            for (int k = 0; k < columns; ++k) {
+                std::complex<double> exponent(0.0, 0.0);
+                for (int s = 0; s < obstacle.solids; ++s)
+                    exponent += rate[static_cast<std::size_t>(b)][static_cast<std::size_t>(s)] * chord[k][s];
+                t += std::exp(exponent);
+            }
+            t /= static_cast<double>(columns);
+            const std::size_t i = static_cast<std::size_t>(b)*plane + pixel;
+            const std::complex<double> before(re[i], im[i]);
+            const std::complex<double> after = before * t;
+            re[i] = static_cast<float>(after.real());
+            im[i] = static_cast<float>(after.imag());
+            removed += std::max(0.0, std::norm(before) - std::norm(after));
+        }
+    }
+    progress->absorbed_power += removed;
+    progress->material_absorbed_power += removed;
+    return true;
 }
 
 
@@ -1154,6 +1538,7 @@ bool apply_aperture_material(int bands,
 {
 #define WAVE_APERTURE_CASE(B) case B: return aperture_material_exact<B>( \
     nx, ny, dx, wavelengths_m, direction_sign, material, distance_m, \
+    0.5 * static_cast<double>(nx - 1) * dx, 0.5 * static_cast<double>(ny - 1) * dx, \
     re, im, progress)
     switch (bands) {
         WAVE_APERTURE_CASE(1);
@@ -1165,6 +1550,39 @@ bool apply_aperture_material(int bands,
         default: return false;
     }
 #undef WAVE_APERTURE_CASE
+}
+
+/* apply_aperture_material with the field's own cell origin: cell (j) is centred at
+ * j * dx - origin. An arena's authored window sits at (pad_x, pad_y) in its padded plane,
+ * so its origin is (pad + (n - 1) / 2) * dx, which is (fft_n - 1) / 2 * dx only when
+ * fft_n - n is even. */
+bool apply_aperture_material_at(int bands,
+                                int nx,
+                                int ny,
+                                double dx,
+                                const double* wavelengths_m,
+                                int direction_sign,
+                                const ApertureMaterial& material,
+                                double distance_m,
+                                double origin_x_m,
+                                double origin_y_m,
+                                float* re,
+                                float* im,
+                                Progress* progress) noexcept
+{
+#define WAVE_APERTURE_AT_CASE(B) case B: return aperture_material_exact<B>( \
+    nx, ny, dx, wavelengths_m, direction_sign, material, distance_m, \
+    origin_x_m, origin_y_m, re, im, progress)
+    switch (bands) {
+        WAVE_APERTURE_AT_CASE(1);
+        WAVE_APERTURE_AT_CASE(3);
+        WAVE_APERTURE_AT_CASE(4);
+        WAVE_APERTURE_AT_CASE(8);
+        WAVE_APERTURE_AT_CASE(16);
+        WAVE_APERTURE_AT_CASE(32);
+        default: return false;
+    }
+#undef WAVE_APERTURE_AT_CASE
 }
 
 template<int Bands>

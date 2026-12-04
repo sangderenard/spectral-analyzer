@@ -198,6 +198,32 @@ class WaveReceptionContract:
         )
 
 
+WAVE_SOLID_TRAILER_MAGIC = 1_397_705_796.0  # 0x534F4C44, "SOLD"
+
+
+def wave_solid_trailer(
+    ranges: Sequence[tuple[int, int]], *, painted: bool = False,
+) -> tuple[float, ...]:
+    """The arena payload's SOLD trailer (ray_tracer.cpp wave_solid_trailer).
+
+    Each range ``(first_triangle, triangle_count)`` names one closed, outward-wound
+    solid among the tracer's triangles; its triangles share one material row, whose
+    complex index is the solid's.  The arena's obstacle is then those triangles: its
+    screens are their chords along the axis, its Keller shadow their silhouette.
+    ``painted`` declares a patch on the edge of a larger obstacle (it exits by Keller).
+    """
+    solids = [(int(start), int(count)) for start, count in ranges]
+    if not 1 <= len(solids) <= 8:
+        raise ValueError("an arena declares 1 to 8 solids")
+    if any(start < 0 or count < 1 for start, count in solids):
+        raise ValueError("a solid is a non-empty range of existing triangles")
+    return (
+        *(float(v) for pair in solids for v in pair),
+        1.0 if painted else 0.0, float(len(solids)), float(2 * len(solids) + 4),
+        WAVE_SOLID_TRAILER_MAGIC,
+    )
+
+
 @dataclass(frozen=True)
 class OpticalNodeSpec:
     key: str
@@ -566,9 +592,16 @@ def wave_context_nodes(
     medium_n_imag_by_lane: Sequence[float] | None = None,
     aperture_material: Any | None = None,
     aperture_center_m: Sequence[float] | None = None,
+    aperture_frame_x: Sequence[float] | None = None,
+    aperture_solids: Sequence[tuple[int, int]] | None = None,
+    aperture_solids_painted: bool = False,
     parametric_lens_element: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[OpticalNodeSpec, ...], tuple[OpticalLinkSpec, ...]]:
-    """Return explicit complex-ray→field→complex-ray T4 boundary modules."""
+    """Return explicit complex-ray→field→complex-ray T4 boundary modules.
+
+    ``aperture_solids``: triangle ranges of the tracer's own scene that are this
+    arena's obstacle (``wave_solid_trailer``); they replace the analytic pattern.
+    """
 
     if boundary is WaveBoundaryStyle.PERIODIC and not periodic_explicit:
         raise ValueError("periodic FFT boundaries must be explicitly authored")
@@ -665,6 +698,13 @@ def wave_context_nodes(
             ):
                 raise ValueError("painted wave patch reaches outside the aperture assembly")
             aperture_contract["painted_center_m"] = tuple(float(v) for v in painted)
+            if aperture_frame_x is not None:
+                # The patch's transverse x axis along the edge it is painted on
+                # (payload version 3): that edge then lies on the march grid.
+                aperture_contract["painted_frame_x"] = tuple(
+                    float(v) for v in np.asarray(aperture_frame_x, np.float64).reshape(-1))
+        elif aperture_frame_x is not None:
+            raise ValueError("a declared aperture frame needs a painted patch")
         elif radius_m is not None and (
             float(aperture_contract["assembly_radius_m"]) > float(radius_m)
         ):
@@ -682,8 +722,19 @@ def wave_context_nodes(
         physical["aperture_payload"] = tuple(
             float(value) for value in (
                 wave_payload(direction / norm) if painted is None
-                else wave_payload(direction / norm, center_m=painted))
+                else wave_payload(direction / norm, center_m=painted)
+                if aperture_frame_x is None
+                else wave_payload(direction / norm, center_m=painted,
+                                  frame_x=aperture_frame_x))
         )
+    if aperture_solids is not None:
+        wave_solid_trailer(aperture_solids, painted=aperture_solids_painted)
+        physical["solid_contract"] = {
+            "ranges": tuple((int(a), int(b)) for a, b in aperture_solids),
+            "painted": bool(aperture_solids_painted),
+        }
+    elif aperture_solids_painted:
+        raise ValueError("a painted solid needs declared solids")
     if parametric_lens_element is not None:
         physical["parametric_lens_element"] = dict(parametric_lens_element)
 
@@ -861,9 +912,12 @@ def install_optical_graph(
         })
         reception = WaveReceptionContract(**dict(
             descriptor.get("reception_contract", {})))
+        solids = descriptor.get("solid_contract")
         payload = np.ascontiguousarray(
             [*payload, *contract.trailer(style, node.lane_count),
-             *reception.trailer()], np.float64
+             *reception.trailer(),
+             *(wave_solid_trailer(solids["ranges"], painted=solids["painted"])
+               if solids else ())], np.float64
         )
         payloads.append(payload)
         context_id = int(add_context(
@@ -1290,6 +1344,7 @@ def stop_rim_wave_regions(
     longitudinal_step_m: float,
     longitudinal_steps: int,
     count: int | None = None,
+    edge_aligned: bool = False,
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
     """Wave regions painted on a lens stop's rim, for ``compile_compound_lens_graph``.
 
@@ -1298,7 +1353,9 @@ def stop_rim_wave_regions(
     diffraction happens at its edge: this paints that edge with ``count``
     patches of radius ``patch_radius_m``, centred on the rim and touching
     (by default), each holding the stop's own aperture about the lens axis.
-    Rays through the interior of the pupil stay geometric.
+    Rays through the interior of the pupil stay geometric.  With
+    ``edge_aligned`` each patch declares the rim tangent at its centre as its
+    transverse x axis, so the rim runs along the march grid there.
     """
     r, a = float(stop_radius_m), float(patch_radius_m)
     if not (r > 0 and a > 0 and a < r):
@@ -1308,7 +1365,7 @@ def stop_rim_wave_regions(
     regions = []
     for i in range(int(count)):
         phi = 2.0 * math.pi * i / count
-        regions.append((f"{key}.rim{i:04d}", {
+        region = {
             "center_m": (float(stop_x_m), r * math.cos(phi), r * math.sin(phi)),
             "axis": (1.0, 0.0, 0.0),
             "radius_m": a,
@@ -1316,7 +1373,10 @@ def stop_rim_wave_regions(
             "longitudinal_steps": int(longitudinal_steps),
             "aperture_material": aperture_material,
             "aperture_center_m": (float(stop_x_m), 0.0, 0.0),
-        }))
+        }
+        if edge_aligned:
+            region["aperture_frame_x"] = (0.0, -math.sin(phi), math.cos(phi))
+        regions.append((f"{key}.rim{i:04d}", region))
     return tuple(regions)
 
 
@@ -1329,6 +1389,7 @@ def iris_edge_wave_regions(
     patch_radius_m: float,
     longitudinal_step_m: float,
     longitudinal_steps: int,
+    edge_aligned: bool = False,
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
     """Wave regions painted along an iris polygon's blade edges.
 
@@ -1340,6 +1401,9 @@ def iris_edge_wave_regions(
     the native arena's, so they lie on the edges the kernel cuts.  Rays
     through the interior of the opening and through the blades stay
     geometric.  The regions are ``compile_compound_lens_graph`` wave regions.
+    With ``edge_aligned`` each patch declares its edge's direction as its
+    transverse x axis (payload version 3), so every blade edge lies on the
+    march grid rather than only the edges the default frame happens to align.
     """
     a = float(patch_radius_m)
     if not a > 0:
@@ -1354,9 +1418,10 @@ def iris_edge_wave_regions(
             raise ValueError("edge patches must be smaller than half a blade edge")
         # Touching patches; an edge exactly n diameters long gets n, not n + 1 by rounding.
         count = max(1, int(math.ceil(length / (2.0 * a) - 1e-9)))
+        tangent = (p1 - p0) / length
         for j in range(count):
             local = p0 + (p1 - p0) * (j + 0.5) / count
-            regions.append((f"{key}.edge{k:02d}.{j:03d}", {
+            region = {
                 "center_m": tuple(float(v) for v in centre + local[0] * ex + local[1] * ey),
                 "axis": tuple(float(v) for v in ez),
                 "radius_m": a,
@@ -1364,7 +1429,11 @@ def iris_edge_wave_regions(
                 "longitudinal_steps": int(longitudinal_steps),
                 "aperture_material": aperture,
                 "aperture_center_m": tuple(float(v) for v in centre),
-            }))
+            }
+            if edge_aligned:
+                region["aperture_frame_x"] = tuple(
+                    float(v) for v in tangent[0] * ex + tangent[1] * ey)
+            regions.append((f"{key}.edge{k:02d}.{j:03d}", region))
     return tuple(regions)
 
 

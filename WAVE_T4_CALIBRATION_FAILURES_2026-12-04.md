@@ -159,6 +159,84 @@ absorbed). Refinement makes E more right and the mismatch larger. Fitting the li
 on E's edge at every refinement, leaves S two-sided, and halves S's power (that half
 was the sliver).
 
+#### Laying every edge on the grid separates the two faults
+
+Payload version 3 lets a patch declare its transverse x axis; `edge_aligned` puts it along
+the blade edge. Controls: x equal to the default frame reproduces version 2 exactly, and a
+frame turned 60 deg (the hexagon maps to itself) gives the same fitted line (0.151 um).
+
+Six patches on one edge, 2 um blade (two planes) and 0.2 um blade (one plane), shifting
+every patch along the edge normal so the edge falls at a different place inside a cell:
+
+| edge | shift | 0.2 um: line, balance | 2 um: line, balance |
+|---|---|---|---|
+| on the grid | 0 | -0.122 um, -0.31 | +0.181 um, +0.11 |
+| on the grid | dx/8 | +0.093 um, +0.39 | +0.155 um, +0.25 |
+| on the grid | dx/4 | +0.031 um, +0.46 | +0.093 um, -0.07 |
+| on the grid | dx/2 | -0.010 um, -0.03 | +0.031 um, -0.59 |
+| oblique (default) | 0 to dx/2 | 0.000 to -0.015 um, -0.09 to +0.21 | 0.143 to 0.155 um, +0.04 to +0.12 |
+
+An edge on the grid has one sub-cell phase along its whole length, and its result depends
+on that phase. An oblique edge crosses every phase and gives one answer. The march's
+partial-cell mask is area-correct but not phase-exact.
+
+painted_iris with every edge on the grid (dx 0.5 um, dz 1 um, fitted line):
+
+| row | default frame | edges on the grid | expected |
+|---|---|---|---|
+| 6 blades: spike count | 2 | 6 (PASS-TOL) | 6 |
+| 5 blades: spike count | 5 | 10 (PASS-TOL) | 10 |
+| 6 blades: exponent | +0.99 | +1.23 | -1.97 |
+| 5 blades: exponent | +0.65 | +0.97 | -1.98 |
+| 6 blades: contrast | 0.055 | 0.055 | 0.010 |
+| 5 blades: contrast | 0.249 | 0.219 | 0.025 |
+
+The spike count was grid anisotropy: with every edge in the same relation to the grid,
+every spike has the same power and the count passes. The envelope is a separate fault. It
+does not change when the edges are aligned. A positive exponent is power rising with angle,
+which is white noise at pixel scale in the exits. Its source is not yet found.
+
+The transverse-momentum ledger summed over the iris (the iris is symmetric, so both sums
+should be near 0):
+
+| | default frame, marched / exits | on the grid, marched / exits |
+|---|---|---|
+| 6 blades | (0.05, 0.05) / (-0.04, 0.05) | (-0.02, 0.00) / (0.25, 0.26) |
+| 5 blades | (-2.64, -0.14) / (0.82, 0.74) | (0.00, -0.25) / (-0.55, -0.01) |
+
+The units of the marched and exit sums have not yet been calibrated against a closed form
+(a tilted plane wave through an open patch). Read them as a direction and a sign, not yet
+as a balance.
+
+#### The obstacle is now the scene's solid; the failures do not move
+
+An arena can declare the iris's own triangles as its obstacle (SOLD trailer; see
+OPTICAL_TRANSPORT_GRAPH.md, T4 wave arena). Its screens are then the chords of the
+solid along every sub-column, and its Keller shadow is the solid's silhouette. For this
+extruded iris that is the same obstacle as the analytic pattern. painted_iris with
+`obstacle="mesh"` (2026-12-04, default frame, seed 1):
+
+| | count | exponent | contrast | mean fitted line |
+|---|---|---|---|---|
+| 6 blades, mesh | 2 | +0.987 | 0.0546 | 0.155 um |
+| 6 blades, analytic | 2 | +0.99 | 0.055 | |
+| 5 blades, mesh | 5 | +0.660 | 0.249 | 0.154 um |
+| 5 blades, analytic | 5 | +0.65 | 0.249 | |
+
+So the envelope fault is not in how the obstacle is represented. Two hazards found while
+wiring it are fixed, and both now measure correctly. Neither was measured before its fix.
+- The analytic screen was given the medium's wavelengths; its k0 is the vacuum's. A
+  blade (kappa 0.01, 1 um) in n = 1.5 absorbs 0.2043, the vacuum law; the old wavenumber
+  gives 0.2902 analytically.
+- The analytic screen centred its cells on (fft_n - 1) / 2; the deposit and the Keller
+  lattice on pad + (n - 1) / 2. They differ by half a cell when fft_n - n is odd. With a
+  24.9 um patch (101 cells) the thin blade's fitted line is 0.012 um from its geometric
+  line. painted_iris's arenas were not affected.
+
+Not done: the camera scene does not declare its iris context's solid. That context's
+axis is world +z, while the optical axis after `build_tracer`'s rotation is -X. Its
+blade rows still carry no n, k.
+
 ### 5. Known, not the cause here
 
 - Positions and directions of diffracted rays are drawn independently (documented in the
@@ -178,6 +256,43 @@ unnormalized voxel grid that re-adds direct light. The approved plan (retire the
 re-baked caustic photons, one set of glass/mirror laws) addresses that; this report does
 not cover it.
 
+## The dt system and the march: a mapping, nothing wired
+
+The turing dt system (`turing/src/common/dt_system`, `examples/llvm_dt_system.py`) is a
+time-step controller. Its steered mode, `run_superstep(..., substep="steered")`, is the
+metric-driven one. Each attempt's `advance(state, dt) -> (ok, Metrics)` is compared against
+`Targets`: `mass_max`, `div_max`, named `error_channels` against `error_limits`, and a
+`dt_limit` cap. Over the limit times `rollback_threshold_multiplier`, the attempt is
+rejected. With `rollback=True` the state is restored (`copy_shallow` / `restore`; in the
+compiled lane, the registered columns) and retried at the PI controller's smaller dt.
+`event_boundaries` lands steps exactly on given times. Nothing in turing uses it for a
+spatial march yet.
+
+How it would attach to the T4 z-march, if the owner wants it:
+
+| dt system | T4 march |
+|---|---|
+| dt | slice depth dz |
+| `event_boundaries` | the blade's faces and any material interface, so masks land on the true faces, not at slice centres (the two-plane cause above) |
+| `error_channels` + rollback | a step-doubling residual (one dz step against two dz/2 steps) on graded or absorbing slices |
+| `dt_limit` | the sampling bound on dz for the arena's pitch and widest propagating angle |
+| registered columns | the arena's field planes (re, im per band and component) |
+
+What it cannot do here: the free ASM step is unitary and conserves power and transverse
+momentum exactly, so a conservation metric has nothing to steer on free slices. At a mask
+slice the blade's absorption and impulse are the physics, so there is no conserved target
+there either. The measured faults are transverse (where the blade's faces fall, and where
+an edge falls inside a cell), and a dz controller does not move them. Only
+`event_boundaries` addresses a measured fault.
+
+The wiring needs the march step to be a dt piece. The dt system is Python, lowered to C or
+LLVM, and the march is native C++ in this repository. `lowered_system(...,
+backend=C_BACKEND, piece_mode="link")`, which is the default, already compiles the
+controller, retry and rollback as a C program that calls each law as its own prebuilt LLVM
+artifact (`link="dynamic"` calls the pieces' DLLs by symbol), so the dt program does not
+have to inline its laws. Whether that lowering succeeds today has not been measured here.
+Compiles are reserved to the compiler efficiency session.
+
 ## Next measurements, cheapest first
 
 1. airy, poisson_spot and rs_on_axis at 2.5x samples: decides three INCONCLUSIVE rows.
@@ -188,3 +303,8 @@ not cover it.
 4. Owner's decision: whether the calibration's blade is a thin screen in one slice, or the
    Keller split is made to hold for a blade cut at several planes. Then rerun painted_iris.
 5. point_phase after the chunked reducer.
+6. The envelope fault (exponent about +1): the spectrum of S against E at pixel-scale
+   angles on one patch, to find where the white power enters (S, the exit sampler, or the
+   reconstruction).
+7. The momentum ledger against a tilted plane wave through an open patch, to calibrate its
+   units.

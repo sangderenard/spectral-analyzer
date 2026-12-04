@@ -266,3 +266,38 @@ def test_native_scientific_scrims_have_open_and_finite_material_sites(factory):
     tolerance = 1e-6 if f == 1.0 else abs(1.0 - t_material) / 16
     assert abs(t_open - (f + (1.0 - f) * t_material)) <= tolerance
     assert result["absorbed_power"] > 0.0
+
+
+def _blade_occupancy(world_vertices, normals, axis, points):
+    """Whether each world point lies in a blade's top face (normal along the axis)."""
+    axis = np.asarray(axis, float) / np.linalg.norm(axis)
+    tris = world_vertices.reshape(-1, 3, 3)[normals @ axis > 0.999]
+    inside = np.zeros(len(points), bool)
+    for a, b, c in tris:
+        e1, e2 = b - a, c - a
+        # Barycentric coordinates of the points projected on the face's plane.
+        n = np.cross(e1, e2); nn = n @ n
+        rel = points - a
+        u = np.einsum('ij,j->i', np.cross(rel, e2), n) / nn
+        v = np.einsum('ij,j->i', np.cross(e1, rel), n) / nn
+        inside |= (u >= 0) & (v >= 0) & (u + v <= 1)
+    return inside
+
+
+@pytest.mark.parametrize("blades", [5, 6])
+@pytest.mark.parametrize("axis", [(0.0, 0.0, 1.0), (0.3, -0.2, 0.93)])
+def test_the_world_mesh_lies_where_the_arena_pattern_puts_the_blades(blades, axis):
+    from camera_software.physical_aperture import LivePhysicalAperture
+    iris = LivePhysicalAperture.iris("mesh.frame", blade_count=blades, opening_radius_m=1.0e-3,
+                                     assembly_radius_m=2.0e-3, thickness_m=1.0e-4, rotation_rad=0.3)
+    centre = np.array((0.01, -0.02, 0.03))
+    vertices, normals = iris.triangle_mesh(axis=axis, center_m=centre)
+    ex, ey, ez = LivePhysicalAperture.frame(axis)
+    rng = np.random.default_rng(blades)
+    # Inside the outer n-gon (the analytic assembly is its circumscribed circle).
+    r = 1.9e-3 * math.cos(math.pi / blades) * np.sqrt(rng.uniform(0, 1, 4000))
+    phi = rng.uniform(0, 2 * math.pi, 4000)
+    x, y = r * np.cos(phi), r * np.sin(phi)
+    top = centre + x[:, None] * ex + y[:, None] * ey + 0.5e-4 * ez
+    blade = _blade_occupancy(vertices, normals, axis, top)
+    assert np.array_equal(blade, ~np.asarray(iris.open_mask(x, y)))

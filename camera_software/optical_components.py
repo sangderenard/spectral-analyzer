@@ -489,24 +489,12 @@ class PhysicalApertureComponent:
         ))
         transport = None
         try:
-            triangles, _local_normals = self.aperture.triangle_mesh(
-                z_center_m=0.0
+            # The blades in the wave arena's own frame (LivePhysicalAperture.frame),
+            # so the ray solid and the T4 pattern are one placement.
+            world_vertices, _world_normals = self.aperture.triangle_mesh(
+                axis=axis, center_m=self.center_m,
             )
-            local_vertices = triangles.reshape(-1, 3)
-            reference = np.asarray((0.0, 0.0, 1.0), np.float64)
-            if abs(float(np.dot(reference, axis))) > 0.9:
-                reference = np.asarray((0.0, 1.0, 0.0), np.float64)
-            tangent_u = _unit(
-                np.cross(reference, axis), "aperture tangent"
-            )
-            tangent_v = _unit(
-                np.cross(axis, tangent_u), "aperture tangent"
-            )
-            local_to_world = np.stack((tangent_u, tangent_v, axis), axis=1)
-            world_vertices = (
-                local_vertices @ local_to_world.T
-                + np.asarray(self.center_m, np.float64)
-            )
+            triangles = world_vertices
             transport = OpticalTriangleAssembly(
                 world_vertices.reshape(-1, 3, 3),
                 ("aperture_material",)*(triangles.shape[0]),

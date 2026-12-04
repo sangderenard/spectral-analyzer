@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace wave_t4 {
 
@@ -201,6 +202,90 @@ struct ApertureMaterial {
  * frame: the same pattern, centre and assembly the material law uses. */
 bool aperture_transmits(const ApertureMaterial& material, double x_m, double y_m) noexcept;
 
+/* Signed distance (m) from (x_m, y_m) to the aperture's open boundary: positive in the
+ * open region, negative in the material, with the sign of aperture_transmits (the same
+ * pattern, centre and assembly). Exact for the iris polygon (inside; mitred outside),
+ * the circular hole, the grille and the assembly rim; mitred for the slot mask's corners;
+ * the ellipse's normalized radius times its smaller half-axis for the shadow mask. It is
+ * the support of a uniformly offset boundary: {distance > l} is the opening moved l
+ * inward along its normal. */
+double aperture_open_distance(const ApertureMaterial& material, double x_m, double y_m) noexcept;
+
+/** An arena's obstacle given as the scene's own triangles (the solids it declares),
+ * instead of an analytic pattern. Triangles are in the arena frame: x, y across, z
+ * along the march. Each solid is a closed, outward-wound mesh of one material.
+ *
+ * The march sees the solid through its chords: along a column (x, y) parallel to z,
+ * the intervals of z inside the solid. A cell takes the mean over its sub-columns of
+ * exp((i sign k0 (n - n_bg) - k0 kappa) L) for each slice's chord L. That is the same
+ * thin-element law as apply_aperture_material, which it equals for an extruded
+ * pattern, without assuming one. Chords are geometry, measured once at build; the
+ * law is applied per band in the march. */
+struct SolidInterval {
+    double z_lo = 0.0;
+    double z_hi = 0.0;
+    int solid = 0;
+};
+
+struct SolidObstacle {
+    static constexpr int kMaxSolids = 8;
+    static constexpr int kSub = 8;          /* sub-columns per cell side, as the aperture */
+    int solids = 0;
+    /* Arena-frame triangles: vertices a, b, c (x, y, z) and the outward normal's z. */
+    std::vector<std::array<double, 9>> triangles;
+    std::vector<double> normal_z;
+    std::vector<int> triangle_solid;
+    /* Uniform bins of projected triangle bounds, for column queries. */
+    double bin_x0 = 0.0, bin_y0 = 0.0, bin_size = 1.0;
+    int bins_x = 0, bins_y = 0;
+    std::vector<std::vector<uint32_t>> bins;
+    /* The solid's silhouette along z: projected edges with occupancy on one side only. */
+    std::vector<std::array<double, 4>> silhouette;
+    double z_min = 0.0, z_max = 0.0;
+    double max_chord_m = 0.0;               /* longest chord: the solid's thickness */
+    /* Cells of the padded plane with any chord: pixel, first column, column count
+     * (1 when the cell is whole, kSub*kSub when it is crossed). Columns index runs of
+     * intervals. */
+    std::vector<uint32_t> cell_pixel;
+    std::vector<uint32_t> cell_first_column;
+    std::vector<uint16_t> cell_columns;
+    std::vector<uint32_t> column_first_interval;
+    std::vector<uint16_t> column_intervals;
+    std::vector<SolidInterval> intervals;
+    /* Per solid and band: the material's complex index (n, kappa). */
+    std::array<std::array<double, 32>, kMaxSolids> n_real{};
+    std::array<std::array<double, 32>, kMaxSolids> n_imag{};
+};
+
+/** The intervals of z inside the solid along the column at (x_m, y_m), in order;
+ * returns their count (at most capacity are written). */
+int solid_column(const SolidObstacle& obstacle, double x_m, double y_m,
+                 SolidInterval* out, int capacity) noexcept;
+
+/** Whether the column at (x_m, y_m) misses the solid. */
+bool solid_transmits(const SolidObstacle& obstacle, double x_m, double y_m) noexcept;
+
+/** Signed distance (m) from (x_m, y_m) to the solid's silhouette: positive where the
+ * column misses the solid, negative where it crosses it (aperture_open_distance's sign). */
+double solid_open_distance(const SolidObstacle& obstacle, double x_m, double y_m) noexcept;
+
+/** Measure the chords of every cell of a padded plane (fft_nx x fft_ny, cell (j)
+ * centred at (j - pad) * dx - (n - 1) / 2 * dx), bin the triangles and find the
+ * silhouette. Call once after filling triangles, normal_z and triangle_solid. */
+bool build_solid_obstacle(SolidObstacle* obstacle, int fft_nx, int fft_ny,
+                          int pad_x, int pad_y, int nx, int ny, double dx) noexcept;
+
+/** Apply the solid's slice [z_lo, z_hi] to a field: per cell the mean over its
+ * sub-columns of exp((i sign k0 (n - n_bg) - k0 kappa) L), L each solid's chord in
+ * the slice, k0 = 2 pi / vacuum wavelength. Removed power goes to progress. */
+bool apply_solid_screen(int bands, int fft_nx, int fft_ny,
+                        const double* vacuum_wavelengths_m,
+                        const double* background_n_real,
+                        int direction_sign,
+                        const SolidObstacle& obstacle,
+                        double z_lo, double z_hi,
+                        float* re, float* im, Progress* progress) noexcept;
+
 struct AngularSpectrumPlan {
     int nx = 0;
     int ny = 0;
@@ -311,6 +396,23 @@ bool apply_aperture_material(int bands,
                              float* re,
                              float* im,
                              Progress* progress) noexcept;
+
+/** The same, with the field's own cell origin: cell (j) is centred at j * dx - origin
+ * (apply_aperture_material centres on (n - 1) / 2). An arena passes its authored
+ * window's centre, (pad + (n - 1) / 2) * dx, and vacuum wavelengths. */
+bool apply_aperture_material_at(int bands,
+                                int nx,
+                                int ny,
+                                double dx,
+                                const double* wavelengths_m,
+                                int direction_sign,
+                                const ApertureMaterial& material,
+                                double distance_m,
+                                double origin_x_m,
+                                double origin_y_m,
+                                float* re,
+                                float* im,
+                                Progress* progress) noexcept;
 
 /** Apply one cold-compiled rigid interface operator.
  *

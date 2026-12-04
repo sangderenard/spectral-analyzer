@@ -38,6 +38,14 @@ chunk of a batched transform intermittently wrong, for every kernel.
 happens. `C:\dev\Powershell\fftfree` stays as it is. This copy becomes the new
 fftfree only once the work is finished and has beaten something in a contest.
 
+**Returned to fftfree (2026-12-03, owner's instruction):** the source repository
+now carries this work as `adb5a23` on `nogodsnomasters` (branch
+`claude/streaming-core`, on top of upstream `cb88453`). Apart from `bench/`, only
+`eigen_fft.hpp` and `butterfly_kernel.hpp` differ from `642dcf4` here, and
+upstream had not touched either. The changes are recorded there in
+`docs/streaming_core_2026-12-03.md`. fftfree's five registered tests pass there
+(MSVC Release). Not pushed to GitHub yet.
+
 **Further local changes (2026-12-03, night).** These are measured with `bench/`
 against pocketfft C++ and MKL; the method and data are in `bench/README.md`.
 
@@ -71,8 +79,9 @@ against pocketfft C++ and MKL; the method and data are in `bench/README.md`.
     groups at a time, so adjacent rows stay on one core.
   - The pool builds each job's callable, dropout wrapper and SEH context once
     per worker, not once per chunk.
-  - Threaded result: 0.40-0.84x pocketfft's time in every cell, and 0.67-0.78x
-    MKL's in every cell from 1024^2 up (`bench/results/fftfree_v4.jsonl`).
+  - Threaded result: 0.40-0.84x pocketfft's time in every cell, and 0.67-0.88x
+    MKL's from 2048^2 with 1 band, from 1024^2 with 8 bands and from 512^2 with
+    32 bands (`bench/results/fftfree_v4.jsonl`).
 - **complex128 and the 1 GiB cells:** the bench runs either precision
   (`bench/results/fftfree_c128.jsonl`, `fftfree_c64_big.jsonl`). At its best thread
   count, c128 fftfree takes 0.18-0.82x pocketfft's time in every cell. It is faster

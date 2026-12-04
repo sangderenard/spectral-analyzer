@@ -44,7 +44,7 @@ now carries this work as `adb5a23` on `nogodsnomasters` (branch
 `eigen_fft.hpp` and `butterfly_kernel.hpp` differ from `642dcf4` here, and
 upstream had not touched either. The changes are recorded there in
 `docs/streaming_core_2026-12-03.md`. fftfree's five registered tests pass there
-(MSVC Release). Not pushed to GitHub yet.
+(MSVC Release). Pushed to GitHub (`sangderenard/fftfree`) the same night.
 
 **Further local changes (2026-12-03, night).** These are measured with `bench/`
 against pocketfft C++ and MKL; the method and data are in `bench/README.md`.

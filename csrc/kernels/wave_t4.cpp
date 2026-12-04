@@ -12,7 +12,11 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace wave_t4 {
@@ -23,35 +27,67 @@ using FftMatrix = Eigen::Matrix<std::complex<float>,
                                 Eigen::Dynamic,
                                 Eigen::ColMajor>;
 
+/* fftfree's threading model: one outer WorkerPool owns the thread budget, and
+ * every plan that shares it gets a PoolDispatcher (eigen_fft.hpp, PoolDispatcher).
+ * T4 keeps one such pool for the whole process. The pool has a single job slot,
+ * so a transform holds `mutex` while it uses the pool: arenas stepped from two
+ * threads take turns, each with every worker. Threads: SPECTRAL_T4_FFT_THREADS,
+ * read once (default kDefaultThreads), clamped to [1, fftfree's compile-time
+ * maximum] and to the hardware; 1 runs inline.
+ * Heap-allocated and never destroyed: joining worker threads from a static
+ * destructor during DLL unload can deadlock on Windows. */
+struct T4FftPool {
+    int threads = 1;
+    eigfft::WorkerPool pool;
+    eigfft::PoolDispatcher dispatcher;
+    std::mutex mutex;
+
+    T4FftPool()
+    {
+        constexpr int max_threads =
+            eigfft::Plan<float>::Limits::kCompileTimeMaxThreads;
+        int requested = kDefaultThreads;
+        if (const char* env = std::getenv("SPECTRAL_T4_FFT_THREADS"))
+            requested = std::atoi(env);
+        threads = std::max(1, std::min(requested, max_threads));
+        if (threads > 1) {
+            pool.reset(threads);
+            threads = std::max(1, pool.size());
+            dispatcher.set_pool(&pool);
+        }
+    }
+
+    /* Measured 2026-12-03 (24 hardware threads), ns per n^2 log2 n per band:
+     * 1: 6.4, 2: 3.9, 4: 2.6, 8: 2.0, 16: 1.9. Past 8 the serial transposes
+     * and packing dominate, so 8 leaves the other cores to the ray stages. */
+    static constexpr int kDefaultThreads = 8;
+
+    static T4FftPool& instance()
+    {
+        static T4FftPool* shared = new T4FftPool();
+        return *shared;
+    }
+};
+
 struct FftfreeExecutor {
-    /* Real multi-threading was attempted here (a shared WorkerPool +
-     * PoolDispatcher installed on all four plans, per fftfree's own
-     * threading model) and reverted after two independent failures found
-     * by direct testing, not speculation:
+    /* Threading history. Real multi-threading was attempted here (a shared
+     * WorkerPool + PoolDispatcher on all four plans) and reverted after two
+     * failures found by direct testing:
      *
      *   1. fftfree's own tests/restore_test.cpp, driving CooleyTukey through
-     *      a real WorkerPool-backed dispatcher at N=256, B=32, threads=4,
-     *      corrupts output in 3 of 5 runs (rel_err up to 0.996 against a
-     *      1e-3 tolerance) with nothing from this file involved -- a
-     *      genuine, reproducible race in the vendored CT kernel's threaded
-     *      execute-axis path.
-     *   2. Even with the CT plans left serial and only this file's own
-     *      disjoint-memory per-band loops (transpose, transfer multiply)
-     *      running through a WorkerPool, the broader test suite hit a
-     *      Windows access violation. Root cause not isolated -- each wave
-     *      region owns exactly one persistent, stateful arena/executor for
-     *      its lifetime (not many short-lived ones), so it isn't a simple
-     *      construct/destroy churn story; whatever's wrong is more subtle
-     *      than that and needs real investigation before threading this
-     *      again, not another guess.
+     *      a WorkerPool-backed dispatcher at N=256, B=32, threads=4, corrupts
+     *      output in 3 of 5 runs (rel_err up to 0.996): a race in the vendored
+     *      CT kernel's threaded execute-axis path.
+     *   2. With the CT plans serial and only this file's per-band loops
+     *      (transpose, transfer multiply) on a WorkerPool, the broader suite hit
+     *      a Windows access violation; root cause not isolated. fftfree's
+     *      WorkerPool has ONE job slot, so two callers sharing a pool without a
+     *      lock overwrite each other's job: a candidate cause.
      *
-     * Both are unresolved issues, not something fixable safely from this
-     * integration point within scope right now. Everything below
-     * runs single-threaded (proven correct across many repeated full-suite
-     * runs with zero failures). eigfft::PoolDispatcher itself was added to
-     * eigen_fft.hpp as a real fix (deduplicating three independent copies
-     * of the same class) and is harmless dead code from this file's
-     * perspective since nothing here installs it. */
+     * 2026-12-03: the plans run fftfree's Stockham kernel (not CT, so not the
+     * race of 1), and only fftfree's own kernel work uses the pool, through
+     * T4FftPool, which serializes callers (2). The per-band loops here stay
+     * serial. Thread count: T4FftPool. */
     eigfft::PlanEnvironment<float> forward_x;
     eigfft::PlanEnvironment<float> forward_y;
     eigfft::PlanEnvironment<float> inverse_x;
@@ -162,24 +198,40 @@ struct FftfreeExecutor {
          * object's lifetime, not just until the cache fills up. */
         transfer_tables.reserve(64);
 
+        T4FftPool& shared = T4FftPool::instance();
         eigfft::PlanRuntimeConfig config;
-        /* Single-threaded: see the comment at the top of this struct for
-         * why real threading was tried and reverted. */
-        config.threads = 1;
+        /* Threads come from the shared pool (T4FftPool); the arena's thread
+         * capacity must match the pool so no worker id exceeds its scratch. */
+        config.threads = shared.threads;
         config.lanes =
             eigfft::Plan<float>::Limits::compile_time_max_lane_capacity();
         config.transpose_capacity = interleaved.size();
-        config.allow_outer_parallel = false;
+        config.allow_outer_parallel = shared.threads > 1;
         config.allow_inner_parallel = false;
         config.transform = 0;
         forward_x.initialize(nx, false, config);
         forward_y.initialize(ny, false, config);
         inverse_x.initialize(nx, true, config);
         inverse_y.initialize(ny, true, config);
-        forward_x.plan().use_kernel(eigfft::KernelKind::CooleyTukey);
-        forward_y.plan().use_kernel(eigfft::KernelKind::CooleyTukey);
-        inverse_x.plan().use_kernel(eigfft::KernelKind::CooleyTukey);
-        inverse_y.plan().use_kernel(eigfft::KernelKind::CooleyTukey);
+        /* fftfree's Stockham autosort kernel (hand-written, eigen_fft.hpp
+         * stockham_execute_axis), not Cooley-Tukey: measured 2026-12-03 at
+         * 2.7 vs 10.6 ns per point-stage, single thread, batched C2C, the
+         * same results to 6e-7. Selection must succeed: a plan that silently
+         * kept another kernel would change T4's cost without notice, so a
+         * refused kernel fails the plan (build_angular_spectrum_plan catches). */
+        /* SPECTRAL_T4_FFT_KERNEL=cooley-tukey selects the previous kernel, for
+         * measurement only (STUDIO_CALIBRATION_IMAGE_STANDARD.md 8.3). */
+        const char* kernel_env = std::getenv("SPECTRAL_T4_FFT_KERNEL");
+        const bool cooley_tukey = kernel_env
+            && std::string(kernel_env) == "cooley-tukey";
+        const auto kind = cooley_tukey ? eigfft::KernelKind::CooleyTukey
+                                       : eigfft::KernelKind::Stockham;
+        for (auto* env : {&forward_x, &forward_y, &inverse_x, &inverse_y})
+            if (!env->plan().use_kernel(kind))
+                throw std::runtime_error("fftfree refused the selected kernel");
+        if (shared.threads > 1)
+            for (auto* env : {&forward_x, &forward_y, &inverse_x, &inverse_y})
+                env->plan().set_dispatcher(&shared.dispatcher);
     }
 
     /* Runs both 1D-axis FFT passes (with the required per-band transposes)
@@ -219,6 +271,12 @@ struct FftfreeExecutor {
     {
         using Complex = std::complex<float>;
         const std::size_t plane = static_cast<std::size_t>(nx) * ny;
+
+        /* The shared pool runs one job at a time (T4FftPool). */
+        std::unique_lock<std::mutex> pool_lock;
+        T4FftPool& shared = T4FftPool::instance();
+        if (shared.threads > 1)
+            pool_lock = std::unique_lock<std::mutex>(shared.mutex);
 
         auto& axis0 = inverse ? inverse_x.plan() : forward_x.plan();
         auto& axis1 = inverse ? inverse_y.plan() : forward_y.plan();

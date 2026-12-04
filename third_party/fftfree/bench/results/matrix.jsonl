@@ -1,0 +1,144 @@
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 1, "n": 256, "seconds": 0.0005564, "fwd_rel_err": 5.29e-07, "roundtrip_rel_err": 3.87e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 1, "n": 512, "seconds": 0.0036832, "fwd_rel_err": 5.76e-07, "roundtrip_rel_err": 3.37e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 1, "n": 1024, "seconds": 0.0151368, "fwd_rel_err": 6e-07, "roundtrip_rel_err": 3.31e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 1, "n": 2048, "seconds": 0.0724831, "fwd_rel_err": 6.24e-07, "roundtrip_rel_err": 3.27e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 1, "n": 4096, "seconds": 0.284438, "fwd_rel_err": 7.62e-07, "roundtrip_rel_err": 3.94e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 1, "n": 256, "seconds": 0.000996, "fwd_rel_err": 5.25e-07, "roundtrip_rel_err": 3.67e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 1, "n": 512, "seconds": 0.0039172, "fwd_rel_err": 5e-07, "roundtrip_rel_err": 3.75e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 1, "n": 1024, "seconds": 0.0161066, "fwd_rel_err": 6.08e-07, "roundtrip_rel_err": 3.04e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 1, "n": 2048, "seconds": 0.0836008, "fwd_rel_err": 6.08e-07, "roundtrip_rel_err": 3.54e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 1, "n": 4096, "seconds": 0.307816, "fwd_rel_err": 7.42e-07, "roundtrip_rel_err": 3.45e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 1, "n": 256, "seconds": 0.0006531, "fwd_rel_err": 5.29e-07, "roundtrip_rel_err": 3.87e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 1, "n": 512, "seconds": 0.0038425, "fwd_rel_err": 5.76e-07, "roundtrip_rel_err": 3.37e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 1, "n": 1024, "seconds": 0.0145758, "fwd_rel_err": 6e-07, "roundtrip_rel_err": 3.31e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 1, "n": 2048, "seconds": 0.0706776, "fwd_rel_err": 6.24e-07, "roundtrip_rel_err": 3.27e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 1, "n": 4096, "seconds": 0.273763, "fwd_rel_err": 7.62e-07, "roundtrip_rel_err": 3.94e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 1, "n": 256, "seconds": 0.0006289, "fwd_rel_err": 5.25e-07, "roundtrip_rel_err": 3.67e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 1, "n": 512, "seconds": 0.0039169, "fwd_rel_err": 5e-07, "roundtrip_rel_err": 3.75e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 1, "n": 1024, "seconds": 0.0162749, "fwd_rel_err": 6.08e-07, "roundtrip_rel_err": 3.04e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 1, "n": 2048, "seconds": 0.0806832, "fwd_rel_err": 6.08e-07, "roundtrip_rel_err": 3.54e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 1, "n": 4096, "seconds": 0.293941, "fwd_rel_err": 7.42e-07, "roundtrip_rel_err": 3.45e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 1, "n": 256, "seconds": 0.0002628, "fwd_rel_err": 1.76e-07, "roundtrip_rel_err": 2.23e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 1, "n": 512, "seconds": 0.0010786, "fwd_rel_err": 1.71e-07, "roundtrip_rel_err": 3.64e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 1, "n": 1024, "seconds": 0.0041113, "fwd_rel_err": 1.92e-07, "roundtrip_rel_err": 2.95e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 1, "n": 2048, "seconds": 0.0181104, "fwd_rel_err": 2.01e-07, "roundtrip_rel_err": 2.55e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 1, "n": 4096, "seconds": 0.0933848, "fwd_rel_err": 2.15e-07, "roundtrip_rel_err": 3.37e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 1, "n": 256, "seconds": 0.0008859, "fwd_rel_err": 1.56e-07, "roundtrip_rel_err": 3.52e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 1, "n": 512, "seconds": 0.0023506, "fwd_rel_err": 1.68e-07, "roundtrip_rel_err": 3.42e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 1, "n": 1024, "seconds": 0.0077254, "fwd_rel_err": 1.83e-07, "roundtrip_rel_err": 4.39e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 1, "n": 2048, "seconds": 0.0220161, "fwd_rel_err": 1.9e-07, "roundtrip_rel_err": 2.56e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 1, "n": 4096, "seconds": 0.0744552, "fwd_rel_err": 2.21e-07, "roundtrip_rel_err": 3.79e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 1, "n": 256, "seconds": 0.0003459, "fwd_rel_err": 1.76e-07, "roundtrip_rel_err": 2.23e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 1, "n": 512, "seconds": 0.0009656, "fwd_rel_err": 1.71e-07, "roundtrip_rel_err": 3.64e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 1, "n": 1024, "seconds": 0.0031016, "fwd_rel_err": 1.92e-07, "roundtrip_rel_err": 2.95e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 1, "n": 2048, "seconds": 0.0138094, "fwd_rel_err": 2.01e-07, "roundtrip_rel_err": 2.55e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 1, "n": 4096, "seconds": 0.0622777, "fwd_rel_err": 2.15e-07, "roundtrip_rel_err": 3.37e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 1, "n": 256, "seconds": 0.0005531, "fwd_rel_err": 1.56e-07, "roundtrip_rel_err": 3.52e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 1, "n": 512, "seconds": 0.0034771, "fwd_rel_err": 1.68e-07, "roundtrip_rel_err": 3.42e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 1, "n": 1024, "seconds": 0.0076618, "fwd_rel_err": 1.83e-07, "roundtrip_rel_err": 4.39e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 1, "n": 2048, "seconds": 0.0235292, "fwd_rel_err": 1.9e-07, "roundtrip_rel_err": 2.56e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 1, "n": 4096, "seconds": 0.0664873, "fwd_rel_err": 2.21e-07, "roundtrip_rel_err": 3.79e-07, "inverse_scale": 1}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 1, "n": 256, "seconds": 0.00010169995948672295, "roundtrip_rel_err": 2.8364769377731136e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 1, "n": 512, "seconds": 0.000337099889293313, "roundtrip_rel_err": 2.491687212113902e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 1, "n": 1024, "seconds": 0.0014168999623507261, "roundtrip_rel_err": 2.867393789074413e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 1, "n": 2048, "seconds": 0.008970599854364991, "roundtrip_rel_err": 0.9999997615814209}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 1, "n": 4096, "seconds": 0.04649830004200339, "roundtrip_rel_err": 2.99760529287596e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 1, "n": 256, "seconds": 0.00010830000974237919, "roundtrip_rel_err": 2.8364769377731136e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 1, "n": 512, "seconds": 0.0003790999762713909, "roundtrip_rel_err": 2.491687212113902e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 1, "n": 1024, "seconds": 0.001436999998986721, "roundtrip_rel_err": 2.867393789074413e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 1, "n": 2048, "seconds": 0.008542499970644712, "roundtrip_rel_err": 3.6783055179512303e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 1, "n": 4096, "seconds": 0.04403579980134964, "roundtrip_rel_err": 2.99760529287596e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 1, "n": 256, "seconds": 5.7399971410632133e-05, "roundtrip_rel_err": 4.3509569991329045e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 1, "n": 512, "seconds": 7.930002175271511e-05, "roundtrip_rel_err": 4.883696647084435e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 1, "n": 1024, "seconds": 0.00030630012042820454, "roundtrip_rel_err": 6.52053188332502e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 1, "n": 2048, "seconds": 0.0011944000143557787, "roundtrip_rel_err": 6.431706651710556e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 1, "n": 4096, "seconds": 0.006653399905189872, "roundtrip_rel_err": 6.149446107883705e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 1, "n": 256, "seconds": 0.0002842999529093504, "roundtrip_rel_err": 4.3509569991329045e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 1, "n": 512, "seconds": 0.0003847000189125538, "roundtrip_rel_err": 4.883696647084435e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 1, "n": 1024, "seconds": 0.0012160998303443193, "roundtrip_rel_err": 6.52053188332502e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 1, "n": 2048, "seconds": 0.004916599951684475, "roundtrip_rel_err": 6.431706651710556e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 1, "n": 4096, "seconds": 0.02285199984908104, "roundtrip_rel_err": 6.149446107883705e-07}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 8, "n": 256, "seconds": 0.0037602, "fwd_rel_err": 5.04e-07, "roundtrip_rel_err": 3.13e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 8, "n": 512, "seconds": 0.0286865, "fwd_rel_err": 5.76e-07, "roundtrip_rel_err": 3.56e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 8, "n": 1024, "seconds": 0.105292, "fwd_rel_err": 6.07e-07, "roundtrip_rel_err": 3.13e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 8, "n": 2048, "seconds": 0.552039, "fwd_rel_err": 6.72e-07, "roundtrip_rel_err": 3.97e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 8, "n": 256, "seconds": 0.0040856, "fwd_rel_err": 5.01e-07, "roundtrip_rel_err": 3.07e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 8, "n": 512, "seconds": 0.0311498, "fwd_rel_err": 5.36e-07, "roundtrip_rel_err": 3.82e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 8, "n": 1024, "seconds": 0.131443, "fwd_rel_err": 5.97e-07, "roundtrip_rel_err": 2.86e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 8, "n": 2048, "seconds": 0.638574, "fwd_rel_err": 6.24e-07, "roundtrip_rel_err": 3.89e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 8, "n": 256, "seconds": 0.0035168, "fwd_rel_err": 5.04e-07, "roundtrip_rel_err": 3.13e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 8, "n": 512, "seconds": 0.028129, "fwd_rel_err": 5.76e-07, "roundtrip_rel_err": 3.56e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 8, "n": 1024, "seconds": 0.101989, "fwd_rel_err": 6.07e-07, "roundtrip_rel_err": 3.13e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 8, "n": 2048, "seconds": 0.542817, "fwd_rel_err": 6.72e-07, "roundtrip_rel_err": 3.97e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 8, "n": 256, "seconds": 0.0038732, "fwd_rel_err": 5.01e-07, "roundtrip_rel_err": 3.07e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 8, "n": 512, "seconds": 0.0295958, "fwd_rel_err": 5.36e-07, "roundtrip_rel_err": 3.82e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 8, "n": 1024, "seconds": 0.130098, "fwd_rel_err": 5.97e-07, "roundtrip_rel_err": 2.86e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 8, "n": 2048, "seconds": 0.625369, "fwd_rel_err": 6.24e-07, "roundtrip_rel_err": 3.89e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 8, "n": 256, "seconds": 0.001245, "fwd_rel_err": 1.76e-07, "roundtrip_rel_err": 2.05e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 8, "n": 512, "seconds": 0.0079209, "fwd_rel_err": 1.75e-07, "roundtrip_rel_err": 3.73e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 8, "n": 1024, "seconds": 0.0330629, "fwd_rel_err": 1.83e-07, "roundtrip_rel_err": 2.58e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 8, "n": 2048, "seconds": 0.141871, "fwd_rel_err": 2.31e-07, "roundtrip_rel_err": 2.75e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 8, "n": 256, "seconds": 0.0045406, "fwd_rel_err": 1.71e-07, "roundtrip_rel_err": 3.33e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 8, "n": 512, "seconds": 0.0124233, "fwd_rel_err": 1.8e-07, "roundtrip_rel_err": 3.4e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 8, "n": 1024, "seconds": 0.0246608, "fwd_rel_err": 1.86e-07, "roundtrip_rel_err": 4.45e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 8, "n": 2048, "seconds": 0.0875757, "fwd_rel_err": 2.05e-07, "roundtrip_rel_err": 2.77e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 8, "n": 256, "seconds": 0.0013015, "fwd_rel_err": 1.76e-07, "roundtrip_rel_err": 2.05e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 8, "n": 512, "seconds": 0.0064639, "fwd_rel_err": 1.75e-07, "roundtrip_rel_err": 3.73e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 8, "n": 1024, "seconds": 0.0232966, "fwd_rel_err": 1.83e-07, "roundtrip_rel_err": 2.58e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 8, "n": 2048, "seconds": 0.104795, "fwd_rel_err": 2.31e-07, "roundtrip_rel_err": 2.75e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 8, "n": 256, "seconds": 0.0041616, "fwd_rel_err": 1.71e-07, "roundtrip_rel_err": 3.33e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 8, "n": 512, "seconds": 0.0122556, "fwd_rel_err": 1.8e-07, "roundtrip_rel_err": 3.4e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 8, "n": 1024, "seconds": 0.0223859, "fwd_rel_err": 1.86e-07, "roundtrip_rel_err": 4.45e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 8, "n": 2048, "seconds": 0.0832404, "fwd_rel_err": 2.05e-07, "roundtrip_rel_err": 2.77e-07, "inverse_scale": 1}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 8, "n": 256, "seconds": 0.00034099980257451534, "roundtrip_rel_err": 2.9141571644686337e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 8, "n": 512, "seconds": 0.0018112000543624163, "roundtrip_rel_err": 2.2752763584321656e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 8, "n": 1024, "seconds": 0.01683679991401732, "roundtrip_rel_err": 3.070805973948154e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 8, "n": 2048, "seconds": 0.0833868000190705, "roundtrip_rel_err": 3.633019503013202e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 8, "n": 256, "seconds": 0.0008047998417168856, "roundtrip_rel_err": 2.9141571644686337e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 8, "n": 512, "seconds": 0.0032238001003861427, "roundtrip_rel_err": 2.2752763584321656e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 8, "n": 1024, "seconds": 0.017663500038906932, "roundtrip_rel_err": 3.070805973948154e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 8, "n": 2048, "seconds": 0.07704699994064867, "roundtrip_rel_err": 3.633019503013202e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 8, "n": 256, "seconds": 0.0001634999644011259, "roundtrip_rel_err": 4.3595022702902497e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 8, "n": 512, "seconds": 0.0005469000898301601, "roundtrip_rel_err": 5.127500344315195e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 8, "n": 1024, "seconds": 0.002203499898314476, "roundtrip_rel_err": 6.733187660756812e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 8, "n": 2048, "seconds": 0.009371399879455566, "roundtrip_rel_err": 6.772838787583169e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 8, "n": 256, "seconds": 0.0006742000114172697, "roundtrip_rel_err": 4.3595022702902497e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 8, "n": 512, "seconds": 0.0023813999723643064, "roundtrip_rel_err": 5.127500344315195e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 8, "n": 1024, "seconds": 0.010423199972137809, "roundtrip_rel_err": 6.733187660756812e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 8, "n": 2048, "seconds": 0.043435199884697795, "roundtrip_rel_err": 6.772838787583169e-07}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 32, "n": 256, "seconds": 0.017653, "fwd_rel_err": 4.46e-07, "roundtrip_rel_err": 3.32e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 32, "n": 512, "seconds": 0.108794, "fwd_rel_err": 5.21e-07, "roundtrip_rel_err": 3.62e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 8, "bands": 32, "n": 1024, "seconds": 0.420671, "fwd_rel_err": 6.5e-07, "roundtrip_rel_err": 3.62e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 32, "n": 256, "seconds": 0.0166795, "fwd_rel_err": 4.43e-07, "roundtrip_rel_err": 3.19e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 32, "n": 512, "seconds": 0.119668, "fwd_rel_err": 4.85e-07, "roundtrip_rel_err": 3.68e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 8, "bands": 32, "n": 1024, "seconds": 0.530248, "fwd_rel_err": 6.61e-07, "roundtrip_rel_err": 3.08e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 32, "n": 256, "seconds": 0.0142026, "fwd_rel_err": 4.46e-07, "roundtrip_rel_err": 3.32e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 32, "n": 512, "seconds": 0.104092, "fwd_rel_err": 5.21e-07, "roundtrip_rel_err": 3.62e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "msvc", "threads": 16, "bands": 32, "n": 1024, "seconds": 0.393395, "fwd_rel_err": 6.5e-07, "roundtrip_rel_err": 3.62e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 32, "n": 256, "seconds": 0.0160017, "fwd_rel_err": 4.43e-07, "roundtrip_rel_err": 3.19e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 32, "n": 512, "seconds": 0.111347, "fwd_rel_err": 4.85e-07, "roundtrip_rel_err": 3.68e-07, "inverse_scale": 1}
+{"lib": "fftfreebatched", "build": "clang", "threads": 16, "bands": 32, "n": 1024, "seconds": 0.510766, "fwd_rel_err": 6.61e-07, "roundtrip_rel_err": 3.08e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 32, "n": 256, "seconds": 0.0045917, "fwd_rel_err": 1.59e-07, "roundtrip_rel_err": 2.33e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 32, "n": 512, "seconds": 0.0326053, "fwd_rel_err": 1.73e-07, "roundtrip_rel_err": 3.59e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 8, "bands": 32, "n": 1024, "seconds": 0.137821, "fwd_rel_err": 2.01e-07, "roundtrip_rel_err": 2.79e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 32, "n": 256, "seconds": 0.0091335, "fwd_rel_err": 1.61e-07, "roundtrip_rel_err": 3.64e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 32, "n": 512, "seconds": 0.0230372, "fwd_rel_err": 1.64e-07, "roundtrip_rel_err": 3.27e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 8, "bands": 32, "n": 1024, "seconds": 0.0872582, "fwd_rel_err": 2.05e-07, "roundtrip_rel_err": 4.43e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 32, "n": 256, "seconds": 0.0031289, "fwd_rel_err": 1.59e-07, "roundtrip_rel_err": 2.33e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 32, "n": 512, "seconds": 0.0218382, "fwd_rel_err": 1.73e-07, "roundtrip_rel_err": 3.59e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "msvc", "threads": 24, "bands": 32, "n": 1024, "seconds": 0.0928856, "fwd_rel_err": 2.01e-07, "roundtrip_rel_err": 2.79e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 32, "n": 256, "seconds": 0.0118301, "fwd_rel_err": 1.61e-07, "roundtrip_rel_err": 3.64e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 32, "n": 512, "seconds": 0.0186997, "fwd_rel_err": 1.64e-07, "roundtrip_rel_err": 3.27e-07, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "threads": 24, "bands": 32, "n": 1024, "seconds": 0.0773148, "fwd_rel_err": 2.05e-07, "roundtrip_rel_err": 4.43e-07, "inverse_scale": 1}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 32, "n": 256, "seconds": 0.0012742998078465462, "roundtrip_rel_err": 2.651351849181083e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 32, "n": 512, "seconds": 0.012663499917834997, "roundtrip_rel_err": 2.573677306827449e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 8, "bands": 32, "n": 1024, "seconds": 0.07760039996355772, "roundtrip_rel_err": 3.273479194376705e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 32, "n": 256, "seconds": 0.0030288000125437975, "roundtrip_rel_err": 2.651351849181083e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 32, "n": 512, "seconds": 0.015402799937874079, "roundtrip_rel_err": 2.573677306827449e-07}
+{"lib": "mkl", "build": "torch-2.5.1", "threads": 24, "bands": 32, "n": 1024, "seconds": 0.06840089987963438, "roundtrip_rel_err": 3.273479194376705e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 32, "n": 256, "seconds": 0.0005394001491367817, "roundtrip_rel_err": 4.558133070986514e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 32, "n": 512, "seconds": 0.0020710001699626446, "roundtrip_rel_err": 5.233580964159046e-07}
+{"lib": "cufft", "build": "torch-2.5.1", "threads": 1, "bands": 32, "n": 1024, "seconds": 0.009423800045624375, "roundtrip_rel_err": 6.914358436915791e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 32, "n": 256, "seconds": 0.0024170998949557543, "roundtrip_rel_err": 4.558133070986514e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 32, "n": 512, "seconds": 0.010410400107502937, "roundtrip_rel_err": 5.233580964159046e-07}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "threads": 1, "bands": 32, "n": 1024, "seconds": 0.04288200009614229, "roundtrip_rel_err": 6.914358436915791e-07}

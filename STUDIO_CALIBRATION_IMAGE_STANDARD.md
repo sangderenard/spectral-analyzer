@@ -20,6 +20,29 @@ or fail the row by itself (`CONCLUSIVE_SE_FRACTION`).
 | FAIL | outside both the tolerance and 3 se |
 | INFO | a comparison reported beside the gate (for example the discrete rung beside the continuous one) |
 
+Two row forms come from the light-table battery (2026-12-03, `wave_t4_calibrations.py`):
+
+- **One-sided** rows (`one_sided: measured <= expected`) gate a bound, not a value: reflection
+  below -60 dB, a symmetry residual below the float32 floor. They carry no error bar (PASS-TOL / FAIL).
+- **CONTROL** rows break one input on purpose (inverted mask, absorber off, wavelength hardcoded,
+  phase discarded) and PASS only when the comparison they guard then FAILS. They are the measured
+  detection floor: a calibration with no failing control has not shown it can fail.
+
+A one-sided limit sits at about 10x the measured floor, never decades above it, so that a regression
+moves a row before it becomes catastrophic. Example: native T4 float32 lanes measured power 6.8e-8 and
+round trip 4.3e-7 on 2026-12-03, so the limits are 1e-6 and 5e-6. A property that should hold to
+the bit, such as lane composition or plan reuse, gets limit 0 and passes only at exactly zero.
+Every bound calibration carries a control, so a reported zero is shown to be live.
+
+Every PASS-TOL, INCONCLUSIVE and FAIL row is named with its worst residual, limit and error bar
+(`wave_t4_calibrations.undecided`, the runner's `[summary]` and `undecided.txt`, and the
+overview footer). "Within tolerance" and "could not decide" are listed, not just counted. A bound
+calibration is drawn with its failing side shaded and the margin printed in decades.
+
+Every wave row carries its grid (`grid`: pitch, window, wavelength), and every run its build stamp
+(native module sha256 and build time, source hashes, and whether a source is newer than the
+binary). A result without its grid and stamp is not quoted.
+
 A noisy image does not PASS a row. Before this standard, a row passed when it was within the
 tolerance *or* within 3 se, so a noisy image could pass a row it would fail at full quality.
 
@@ -48,6 +71,11 @@ or less means the image was good enough.
   diffraction spread: a periodic window repeats the aperture, and the arena absorbing border does
   not make it open (2026-12-03 scan). Identities that hold to floating-point precision (power,
   reversibility, lane parity) have no refinement and are PASS-TOL.
+- **A gate's excluded range is still in the product.** A wave row may leave out distances where
+  the feature it measures spans under 4 pixels of the finer grid (the rim zone of `z_sweep`). A test
+  can leave those distances out; a render cannot. A render at those distances carries the
+  residual the row did not gate: native T4's area-weighted rim converges at order 2, and 0.0126 I/I0
+  remains after correction at 15 um (2026-12-03).
 
 ## 3. Detail levels: scene authoring
 
@@ -109,5 +137,147 @@ Products are cached by order hash, so each tier renders once per scene revision.
 
 Each `<calibration>.json` (`<calibration>.<tier>.json` for preview and reference) holds the tier,
 every row with `measured`, `expected`, `se`, `tolerance`, `verdict` and `samples_factor`, and the
-render seconds. When you quote a result, give its date, commit, engine, tier and samples, as the
+render seconds. Beside it, `<calibration>.png` is the picture for eyes: the tone-mapped images
+(transport), or what T4 computed above T4 against the exact law, drawn from the calibration's own
+refined grid (wave; `tests/wave_t4_calibration_check.py` also writes `overview.png`). A picture
+is never the verdict; the rows are. When you quote a result, give its date, commit, engine, tier and samples, as the
 roadmap and the acceptance documents do (`THICK_LENS_RENDER_ACCEPTANCE.md`).
+
+## 8. Native T4: precision floors, error budget and cost
+
+This section states what a native T4 result can claim, how its error is stated, and what each
+step of precision costs in memory and time. The figures come from the light-table battery
+(2026-12-03, native build `989def1f35b4`, branch `claude/specular-caustics`, 550 nm unless
+stated) and the step timing measured beside it. Quote a T4 number with its error terms (8.2),
+the grid that produced it, and the build stamp (section 1).
+
+### 8.1 Error terms
+
+A T4 result carries five separable error terms. The quoted error is their sum. Terms 3 and 4 come
+from refinement, and term 1 sets a floor that no refinement removes.
+
+| term | source | measured floor | how it scales | how it is stated |
+|---|---|---|---|---|
+| 1. arithmetic | float32 planes (re, im); transfer law in double | power 6.8e-8 per step; round trip 4.3e-7; phase <= 4.0e-7 rad and amplitude <= 2.9e-7 for one step of 100 um (about 180 waves); about 9e-8 rad of re-quantization per step | grows with the step count (100 steps of 1 um: 9e-6 rad, about 100x one step); does not fall with pitch | 1e-6 relative per step (about 10x the floor); never quote below it |
+| 2. sampling | the pitch must carry every propagating angle | exact when dx <= lambda / 2 (carries angles to asin(lambda / 2dx)); the evanescent gate's control (a d = 1.2 lambda grating) leaks 0.056 | a step function: aliasing is wrong, not imprecise | a precondition, never an error bar |
+| 3. geometry (rim) | the sampled aperture edge | area-weighted rim (`area_mask`, kSub = 8 native) converges at **order 2** (observed 1.84-2.19, median 2.02, 15-40 um); hole a = 8 um: 0.059 I/I0 at pitch 0.125 um, 0.010 after Richardson | falls as h^2; a binary staircase would fall as h | the change made by halving the pitch, divided by (2^p - 1) with p measured (section 2, `refined`, `z_sweep`) |
+| 4. window | the periodic FFT window repeats the field | `convergence_order` window floor 0.0064 (INFO); the absorbing border does not make the window open | falls with window size until the diffraction spread fits | the change made by doubling the window (`refined`) |
+| 5. reference | the closed form itself | none for exact laws: angular spectrum and first Rayleigh-Sommerfeld are one operator for one aperture field; Fraunhofer and paraxial forms differ by their own approximation (Airy dark ring: exact 16.836 um, Fraunhofer 16.775 um) | n/a | compare only against the exact law; approximate laws are INFO rows |
+
+**Excluded ranges stay in the product.** A row may exclude a regime where term 3 cannot be
+resolved, for example a rim zone lambda z / (2a) under 4 pixels. A render at those distances still
+carries the ungated residual: 0.106 I/I0 uncorrected below 15 um for the 8 um hole at 0.125 um.
+
+**Not calibrated: the W2 ray exit.** Through a painted edge, the diffracted ray's direction is the
+phase gradient of S at one pixel, read 4 um behind the edge, with the beamlet sigma tied to the
+grid (3 dx). Its results depend on the pitch:
+- the diffracted share falls from 14 % to 3 % between 0.5 and 0.25 um;
+- the envelope exponent is -0.21, against -1.97 for the Fourier reference;
+- the spikes lean up to about 7 deg toward a direction fixed in the grid frame.
+
+No error bar can be stated for these results. Any result that uses W2-diffracted directions is
+labelled uncalibrated until the `painted_iris` rows pass.
+
+### 8.2 Lower limits reached (best measured, with the cost that reached them)
+
+| quantity | best error measured | grid (value grid) | wall time |
+|---|---|---|---|
+| power, round trip, symmetry | 6.8e-8, 4.3e-7, <= 3e-6 | 128-1024 | < 1 s |
+| plane-wave phase, one step of 100 um | 4.0e-7 rad (oblique, up to 60 deg) | 256 @ 0.25 um | < 1 s |
+| Gaussian beam w(z), on-axis I, Gouy phase | <= 3.4e-4 relative; 1e-4 rad | 1024 @ 0.5 um | 1.2 s |
+| Talbot self-image | 0 (grating on grid frequencies) | 1024 @ 0.5 um | 0.8 s |
+| two-slit maxima positions (z = 400 um) | 0.03 um (0.1 % of the fringe spacing) | 131072 @ 0.125 um (1D) | 2 s |
+| Airy first dark ring | 0.9 nm of 16.84 um (5e-5), error bar 0.039 um | 8192 @ 0.125 um | 52 s |
+| on-axis intensity, Fresnel numbers 0.5-2.9 | 0.07-0.2 % (0.5 % at the on-axis minimum, z = 60 um), error bar 0.04-0.6 % | 8192 @ 0.0625 um | 314 s (6 distances) |
+| Fresnel on-axis minima positions | 0.008-0.014 %, error bar 0.0015 um | 4096 @ 0.125 um | in `z_sweep` |
+| near-field on-axis intensity, z >= 15 um | 0.010 I/I0 after Richardson | 4096 @ 0.125 um + 2048 @ 0.25 um | 981 s (100 distances) |
+
+The rows left INCONCLUSIVE (`undecided.txt`) are where the error bar is larger than a third of the
+tolerance at these grids. Each needs `samples_factor` times the resolution or window, and that
+factor sets its cost (8.3).
+
+### 8.3 Cost model
+
+**Time.** One step costs **c x bands x n^2 log2 n**. Measured 2026-12-03 on a Ryzen 9 7900X
+(24 threads). The SSE2 configurations give the same field to the bit as each other
+(`kernel_parity`, 4 cases from 256^2 to 2048^2 x 3 bands, 1-16 threads, 280 calls). The AVX-512
+build agrees with them to **3.8e-7 of the field maximum** (gate 1e-6, term 1): FMA rounds the real
+and imaginary parts differently.
+
+| T4 FFT configuration | c (ns) | 1024^2, one band | 4096^2, one band |
+|---|---|---|---|
+| Cooley-Tukey, SSE2, serial (before 2026-12-03) | 23 | 0.24 s | 4.75 s |
+| Stockham, SSE2, serial | 6.4 | 66 ms | 1.25 s |
+| Stockham, SSE2, 8 threads | 2.0 | 22 ms | 0.40 s |
+| Stockham, AVX-512, serial | 2.8 | 31 ms | 0.58 s |
+| **Stockham, AVX-512, 8 threads (default)** | **1.5** | **16 ms** | **0.31 s** |
+| numpy.fft, complex128, 1 thread (same step) | | 54 ms | 1.16 s |
+| scipy.fft, complex64, workers=1 (same step) | | 14 ms | 0.29 s |
+
+At 4096^2 the default is 15x this morning's step and 3.8x numpy, and within 7 % of scipy.fft
+(pocketfft; its `workers` does not split one 2D transform). The instruction set is the CMake cache
+variable `SPECTRAL_MSVC_ARCH` (default `AVX512`; `AVX2`, `AVX`, or empty for SSE2). An AVX-512
+binary needs a CPU with AVX-512F.
+
+The thread count is `SPECTRAL_T4_FFT_THREADS` (read once per process; default 8, clamped to
+fftfree's maximum of 16 and to the hardware). Past 4-8 threads the serial passes (packing, unpacking
+and four per-band transposes per step) dominate, so 8 leaves the other cores to the ray stages.
+Those serial passes, and per-core speed (serial T4 takes 2x pocketfft's time), are the remaining
+headroom.
+
+Where the time went, and what changed:
+- **Not Python dispatch.** A call has about 10 us of fixed cost (14 us at n = 8). The rate is flat
+  from n = 64 to 4096.
+- **Not plan or stream rebuilding.** The executor keeps its four plans, its interleaved spectrum
+  buffer and its transfer tables per grid (`FftfreeExecutor`, `wave_t4.cpp`). Batching 8 bands in
+  one call cost the same per band as 8 calls, which a per-call overhead would not do.
+- **The kernel.** T4 pinned fftfree's Cooley-Tukey kernel. It now selects fftfree's Stockham
+  autosort kernel (hand-written, `stockham_execute_axis`), and fails the plan if fftfree refuses
+  it. The output is identical to the bit and 3.7x faster.
+- **The instruction set.** The module was built for MSVC's SSE2 baseline. Eigen and fftfree
+  vectorize from the compiler's `/arch` macros, so AVX-512 halves the serial step again.
+- **The threading race was fftfree's WorkerPool, not a kernel.** A worker that had drained a job
+  and decremented `pending` saw `active` still set, re-entered the same job and decremented
+  again. The caller then returned while another worker was still inside a chunk. The symptom was
+  one chunk of a batched transform intermittently wrong: 1 call in 8 at 4 threads, errors up to
+  0.6 of the field maximum. This is very likely the 2025 "Cooley-Tukey race" too: fftfree's own
+  `restore_test`, which then corrupted 3 runs of 5, used the same pool.
+  - The fix: each job carries a generation, and a worker joins each generation once
+    (`WorkerPool::worker_loop`, vendored `third_party/fftfree/eigen_fft.hpp`).
+  - After the fix, at 2, 4, 8 and 16 threads, 280 calls were all bitwise equal to the serial result.
+  - T4 shares one pool per process (`T4FftPool`), and callers take turns, because the pool has one
+    job slot.
+
+The wall times in 8.2 were measured on serial Cooley-Tukey. At the default, the FFT part of the
+same work costs about 1/15 of that. Python-side masks and references do not shrink.
+
+**Memory per step.**
+- Native: two float32 planes, plus fftfree's resident interleaved spectrum, about **16 B x bands
+  x n^2**.
+- Python harness: about **40 B x n^2** per band at its peak, from the complex128 result and the
+  float64 mask (8192 squared, one band: 2.7 GB).
+- Run heavy calibrations alone: two concurrent 8192 jobs exhausted memory on 2026-12-03.
+
+**The trade.** At a fixed window, halving the pitch costs 4x the memory and about 4.4x the time,
+and divides term 3 by 4 (order 2). So error x memory is about constant.
+
+**Richardson is the cheapest precision available.** It adds one run at twice the pitch (1/4 of
+the fine run's cost, +25 %), and cut the near-field residual 5.8x (0.059 -> 0.010). The same gain
+by pitch alone needs 2.4x finer sampling: 5.8x the memory and about 6.5x the time. Always measure
+the order and apply the correction before buying pitch; do not apply it where the measured order
+departs from 2 by more than 0.3.
+
+### 8.4 Choosing a grid for a stated precision
+
+1. **Sampling.** dx <= lambda / 2 at the shortest wavelength.
+2. **Feature resolution.** Every feature the result depends on spans at least 4 pixels of the
+   finer grid (rim zone lambda z / (2a), fringe spacing, ring spacing).
+3. **Window.** The window holds the aperture plus the diffraction spread to the farthest distance
+   used; check it by doubling (term 4).
+4. **Two pitches.** Run h and h/2, measure p, correct, and state the error as
+   |r(h) - r(h/2)| / (2^p - 1) plus the window change.
+5. **Floor.** If the stated precision is below 1e-6 relative per step (term 1), T4 cannot deliver
+   it: use fewer, longer steps, or report the floor.
+6. **Cost check.** From 8.3, n follows from window / dx, then time and memory. If that exceeds
+   the budget, the precision target or the feature resolution is wrong: change the scene, not
+   the gate.

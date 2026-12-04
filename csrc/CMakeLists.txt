@@ -60,6 +60,12 @@ set(SPECTRAL_MODULE_SOURCES
   transforms/picard_step.cpp
   ${SPECTRAL_KERNEL_SOURCES})
 
+# Instruction set for MSVC builds: AVX512 (default), AVX2, AVX, or empty for the compiler's
+# baseline (SSE2). Eigen and fftfree vectorize from the macros it sets (__AVX512F__, __AVX2__,
+# __FMA__). AVX512 needs a CPU with AVX-512F (Zen 4, Ice Lake and later); a binary built with it
+# does not load on older CPUs. 2026-12-03: T4's FFT step measured in STUDIO_CALIBRATION_IMAGE_STANDARD.md 8.3.
+set(SPECTRAL_MSVC_ARCH "AVX512" CACHE STRING "MSVC /arch: value (AVX512, AVX2, AVX, or empty)")
+
 function(spectral_common_settings target)
   target_include_directories(${target} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -68,6 +74,9 @@ function(spectral_common_settings target)
   target_compile_definitions(${target} PRIVATE NOMINMAX _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
   if(MSVC)
     target_compile_options(${target} PRIVATE /bigobj /EHsc /utf-8 $<$<CONFIG:Release>:/O2>)
+    if(SPECTRAL_MSVC_ARCH)
+      target_compile_options(${target} PRIVATE /arch:${SPECTRAL_MSVC_ARCH})
+    endif()
   endif()
   if(OpenMP_CXX_FOUND)
     target_link_libraries(${target} PRIVATE OpenMP::OpenMP_CXX)

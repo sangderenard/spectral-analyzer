@@ -17,10 +17,52 @@ authority over persistent field ownership, angular-spectrum transfer
 functions, boundary conditions, polarization, spectral lanes, and pipeline
 scheduling.
 
-Initial adoption is limited to the complex C2C Cooley–Tukey path. Stockham,
-mixed-radix, real transforms, magnitude/polar packing, STFT helpers, recovery
-operators, and metadata capture remain opt-in until isolated parity and
-allocation tests demonstrate their suitability.
+Initial adoption was limited to the complex C2C Cooley–Tukey path. Since
+2026-12-03 T4 uses the complex C2C **Stockham** path, threaded through one shared
+WorkerPool. Its T4 output is identical to the bit to the serial Cooley–Tukey path
+(4 cases, 256^2 to 2048^2 x 3 bands, 1 to 16 threads, 280 calls), and it is
+3.7x (serial) to 11x (8 threads) faster; see
+`STUDIO_CALIBRATION_IMAGE_STANDARD.md` section 8.3. Mixed-radix, real transforms,
+magnitude/polar packing, STFT helpers, recovery operators, and metadata capture
+remain opt-in until isolated parity and allocation tests demonstrate their
+suitability.
+
+**Local change to the snapshot (2026-12-03), not yet in the source repository:**
+`WorkerPool::worker_loop` in `eigen_fft.hpp` joins each job once, by job
+generation. Before the fix, a worker that had drained a job and decremented
+`pending` saw `active` still set, re-entered the job and decremented again.
+The caller then returned while another worker was still inside a chunk: one
+chunk of a batched transform intermittently wrong, for every kernel.
+
+**Owner's decision (2026-12-03):** this vendored copy is where fftfree work
+happens. `C:\dev\Powershell\fftfree` stays as it is. This copy becomes the new
+fftfree only once the work is finished and has beaten something in a contest.
+
+**Further local changes (2026-12-03, night).** These are measured with `bench/`
+against pocketfft C++ and MKL; the method and data are in `bench/README.md`.
+
+- **Stockham radix:** radix 4 is the default (`ButterflyScatterRadix4`). Radix 8
+  (`ButterflyScatterRadix8`) is exact but no faster under MSVC. Either is
+  selected by `ButterflyConfig::radix` / `PlanRuntimeConfig::radix`.
+- **Transpose-free 2D:** `fft_inplace_2d_planes` takes several planes in one
+  call. With the Stockham kernel the axis-1 pass reads 8 consecutive rows as
+  its lanes, with no transpose and no scratch plane. Other kernels keep the
+  transposes, now threaded on the plan's dispatcher. `fft_inplace_2d` calls it
+  with one plane.
+- **Twiddles** are computed in double, then rounded. Forward error went from
+  6e-7 to 2e-7.
+- **Bounds checks:** one per lane and axis, not one per element.
+- **Strided-gather prefetch:** when an axis stride crosses a page, the load
+  loop prefetches `EIGFFT_GATHER_AHEAD` (16) elements ahead. The axis-1 load at
+  4096^2 went from 40 to 19 ms.
+- **Fused copies:** when a worker's lanes are contiguous, the forward
+  transform's last radix-4 pass writes the layout directly. The first pass
+  reads it directly while the pass spans at most half the OS-reported
+  last-level cache (`detail::fuse_load_max_bytes`).
+- **Result, one thread, round trip (Ryzen 9 7900X):** fftfree takes 0.63-0.93x
+  pocketfft's time in every cell but one (a single 256^2 band, 1.10x), and
+  0.97x MKL's at 4096^2. fftfree's own tests, `restore_test` and
+  `threads_trace_test` pass.
 
 The useful T4-facing capabilities are:
 

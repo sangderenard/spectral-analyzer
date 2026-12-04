@@ -383,6 +383,38 @@ class LivePhysicalAperture:
             payload[7] = APERTURE_PAYLOAD_VERSION_CENTRED
         return np.ascontiguousarray(payload)
 
+    @staticmethod
+    def frame(axis: Sequence[float]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """World directions of the aperture's local x, local y and its axis.
+
+        This is the native wave arena's transverse basis (``ray_tracer.cpp``, WaveArena):
+        x = axis x up, y = axis x x, with up = +y unless the axis lies within acos(0.9) of
+        +-y, then +x.  The material's pattern (``open_mask``, ``triangle_mesh``) and every
+        patch painted on it are placed in this frame; for axis +z it is x -> -X, y -> -Y.
+        """
+
+        z = np.asarray(axis, np.float64).reshape(-1)
+        if z.size != 3 or not np.all(np.isfinite(z)) or float(np.linalg.norm(z)) <= 1.0e-12:
+            raise ValueError("aperture axis must contain three finite values, not all zero")
+        z = z / float(np.linalg.norm(z))
+        up = np.array((0.0, 1.0, 0.0)) if abs(float(z[1])) < 0.9 else np.array((1.0, 0.0, 0.0))
+        x = np.cross(z, up); x /= float(np.linalg.norm(x))
+        y = np.cross(z, x); y /= float(np.linalg.norm(y))
+        return x, y, z
+
+    def edge_segments(self) -> np.ndarray:
+        """An iris polygon's blade edges, (n, 2, 2) local (x, y) end points, in the native
+        kernel's order (vertex k at angle 2 pi k / n + rotation); the open side of each edge is
+        to its left."""
+
+        self.validate()
+        if self.pattern is not AperturePattern.IRIS_POLYGON:
+            raise ValueError("edge segments are defined for an iris polygon")
+        n = self.element_count
+        angles = np.arange(n + 1, dtype=np.float64) * (2.0 * math.pi / n) + self.rotation_rad
+        vertices = self.opening_x_m * np.stack((np.cos(angles), np.sin(angles)), axis=1)
+        return np.ascontiguousarray(np.stack((vertices[:-1], vertices[1:]), axis=1))
+
     def graph_parameters(self) -> dict[str, object]:
         """Self-description retained in the cold optical graph contract."""
 

@@ -555,6 +555,77 @@ CALIBRATION_MODES: tuple[CalibrationModeSpec, ...] = (
              "The mirror calibration at 16 to 1024 samples per pixel with block standard errors.",
              "error falls with sample count and stays inside 3 standard errors of the reflectance"),
         )
+    ) + tuple(
+        # Closed-form wave calibrations of native T4 (2026-12-03), the solver every painted wave
+        # region runs (camera_designer.wave_t4_calibrations). Run them with
+        # tests/wave_t4_calibration_check.py: each writes its rows and a picture of T4's field
+        # against the exact law; the page has no driver for them yet.
+        (f"studio-wave-{key.replace('_', '-')}", label, description, (), ("native-t4",), "wave-t4", gate, ())
+        for key, label, description, gate in (
+            ("rs_on_axis", "Fresnel zones on axis",
+             "A plane wave through a circular hole: on-axis intensity against the exact Rayleigh-Sommerfeld "
+             "closed form, across Fresnel-zone maxima and minima.",
+             "each depth within 2 % of the closed form, grid-refined"),
+            ("talbot", "Talbot self-image",
+             "A cosine grating repeats at the exact non-paraxial Talbot distance and shifts half a period at half of it.",
+             "both images within 1e-4 of the grating"),
+            ("gaussian", "Gaussian beam",
+             "A TEM00 beam's radius, on-axis intensity, Gouy phase and power at 0.5, 1 and 2 Rayleigh lengths.",
+             "radius and intensity within 0.5 %, Gouy phase within 5 mrad, power within 1e-5"),
+            ("double_slit", "Double slit",
+             "Two slits infinite along y: fringe maxima against the exact 2D Rayleigh-Sommerfeld field.",
+             "each maximum within 1 % of the fringe period"),
+            ("airy", "Airy pattern, material aperture",
+             "The production circular-hole aperture material: first dark ring and radial profile against the exact "
+             "Rayleigh-Sommerfeld field.",
+             "dark ring within 1 %, profile within 2 %"),
+            ("invariants", "Wave identities",
+             "Power, reversibility, 8-lane parity and plan reuse at a new pitch.",
+             "each identity within its floating-point tolerance"),
+            ("painted_iris", "Painted iris: rays in, waves through, rays out",
+             "An iris painted with wave patches only along its blade edges (iris_edge_wave_regions): collimated "
+             "rays cross the patches and leave through the native W2 exit as geometric or edge-diffracted rays.",
+             "N far-field spikes for an even blade count, 2N for an odd one; each spike on its edge normal "
+             "within 2 degrees; spike envelope and between-spike power against the full-aperture Fourier "
+             "pattern within 5 %"),
+            # Light-table calibration battery v2 (2026-12-03): invariants, controls and tool tests.
+            ("boundary", "Open boundary",
+             "A tilted beam marches out through the side of a wave window with the production absorber; what "
+             "re-enters from the other side is the reflection. Control: absorber off.",
+             "at most -60 dB left in the window at 30, 45 and 60 degrees; absorber off reads worse than -20 dB"),
+            ("evanescent", "Evanescent orders",
+             "A grating finer than the wavelength: its first order must decay at the exact evanescent rate.",
+             "decay constant within 1 %; nothing reaches the far field"),
+            ("oblique", "Oblique plane waves",
+             "Plane waves at 0 to 60 degrees: phase advance against z sqrt(k^2 - kx^2) (grid dispersion).",
+             "phase within 1 mrad over 100 um, amplitude within 1e-5"),
+            ("symmetry", "Symmetry",
+             "A circular hole and an annulus keep their mirror and 90-degree symmetry.",
+             "within 1e-5 of the peak (float32 floor)"),
+            ("z_sweep", "z continuity",
+             "On-axis intensity behind a hole from 1 um to 1 mm against the exact closed form.",
+             "the residual has no step above 0.02 I0 between neighbouring distances"),
+            ("point_phase", "Wavefront phase",
+             "A 2 um hole's complex field across three Fresnel zones against the exact Rayleigh-Sommerfeld field.",
+             "phase within 1 mrad, amplitude within 1 %"),
+            ("convergence_order", "Convergence order",
+             "The first Fresnel-zone maximum at pitch h, h/2, h/4: fitted order and the Richardson value.",
+             "Richardson-extrapolated intensity within 2 % of the closed form"),
+            ("knife_edge", "Knife edge",
+             "A straight edge: shadow-line intensity and the first fringe against the exact 2D Rayleigh-Sommerfeld "
+             "field.",
+             "shadow line within 1 %, first maximum position and value within 3 %"),
+            ("poisson_spot", "Poisson spot",
+             "Behind an opaque disk the axis is bright: z^2 / (z^2 + a^2) exactly. Control: inverted mask.",
+             "within 1 % at three distances; the hole against the disk's law fails"),
+            ("phase_grating", "Sinusoidal phase grating",
+             "A pure phase object: the complex field against the exact Bessel-order sum. Control: phase discarded.",
+             "complex field within 1e-4 at z_T/4, z_T/2, z_T; the phase-discarded field fails"),
+            ("wavelengths", "Wavelength scaling",
+             "The hole's on-axis intensity at 405 to 780 nm against the exact law at each wavelength. Control: "
+             "wavelength hardcoded.",
+             "each wavelength within 2 %; every lane against the 550 nm law fails"),
+        )
     )
 )
 

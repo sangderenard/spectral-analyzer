@@ -142,7 +142,16 @@ def test_marble_studio_modes_round_up_cards_routines_and_gates() -> None:
                     "studio-transport-furnace", "studio-transport-reciprocity", "studio-transport-superposition",
                     "studio-transport-mirror", "studio-transport-glass", "studio-transport-prism",
                     "studio-transport-prism-bk7", "studio-transport-prism-line", "studio-transport-newton",
-                    "studio-transport-newton-vector", "studio-transport-convergence"]
+                    "studio-transport-newton-vector", "studio-transport-convergence",
+                    # closed-form wave calibrations of native T4 (2026-12-03), routine wave-t4
+                    "studio-wave-rs-on-axis", "studio-wave-talbot", "studio-wave-gaussian",
+                    "studio-wave-double-slit", "studio-wave-airy", "studio-wave-invariants",
+                    "studio-wave-painted-iris",
+                    # light-table calibration battery v2 (2026-12-03)
+                    "studio-wave-boundary", "studio-wave-evanescent", "studio-wave-oblique",
+                    "studio-wave-symmetry", "studio-wave-z-sweep", "studio-wave-point-phase",
+                    "studio-wave-convergence-order", "studio-wave-knife-edge", "studio-wave-poisson-spot",
+                    "studio-wave-phase-grating", "studio-wave-wavelengths"]
     for entry in studio:
         assert entry["surface"] == "marble-studio" and entry["description"]
         scene = entry["scene"]

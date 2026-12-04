@@ -141,6 +141,24 @@ the area-weighted mask at the same line changes nothing. G leaves as straight ra
 does not interfere with S, so the sliver between the two lines, which in the field would
 cancel against G, is emitted as diffracted light toward the opening.
 
+#### Refining does not close the gap; fitting G's line does
+
+Same 4 um depth and 2 um blade, slices refined (6 blades, 3 patches; G's line fitted by
+projection: the sub-pixel line minimising ||E - alpha G||^2, area-weighted mask, alpha by
+projection as the kernel already does):
+
+| dz | planes in the blade | E's edge | fitted line | balance, native line | balance, fitted line | S power, fitted / native |
+|---|---|---|---|---|---|---|
+| 1 um | 2 | -0.16 um | -0.15 um | -0.49 | +0.03 | 0.56 |
+| 0.5 um | 4 | -0.29 um | -0.25 um | -0.43 | -0.01 | 0.53 |
+| 0.25 um | 8 | -0.36 um | -0.35 um | -0.39 | +0.01 | 0.49 |
+
+As the blade is resolved, E's edge moves further from the geometric line, not back to it:
+it is converging on a thick edge's own effective edge (the wave grazing the blade's wall is
+absorbed). Refinement makes E more right and the mismatch larger. Fitting the line puts it
+on E's edge at every refinement, leaves S two-sided, and halves S's power (that half
+was the sliver).
+
 ### 5. Known, not the cause here
 
 - Positions and directions of diffracted rays are drawn independently (documented in the

@@ -52,7 +52,6 @@ class FftfreeSpectrum:
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_int,
         )
         self._dll.fft_init_full.restype = ctypes.c_void_p
         self._dll.fft_execute.argtypes = (
@@ -70,7 +69,7 @@ class FftfreeSpectrum:
             self.size,
             max(1, int(threads)),
             0, 0, 0, 0, None, 0,
-            2, self.size, self.size, 0,
+            2, self.size, self.size,
             1, 1, 0, 1,
             0, 0, 1, 0, 1,
         )

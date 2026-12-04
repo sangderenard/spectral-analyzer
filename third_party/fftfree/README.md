@@ -7,6 +7,8 @@ Overview
 - Transform modes: C2C, R2C, C2R, optional half‑spectrum packing for real FFTs.
 - Output shaping: magnitude, or polar packing (real=|X|, imag=phase).
 - Metadata capture: twiddles, layout maps, stage snapshots, butterfly pairs, twiddle indices, invariants, and ωk (s‑plane) per bin. Per‑batch variants available.
+- Multi‑plane 2D (`fft_inplace_2d_planes`): with Stockham, the second axis reads rows directly, with no transpose.
+- Measured against pocketfft C++, MKL and cuFFT in complex64 and complex128: `bench/README.md`. The 2026‑12‑03 changes are in `docs/streaming_core_2026-12-03.md`.
 
 Threading Model (Important)
 
@@ -75,4 +77,18 @@ Notes
 
 - No OpenMP is used in the core. All concurrency comes from the outer WorkerPool.
 - Kernels are written to be safe when run under a dispatcher or inline.
+
+Packaging
+---------
+
+To create a distributable source tarball that other CMake projects can consume via
+`FetchContent` or `find_package`, configure the project and invoke the
+`package_source` target:
+
+```
+cmake -S . -B build
+cmake --build build --target package_source
+```
+
+This produces a `fftfree-0.1.2-source.tar.gz` archive in the build directory.
 

@@ -73,6 +73,13 @@ against pocketfft C++ and MKL; the method and data are in `bench/README.md`.
     per worker, not once per chunk.
   - Threaded result: 0.40-0.84x pocketfft's time in every cell, and 0.67-0.78x
     MKL's in every cell from 1024^2 up (`bench/results/fftfree_v4.jsonl`).
+- **complex128 and the 1 GiB cells:** the bench runs either precision
+  (`bench/results/fftfree_c128.jsonl`, `fftfree_c64_big.jsonl`). At its best thread
+  count, c128 fftfree takes 0.18-0.82x pocketfft's time in every cell. It is faster
+  than MKL from 2048^2 with 1 band and from 512^2 with 8 or 32 bands. With host copies
+  counted it is faster than cuFFT in every cell. Its round-trip error is 5-8e-16. On
+  one core it is behind: 1.07-2.04x pocketfft's time and 1.01-1.50x MKL's. c64 on one
+  core is also behind at 8 x 4096^2 (1.22x pocketfft's time).
 
 The useful T4-facing capabilities are:
 

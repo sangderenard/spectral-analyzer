@@ -1,0 +1,144 @@
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 1, "n": 256, "seconds": 0.0007334, "fwd_rel_err": 6.56e-16, "roundtrip_rel_err": 6.2e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 1, "n": 512, "seconds": 0.0034544, "fwd_rel_err": 6.76e-16, "roundtrip_rel_err": 7.65e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 1, "n": 1024, "seconds": 0.0170177, "fwd_rel_err": 8.35e-16, "roundtrip_rel_err": 7.02e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 1, "n": 2048, "seconds": 0.0838041, "fwd_rel_err": 9.05e-16, "roundtrip_rel_err": 5.02e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 1, "n": 4096, "seconds": 0.381359, "fwd_rel_err": 9.32e-16, "roundtrip_rel_err": 5.87e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 1, "n": 256, "seconds": 0.0003585, "fwd_rel_err": 6.56e-16, "roundtrip_rel_err": 6.2e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 1, "n": 512, "seconds": 0.0009924, "fwd_rel_err": 6.76e-16, "roundtrip_rel_err": 7.65e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 1, "n": 1024, "seconds": 0.0034921, "fwd_rel_err": 8.35e-16, "roundtrip_rel_err": 7.02e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 1, "n": 2048, "seconds": 0.0165066, "fwd_rel_err": 9.05e-16, "roundtrip_rel_err": 5.02e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 1, "n": 4096, "seconds": 0.0704764, "fwd_rel_err": 9.32e-16, "roundtrip_rel_err": 5.87e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 1, "n": 256, "seconds": 0.0003528, "fwd_rel_err": 6.56e-16, "roundtrip_rel_err": 6.2e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 1, "n": 512, "seconds": 0.0008563, "fwd_rel_err": 6.76e-16, "roundtrip_rel_err": 7.65e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 1, "n": 1024, "seconds": 0.0028183, "fwd_rel_err": 8.35e-16, "roundtrip_rel_err": 7.02e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 1, "n": 2048, "seconds": 0.0146278, "fwd_rel_err": 9.05e-16, "roundtrip_rel_err": 5.02e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 1, "n": 4096, "seconds": 0.0664889, "fwd_rel_err": 9.32e-16, "roundtrip_rel_err": 5.87e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 1, "n": 256, "seconds": 0.0003913, "fwd_rel_err": 6.56e-16, "roundtrip_rel_err": 6.2e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 1, "n": 512, "seconds": 0.000938, "fwd_rel_err": 6.76e-16, "roundtrip_rel_err": 7.65e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 1, "n": 1024, "seconds": 0.002665, "fwd_rel_err": 8.35e-16, "roundtrip_rel_err": 7.02e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 1, "n": 2048, "seconds": 0.0134634, "fwd_rel_err": 9.05e-16, "roundtrip_rel_err": 5.02e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 1, "n": 4096, "seconds": 0.066226, "fwd_rel_err": 9.32e-16, "roundtrip_rel_err": 5.87e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 1, "n": 256, "seconds": 0.0005993, "fwd_rel_err": 0, "roundtrip_rel_err": 4.28e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 1, "n": 512, "seconds": 0.0045209, "fwd_rel_err": 0, "roundtrip_rel_err": 9.64e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 1, "n": 1024, "seconds": 0.0158745, "fwd_rel_err": 0, "roundtrip_rel_err": 7.21e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 1, "n": 2048, "seconds": 0.0548736, "fwd_rel_err": 0, "roundtrip_rel_err": 4.98e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 1, "n": 4096, "seconds": 0.186884, "fwd_rel_err": 0, "roundtrip_rel_err": 8.46e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 1, "n": 256, "seconds": 0.0012132, "fwd_rel_err": 0, "roundtrip_rel_err": 4.28e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 1, "n": 512, "seconds": 0.0035867, "fwd_rel_err": 0, "roundtrip_rel_err": 9.64e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 1, "n": 1024, "seconds": 0.0121058, "fwd_rel_err": 0, "roundtrip_rel_err": 7.21e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 1, "n": 2048, "seconds": 0.0356262, "fwd_rel_err": 0, "roundtrip_rel_err": 4.98e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 1, "n": 4096, "seconds": 0.120415, "fwd_rel_err": 0, "roundtrip_rel_err": 8.46e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 1, "n": 256, "seconds": 0.002099, "fwd_rel_err": 0, "roundtrip_rel_err": 4.28e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 1, "n": 512, "seconds": 0.0045145, "fwd_rel_err": 0, "roundtrip_rel_err": 9.64e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 1, "n": 1024, "seconds": 0.015294, "fwd_rel_err": 0, "roundtrip_rel_err": 7.21e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 1, "n": 2048, "seconds": 0.0371078, "fwd_rel_err": 0, "roundtrip_rel_err": 4.98e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 1, "n": 4096, "seconds": 0.10649, "fwd_rel_err": 0, "roundtrip_rel_err": 8.46e-16, "inverse_scale": 1}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 256, "seconds": 0.0006365999579429626, "roundtrip_rel_err": 5.801788062464677e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 512, "seconds": 0.0025141998194158077, "roundtrip_rel_err": 9.81820517442617e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 1024, "seconds": 0.013739100191742182, "roundtrip_rel_err": 7.251096873745227e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 2048, "seconds": 0.07859000004827976, "roundtrip_rel_err": 6.85137868952122e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 4096, "seconds": 0.35119670000858605, "roundtrip_rel_err": 7.460865273910798e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 1, "n": 256, "seconds": 0.00017110002227127552, "roundtrip_rel_err": 5.801788062464677e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 1, "n": 512, "seconds": 0.0007480999920517206, "roundtrip_rel_err": 9.81820517442617e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 1, "n": 1024, "seconds": 0.002545200055465102, "roundtrip_rel_err": 7.251096873745227e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 1, "n": 2048, "seconds": 0.01900450000539422, "roundtrip_rel_err": 6.85137868952122e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 1, "n": 4096, "seconds": 0.0871665000449866, "roundtrip_rel_err": 7.460865273910798e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 1, "n": 256, "seconds": 0.0002202000468969345, "roundtrip_rel_err": 5.801788062464677e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 1, "n": 512, "seconds": 0.000694899819791317, "roundtrip_rel_err": 9.81820517442617e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 1, "n": 1024, "seconds": 0.0027932999655604362, "roundtrip_rel_err": 7.251096873745227e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 1, "n": 2048, "seconds": 0.019695299910381436, "roundtrip_rel_err": 6.85137868952122e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 1, "n": 4096, "seconds": 0.08182159997522831, "roundtrip_rel_err": 7.460865273910798e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 256, "seconds": 0.00017620017752051353, "roundtrip_rel_err": 4.87942818753804e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 512, "seconds": 0.0005405000410974026, "roundtrip_rel_err": 7.8133203997549625e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 1024, "seconds": 0.002309200121089816, "roundtrip_rel_err": 7.162433839658327e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 2048, "seconds": 0.009075900074094534, "roundtrip_rel_err": 7.513756487812842e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 4096, "seconds": 0.038680499885231256, "roundtrip_rel_err": 1.4767013905035359e-15}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 256, "seconds": 0.0003767001908272505, "roundtrip_rel_err": 4.87942818753804e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 512, "seconds": 0.0010673999786376953, "roundtrip_rel_err": 7.8133203997549625e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 1024, "seconds": 0.004169499967247248, "roundtrip_rel_err": 7.162433839658327e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 2048, "seconds": 0.017510100034996867, "roundtrip_rel_err": 7.513756487812842e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 1, "n": 4096, "seconds": 0.07181220012716949, "roundtrip_rel_err": 1.4767013905035359e-15}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 8, "n": 256, "seconds": 0.0060809, "fwd_rel_err": 7.16e-16, "roundtrip_rel_err": 5.16e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 8, "n": 512, "seconds": 0.037879, "fwd_rel_err": 7.4e-16, "roundtrip_rel_err": 8.17e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 8, "n": 1024, "seconds": 0.157543, "fwd_rel_err": 7.83e-16, "roundtrip_rel_err": 6.25e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 8, "n": 2048, "seconds": 0.666004, "fwd_rel_err": 8.91e-16, "roundtrip_rel_err": 5.34e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 8, "n": 256, "seconds": 0.0015286, "fwd_rel_err": 7.16e-16, "roundtrip_rel_err": 5.16e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 8, "n": 512, "seconds": 0.0066883, "fwd_rel_err": 7.4e-16, "roundtrip_rel_err": 8.17e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 8, "n": 1024, "seconds": 0.0326116, "fwd_rel_err": 7.83e-16, "roundtrip_rel_err": 6.25e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 8, "n": 2048, "seconds": 0.137494, "fwd_rel_err": 8.91e-16, "roundtrip_rel_err": 5.34e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 8, "n": 256, "seconds": 0.0013083, "fwd_rel_err": 7.16e-16, "roundtrip_rel_err": 5.16e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 8, "n": 512, "seconds": 0.005118, "fwd_rel_err": 7.4e-16, "roundtrip_rel_err": 8.17e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 8, "n": 1024, "seconds": 0.0288541, "fwd_rel_err": 7.83e-16, "roundtrip_rel_err": 6.25e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 8, "n": 2048, "seconds": 0.118723, "fwd_rel_err": 8.91e-16, "roundtrip_rel_err": 5.34e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 8, "n": 256, "seconds": 0.0013247, "fwd_rel_err": 7.16e-16, "roundtrip_rel_err": 5.16e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 8, "n": 512, "seconds": 0.0069767, "fwd_rel_err": 7.4e-16, "roundtrip_rel_err": 8.17e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 8, "n": 1024, "seconds": 0.0270131, "fwd_rel_err": 7.83e-16, "roundtrip_rel_err": 6.25e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 8, "n": 2048, "seconds": 0.115137, "fwd_rel_err": 8.91e-16, "roundtrip_rel_err": 5.34e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 8, "n": 256, "seconds": 0.004653, "fwd_rel_err": 0, "roundtrip_rel_err": 3.73e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 8, "n": 512, "seconds": 0.0261176, "fwd_rel_err": 0, "roundtrip_rel_err": 8.99e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 8, "n": 1024, "seconds": 0.101378, "fwd_rel_err": 0, "roundtrip_rel_err": 7.39e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 8, "n": 2048, "seconds": 0.428468, "fwd_rel_err": 0, "roundtrip_rel_err": 5.68e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 8, "n": 256, "seconds": 0.0101835, "fwd_rel_err": 0, "roundtrip_rel_err": 3.73e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 8, "n": 512, "seconds": 0.0119084, "fwd_rel_err": 0, "roundtrip_rel_err": 8.99e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 8, "n": 1024, "seconds": 0.0340852, "fwd_rel_err": 0, "roundtrip_rel_err": 7.39e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 8, "n": 2048, "seconds": 0.158623, "fwd_rel_err": 0, "roundtrip_rel_err": 5.68e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 8, "n": 256, "seconds": 0.0074332, "fwd_rel_err": 0, "roundtrip_rel_err": 3.73e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 8, "n": 512, "seconds": 0.0138734, "fwd_rel_err": 0, "roundtrip_rel_err": 8.99e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 8, "n": 1024, "seconds": 0.0361261, "fwd_rel_err": 0, "roundtrip_rel_err": 7.39e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 8, "n": 2048, "seconds": 0.161697, "fwd_rel_err": 0, "roundtrip_rel_err": 5.68e-16, "inverse_scale": 1}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 256, "seconds": 0.005335099995136261, "roundtrip_rel_err": 6.386567394810003e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 512, "seconds": 0.02530809980817139, "roundtrip_rel_err": 8.470242738220232e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 1024, "seconds": 0.11145470011979342, "roundtrip_rel_err": 7.31291130509015e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 2048, "seconds": 0.6604457998182625, "roundtrip_rel_err": 7.063023925325914e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 8, "n": 256, "seconds": 0.000782000133767724, "roundtrip_rel_err": 6.386567394810003e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 8, "n": 512, "seconds": 0.005667500197887421, "roundtrip_rel_err": 8.470242738220232e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 8, "n": 1024, "seconds": 0.03707000007852912, "roundtrip_rel_err": 7.31291130509015e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 8, "n": 2048, "seconds": 0.16206220001913607, "roundtrip_rel_err": 7.063023925325914e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 8, "n": 256, "seconds": 0.001553799957036972, "roundtrip_rel_err": 6.386567394810003e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 8, "n": 512, "seconds": 0.006327399984002113, "roundtrip_rel_err": 8.470242738220232e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 8, "n": 1024, "seconds": 0.036904399981722236, "roundtrip_rel_err": 7.31291130509015e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 8, "n": 2048, "seconds": 0.17975930008105934, "roundtrip_rel_err": 7.063023925325914e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 256, "seconds": 0.0008481999393552542, "roundtrip_rel_err": 5.756774054048483e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 512, "seconds": 0.0034539999905973673, "roundtrip_rel_err": 7.156911190735176e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 1024, "seconds": 0.017002299893647432, "roundtrip_rel_err": 7.483001746149314e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 2048, "seconds": 0.07111630006693304, "roundtrip_rel_err": 8.237912756550652e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 256, "seconds": 0.0018052998930215836, "roundtrip_rel_err": 5.756774054048483e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 512, "seconds": 0.007632700027897954, "roundtrip_rel_err": 7.156911190735176e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 1024, "seconds": 0.03373049991205335, "roundtrip_rel_err": 7.483001746149314e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 8, "n": 2048, "seconds": 0.1366139999590814, "roundtrip_rel_err": 8.237912756550652e-16}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 32, "n": 256, "seconds": 0.0285284, "fwd_rel_err": 6.34e-16, "roundtrip_rel_err": 6.08e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 32, "n": 512, "seconds": 0.135074, "fwd_rel_err": 6.98e-16, "roundtrip_rel_err": 8.8e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 1, "bands": 32, "n": 1024, "seconds": 0.599223, "fwd_rel_err": 7.67e-16, "roundtrip_rel_err": 7.44e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 32, "n": 256, "seconds": 0.0063822, "fwd_rel_err": 6.34e-16, "roundtrip_rel_err": 6.08e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 32, "n": 512, "seconds": 0.0304598, "fwd_rel_err": 6.98e-16, "roundtrip_rel_err": 8.8e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 8, "bands": 32, "n": 1024, "seconds": 0.133101, "fwd_rel_err": 7.67e-16, "roundtrip_rel_err": 7.44e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 32, "n": 256, "seconds": 0.0058178, "fwd_rel_err": 6.34e-16, "roundtrip_rel_err": 6.08e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 32, "n": 512, "seconds": 0.0278272, "fwd_rel_err": 6.98e-16, "roundtrip_rel_err": 8.8e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 12, "bands": 32, "n": 1024, "seconds": 0.115682, "fwd_rel_err": 7.67e-16, "roundtrip_rel_err": 7.44e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 32, "n": 256, "seconds": 0.0066088, "fwd_rel_err": 6.34e-16, "roundtrip_rel_err": 6.08e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 32, "n": 512, "seconds": 0.0289516, "fwd_rel_err": 6.98e-16, "roundtrip_rel_err": 8.8e-16, "inverse_scale": 1}
+{"lib": "fftfree", "build": "msvc", "precision": "c128", "threads": 16, "bands": 32, "n": 1024, "seconds": 0.111949, "fwd_rel_err": 7.67e-16, "roundtrip_rel_err": 7.44e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 32, "n": 256, "seconds": 0.0249957, "fwd_rel_err": 0, "roundtrip_rel_err": 4.04e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 32, "n": 512, "seconds": 0.109074, "fwd_rel_err": 0, "roundtrip_rel_err": 9.64e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 1, "bands": 32, "n": 1024, "seconds": 0.411797, "fwd_rel_err": 0, "roundtrip_rel_err": 7.43e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 32, "n": 256, "seconds": 0.0092295, "fwd_rel_err": 0, "roundtrip_rel_err": 4.04e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 32, "n": 512, "seconds": 0.0339667, "fwd_rel_err": 0, "roundtrip_rel_err": 9.64e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 8, "bands": 32, "n": 1024, "seconds": 0.140238, "fwd_rel_err": 0, "roundtrip_rel_err": 7.43e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 32, "n": 256, "seconds": 0.0120073, "fwd_rel_err": 0, "roundtrip_rel_err": 4.04e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 32, "n": 512, "seconds": 0.036473, "fwd_rel_err": 0, "roundtrip_rel_err": 9.64e-16, "inverse_scale": 1}
+{"lib": "pocketfft", "build": "clang", "precision": "c128", "threads": 24, "bands": 32, "n": 1024, "seconds": 0.143395, "fwd_rel_err": 0, "roundtrip_rel_err": 7.43e-16, "inverse_scale": 1}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 32, "n": 256, "seconds": 0.022729199845343828, "roundtrip_rel_err": 6.695962243247237e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 32, "n": 512, "seconds": 0.09976409981027246, "roundtrip_rel_err": 8.173608239224836e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 32, "n": 1024, "seconds": 0.47283390001393855, "roundtrip_rel_err": 7.795562687024713e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 32, "n": 256, "seconds": 0.004591099917888641, "roundtrip_rel_err": 6.695962243247237e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 32, "n": 512, "seconds": 0.030209099873900414, "roundtrip_rel_err": 8.173608239224836e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 8, "bands": 32, "n": 1024, "seconds": 0.1454320999328047, "roundtrip_rel_err": 7.795562687024713e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 32, "n": 256, "seconds": 0.004700600169599056, "roundtrip_rel_err": 6.695962243247237e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 32, "n": 512, "seconds": 0.030291999923065305, "roundtrip_rel_err": 8.173608239224836e-16}
+{"lib": "mkl", "build": "torch-2.5.1", "precision": "c128", "threads": 24, "bands": 32, "n": 1024, "seconds": 0.1420708999503404, "roundtrip_rel_err": 7.795562687024713e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 32, "n": 256, "seconds": 0.003046100027859211, "roundtrip_rel_err": 6.002693514476229e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 32, "n": 512, "seconds": 0.013431600062176585, "roundtrip_rel_err": 8.114024355094784e-16}
+{"lib": "cufft", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 32, "n": 1024, "seconds": 0.06510160001926124, "roundtrip_rel_err": 7.174708379175463e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 32, "n": 256, "seconds": 0.006824900163337588, "roundtrip_rel_err": 6.002693514476229e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 32, "n": 512, "seconds": 0.029035700019448996, "roundtrip_rel_err": 8.114024355094784e-16}
+{"lib": "cufft_copy", "build": "torch-2.5.1", "precision": "c128", "threads": 1, "bands": 32, "n": 1024, "seconds": 0.1304049000609666, "roundtrip_rel_err": 7.174708379175463e-16}

@@ -223,6 +223,12 @@ float fresnel_R(float cos_i, float cos_t, float n1, float n2) {
     return clamp(0.5 * (Rs + Rp), 0.0, 1.0);
 }
 
+/* The one standard at a refracting boundary (ray_tracer.cpp
+ * boundary_reflection_sign): the Fresnel law of the two media, power fresnel_R
+ * and the normal-incidence amplitude sign of (n1 - n2)/(n1 + n2); TIR reflects
+ * all of it. MatBuf slot 2 (an opaque surface's reflectance) does not apply. */
+float boundary_reflection_sign(float n1, float n2) { return n2 > n1 ? -1.0 : 1.0; }
+
 /* ── Material accessors ──────────────────────────────────────────────────── */
 float path_spectral_frequency_hz = 0.0;
 float path_spectral_pdf = 1.0;
@@ -961,11 +967,9 @@ void main() {
                     Rb = fresnel_R(cos_i, ctb, n1b, n2b);
                 }
                 if (b == 0) R0 = Rb;
-                float rs = sqrt(Rb);
-                float rr = (mat_id >= 0) ? mat_refl_re(mat_id, b) : 1.0;
-                float ri = (mat_id >= 0) ? mat_refl_im(mat_id, b) : 0.0;
-                ra_re[b] = rs * (amp_re[b]*rr - amp_im[b]*ri);
-                ra_im[b] = rs * (amp_re[b]*ri + amp_im[b]*rr);
+                float rs = sqrt(Rb) * boundary_reflection_sign(n1b, n2b);
+                ra_re[b] = rs * amp_re[b];
+                ra_im[b] = rs * amp_im[b];
             }
             for (int b = nb; b < MAX_BANDS; b++) { ra_re[b]=0.0; ra_im[b]=0.0; }
             {
@@ -1030,12 +1034,11 @@ void main() {
             bool  can_refract = snell_refract(in_dir, nrm, n1, n2, refracted);
 
             if (!can_refract) {
+                /* TIR: all of it (boundary_reflection_sign). */
                 float ca_re[MAX_BANDS], ca_im[MAX_BANDS];
                 for (int b = 0; b < nb; b++) {
-                    float rr = (mat_id >= 0) ? mat_refl_re(mat_id, b) : 1.0;
-                    float ri = (mat_id >= 0) ? mat_refl_im(mat_id, b) : 0.0;
-                    ca_re[b] = amp_re[b]*rr - amp_im[b]*ri;
-                    ca_im[b] = amp_re[b]*ri + amp_im[b]*rr;
+                    ca_re[b] = amp_re[b];
+                    ca_im[b] = amp_im[b];
                 }
                 for (int b = nb; b < MAX_BANDS; b++) { ca_re[b]=0.0; ca_im[b]=0.0; }
                 uint islot = atomicAdd(meta[0], 1u);
@@ -1061,11 +1064,10 @@ void main() {
                 if (u < R) {
                     cdir = rdir;
                     cmed = medium;
+                    float sgn = boundary_reflection_sign(n1, n2);
                     for (int b = 0; b < nb; b++) {
-                        float rr = (mat_id >= 0) ? mat_refl_re(mat_id, b) : 1.0;
-                        float ri = (mat_id >= 0) ? mat_refl_im(mat_id, b) : 0.0;
-                        ca_re[b] = amp_re[b]*rr - amp_im[b]*ri;
-                        ca_im[b] = amp_re[b]*ri + amp_im[b]*rr;
+                        ca_re[b] = sgn * amp_re[b];
+                        ca_im[b] = sgn * amp_im[b];
                     }
                 } else {
                     cdir = refracted;

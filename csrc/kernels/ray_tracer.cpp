@@ -4208,6 +4208,19 @@ static double fresnel_R(
     return 0.5 * (rs * rs + rp * rp);
 }
 
+/* The one standard at a refracting boundary (2026-12-04, owner's call): its
+ * reflection is the Fresnel law of the two media, power fresnel_R and the
+ * normal-incidence amplitude sign of (n1 - n2)/(n1 + n2) -- pi on an external
+ * reflection, 0 on an internal one (s-polarised sign at every angle below
+ * TIR). TIR reflects all of it at phase 0. MatBuf slot 2 is the reflectance of
+ * a surface light does not enter, and does not apply here: the library's
+ * glasses carry their Fresnel R there, which counted Fresnel twice. Studio's
+ * studio_smooth_dielectric and T5's glass_transmittance_band read the same
+ * law. */
+static inline double boundary_reflection_sign(double n1, double n2) {
+    return n2 > n1 ? -1.0 : 1.0;
+}
+
 
 /* Returns false when no intersection. */
 static bool ray_sphere_intersect(
@@ -4607,19 +4620,21 @@ static void trace_rays_multiscale(
                         bool can_refract = snell_refract(cur_dir, hit_n_transport, n1, n2, refracted);
 
                         if (!can_refract) {
-                            /* TIR: perfect specular reflection, apply surface refl. */
+                            /* TIR: perfect specular reflection, all of it
+                             * (boundary_reflection_sign). */
                             cur_dir = (cur_dir - 2.0 * cur_dir.dot(hit_n_transport) * hit_n_transport).normalized();
                             for (int b = 0; b < n_bands; ++b)
-                                amp[b] = amp_surf[b] * mat_cache_refl(st.mat_cache, tri.mat_idx, b);
+                                amp[b] = amp_surf[b];
                         } else {
                             double sin2_t = (n1/n2) * (n1/n2) * (1.0 - cos_i * cos_i);
                             double cos_t  = std::sqrt(std::max(0.0, 1.0 - sin2_t));
                             double R      = fresnel_R(cos_i, cos_t, n1, n2);
                             if (U(rng) < R) {
-                                /* Probabilistic reflection (Russian roulette, unbiased). */
+                                /* Probabilistic reflection (Russian roulette, unbiased):
+                                 * the Fresnel law of the pair, no slot 2. */
                                 cur_dir = (cur_dir - 2.0 * cur_dir.dot(hit_n_transport) * hit_n_transport).normalized();
                                 for (int b = 0; b < n_bands; ++b)
-                                    amp[b] = amp_surf[b] * mat_cache_refl(st.mat_cache, tri.mat_idx, b);
+                                    amp[b] = amp_surf[b] * boundary_reflection_sign(n1, n2);
                             } else {
                                 /* Transmission: exact Snell direction, no refl scaling.
                                  * MC probability (1-R) handles energy balance. */
@@ -6085,18 +6100,23 @@ static bool apply_surface(
             double cos_i   = std::max(0.0, -dir.dot(hit_n_transport));
             V3d refracted;
             bool ok        = snell_refract(dir, hit_n_transport, n1, n2, refracted);
+            /* The Fresnel law of the pair (boundary_reflection_sign): TIR
+             * reflects all of it, transmission keeps the amplitude (the
+             * probability 1 - R carries it), slot 2 does not apply. */
             if (!ok) {
                 dir = (dir - 2.0 * dir.dot(hit_n_transport) * hit_n_transport).normalized();
             } else {
                 double s2t = (n1/n2)*(n1/n2)*(1.0 - cos_i*cos_i);
                 double ct  = std::sqrt(std::max(0.0, 1.0 - s2t));
                 double R   = fresnel_R(cos_i, ct, n1, n2);
-                dir = (U(rng) < R)
-                    ? (dir - 2.0 * dir.dot(hit_n_transport) * hit_n_transport).normalized()
-                    : refracted;
+                if (U(rng) < R) {
+                    dir = (dir - 2.0 * dir.dot(hit_n_transport) * hit_n_transport).normalized();
+                    for (int b = 0; b < st.n_bands; ++b)
+                        amp[b] *= boundary_reflection_sign(n1, n2);
+                } else {
+                    dir = refracted;
+                }
             }
-            for (int b = 0; b < st.n_bands; ++b)
-                amp[b] *= mat_cache_refl(st.mat_cache, tri.mat_idx, b);
         } else {
             for (int b = 0; b < st.n_bands; ++b)
                 amp[b] *= mat_cache_refl(st.mat_cache, tri.mat_idx, b);
@@ -7223,19 +7243,17 @@ static BounceStepResult ray_bounce_step_bdpt(
         V3d refracted;
         const bool can_refract = snell_refract(dir, hit_n, n1, n2, refracted);
         if (!can_refract) {
-            /* TIR — reflect */
+            /* TIR — reflect all of it (boundary_reflection_sign) */
             dir = (dir - 2.0 * dir.dot(hit_n) * hit_n).normalized();
-            for (int b = 0; b < n_bands; ++b)
-                amp[b] *= mat_cache_refl(st.mat_cache, tri.mat_idx, b);
         } else {
             const double sin2_t = (n1 / n2) * (n1 / n2) * (1.0 - cos_i * cos_i);
             const double cos_t = std::sqrt(std::max(0.0, 1.0 - sin2_t));
             const double R = fresnel_R(cos_i, cos_t, n1, n2);
             if (U(rng) < R) {
-                /* Reflect (Fresnel) */
+                /* Reflect: the Fresnel law of the pair, no slot 2 */
                 dir = (dir - 2.0 * dir.dot(hit_n) * hit_n).normalized();
                 for (int b = 0; b < n_bands; ++b)
-                    amp[b] *= mat_cache_refl(st.mat_cache, tri.mat_idx, b);
+                    amp[b] *= boundary_reflection_sign(n1, n2);
             } else {
                 /* Refract through — no amplitude rescale; probability already encodes it */
                 dir = refracted;
@@ -18555,7 +18573,7 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                             Rb = fresnel_R(cos_i, ctb, n1b, n2b);
                         }
                         if (b == 0) R0 = Rb;
-                        ra[b] *= std::sqrt(Rb) * mat_refl_for_ray(st, tri.mat_idx, b, hr.ray);
+                        ra[b] *= std::sqrt(Rb) * boundary_reflection_sign(n1b, n2b);
                     }
                     emit_scatter(reflect_dir, ra, BDPT_DOMAIN_SOLID_ANGLE,
                                  static_cast<float>(R0), static_cast<float>(R0),
@@ -18586,10 +18604,8 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                     enqueue_child(make_child(refracted_b, ta, new_med));
                 }
             } else if (!can_refract) {
-                /* TIR (band 0): pure reflection (delta lobe). */
+                /* TIR (band 0): pure reflection (delta lobe), all of it. */
                 VXcd ra = amp;
-                for (int b = 0; b < nb; ++b)
-                    ra[b] *= mat_refl_for_ray(st, tri.mat_idx, b, hr.ray);
                 emit_scatter(reflect_dir, ra, BDPT_DOMAIN_SOLID_ANGLE, 1.0f, 1.0f,
                              BDPT_PDF_FLAG_DELTA_SPECULAR);
                 enqueue_child(make_child(reflect_dir, ra));
@@ -18602,9 +18618,7 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                 const double R      = fresnel_R(cos_i, cos_t, n1, n2);
                 const double R_rev  = fresnel_R(cos_t, cos_i, n2, n1);
                 if (U01(rng) < R) {
-                    VXcd ra = amp;
-                    for (int b = 0; b < nb; ++b)
-                        ra[b] *= mat_refl_for_ray(st, tri.mat_idx, b, hr.ray);
+                    VXcd ra = amp * boundary_reflection_sign(n1, n2);
                     emit_scatter(reflect_dir, ra, BDPT_DOMAIN_SOLID_ANGLE,
                                  static_cast<float>(R), static_cast<float>(R),
                                  BDPT_PDF_FLAG_DELTA_SPECULAR);

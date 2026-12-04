@@ -3,7 +3,7 @@ import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
 src, out = sys.argv[1], sys.argv[2]
 rows = [json.loads(l) for l in open(src, encoding="utf-8") if l.startswith("{")]
 single = [json.loads(l) for l in open(src.replace("matrix.jsonl", "single.jsonl"), encoding="utf-8") if l.startswith("{")]
-new_ff = [json.loads(l) for l in open(src.replace("matrix.jsonl", "fftfree_v3.jsonl"), encoding="utf-8") if l.startswith("{")]
+new_ff = [json.loads(l) for l in open(src.replace("matrix.jsonl", "fftfree_v4.jsonl"), encoding="utf-8") if l.startswith("{")]
 rows += [r for r in new_ff if r["threads"] > 1]; single += [r for r in new_ff if r["threads"] == 1]
 best1 = {}
 for r in single:
@@ -20,7 +20,7 @@ INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
 plt.rcParams.update({"font.size": 10, "text.color": INK, "axes.labelcolor": INK2, "xtick.color": INK2, "ytick.color": INK2, "axes.edgecolor": GRID})
 fig = plt.figure(figsize=(14, 10.4), facecolor="white")
 fig.text(0.04, 0.965, "FFT core: forward 2D C2C + inverse 2D C2C, complex64, Ryzen 9 7900X (CPU) and RTX 3060 (GPU)", fontsize=15, weight="bold")
-fig.text(0.04, 0.94, "Each library at its fastest correct build and thread count per cell (fftfree MSVC, 8/16 threads; pocketfft MSVC/clang x 8/24; MKL 8/24). Best of 5. Lower is faster.",
+fig.text(0.04, 0.94, "Each library at its fastest correct build and thread count per cell (fftfree MSVC, 8/12/16 threads; pocketfft MSVC/clang x 8/24; MKL 8/24). Best of 5. Lower is faster.",
          fontsize=9.5, color=INK2)
 bandsets = [1, 8, 32]; axes = []
 for i, b in enumerate(bandsets):

@@ -63,6 +63,16 @@ against pocketfft C++ and MKL; the method and data are in `bench/README.md`.
   pocketfft's time in every cell but one (a single 256^2 band, 1.10x), and
   0.97x MKL's at 4096^2. fftfree's own tests, `restore_test` and
   `threads_trace_test` pass.
+- **Small-plane threading:**
+  - `AxisLayout` has an optional block level (`batch_block`, `block_stride`),
+    so the axis-1 pass over every plane is one layout and one dispatch.
+    Blocked layouts are for the Stockham kernel only.
+  - A worker claims up to `EIGFFT_STOCKHAM_GROUPS_PER_CLAIM` (8) adjacent lane
+    groups at a time, so adjacent rows stay on one core.
+  - The pool builds each job's callable, dropout wrapper and SEH context once
+    per worker, not once per chunk.
+  - Threaded result: 0.40-0.84x pocketfft's time in every cell, and 0.67-0.78x
+    MKL's in every cell from 1024^2 up (`bench/results/fftfree_v4.jsonl`).
 
 The useful T4-facing capabilities are:
 

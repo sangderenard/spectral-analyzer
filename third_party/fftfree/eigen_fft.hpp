@@ -88,6 +88,10 @@
 #ifndef EIGFFT_FUSE_LOAD_FALLBACK_BYTES
 #define EIGFFT_FUSE_LOAD_FALLBACK_BYTES (16ull << 20)
 #endif
+// Most adjacent Stockham lane groups one worker claims at a time.
+#ifndef EIGFFT_STOCKHAM_GROUPS_PER_CLAIM
+#define EIGFFT_STOCKHAM_GROUPS_PER_CLAIM 8
+#endif
 #ifndef EIGFFT_GATHER_AHEAD
 #define EIGFFT_GATHER_AHEAD 16
 #endif
@@ -1176,6 +1180,18 @@ class WorkerPool {
   }
 
   void drain_chunks(int worker_id) {
+    // Built once per worker per job, not per chunk: the job's callable (it
+    // cannot be cleared while this worker drains it, `pending` counts this
+    // worker), its dropout wrapper and the SEH invoke context. Per chunk these
+    // cost a lock-pool shared_ptr load, a shared refcount and two heap
+    // allocations, which at small transforms (about 2 us per chunk at 256^2)
+    // serialized the workers.
+    std::shared_ptr<Job::FnType> drain_fn;
+    std::function<void(size_t,size_t,int)> invoking_fn;
+#if defined(_WIN32) && defined(_MSC_VER)
+    std::unique_ptr<std::function<void(size_t,size_t,int)>> seh_fn;
+    std::unique_ptr<SEHInvokeCtx> seh_ctx;
+#endif
     for (;;) {
       const size_t index = job_.next.fetch_add(1, std::memory_order_acq_rel);
       if (index >= job_.chunk_count) break;
@@ -1191,7 +1207,8 @@ class WorkerPool {
 #endif
       // Make an atomic copy of the callable so it cannot be cleared out from
       // under us while we execute it. If the job has been cleared, bail.
-  auto fn = std::atomic_load(&job_.fn);
+  if (!drain_fn) drain_fn = std::atomic_load(&job_.fn);
+  const std::shared_ptr<Job::FnType>& fn = drain_fn;
   if (!fn) {
 #if EIGFFT_TRACE_THREADS
   {
@@ -1218,8 +1235,7 @@ class WorkerPool {
   // per-worker failure deterministically via runtime setter without touching
   // production code paths. The wrapper captures the shared callable so it
   // remains valid across the SEH trampoline and worker retry loops.
-  std::function<void(size_t,size_t,int)> invoking_fn = nullptr;
-  {
+  if (!invoking_fn) {
     // Capture the loaded shared_ptr locally to keep it alive.
     auto captured_fn = fn;
     // Capture 'this' so the dropout injection can know whether the pool
@@ -1298,10 +1314,13 @@ class WorkerPool {
   // Use the invoking_fn wrapper so debug-dropout injection takes effect
   // Call capture hook just before invoking work for this chunk
   try { if (job_.ops.capture_chunk) job_.ops.capture_chunk(job_.job_ctx, index, worker_id); } catch (...) {}
-  SEHInvokeCtx* ctx = new SEHInvokeCtx{ new std::function<void(size_t,size_t,int)>(invoking_fn), start, end, worker_id };
-  int ex = fftfree::fftfree_run_with_seh(&eigfft_seh_trampoline, static_cast<void*>(ctx));
-    delete ctx->heap_fn;
-    delete ctx;
+  if (!seh_ctx) {
+    seh_fn.reset(new std::function<void(size_t,size_t,int)>(invoking_fn));
+    seh_ctx.reset(new SEHInvokeCtx{ seh_fn.get(), start, end, worker_id });
+  }
+  seh_ctx->start = start;
+  seh_ctx->end = end;
+  int ex = fftfree::fftfree_run_with_seh(&eigfft_seh_trampoline, static_cast<void*>(seh_ctx.get()));
     if (ex) {
       std::ostringstream _oss;
       _oss << "[pool] worker " << worker_id << " job crashed at idx=" << index
@@ -1598,15 +1617,25 @@ struct AxisLayout {
   Eigen::Index batch_size = 0;
   Eigen::Index axis_stride = 1;
   Eigen::Index batch_stride = 0;
+  // Optional block level: with batch_block > 0, batch b lies at
+  // (b / batch_block) * block_stride + (b % batch_block) * batch_stride, so one
+  // layout (and one dispatch) can span several planes. Stockham kernel only.
+  Eigen::Index batch_block = 0;
+  Eigen::Index block_stride = 0;
   const MetadataRequest<T>* metadata_requests = nullptr;
   int metadata_request_count = 0;
 
+  Eigen::Index batch_offset(Eigen::Index batch) const {
+    if (batch_block <= 0) return batch * batch_stride;
+    return (batch / batch_block) * block_stride + (batch % batch_block) * batch_stride;
+  }
+
   Complex* column_ptr(Eigen::Index batch) const {
-    return base + batch * batch_stride;
+    return base + batch_offset(batch);
   }
 
   Complex* element_ptr(Eigen::Index axis_idx, Eigen::Index batch) const {
-    return base + axis_idx * axis_stride + batch * batch_stride;
+    return base + axis_idx * axis_stride + batch_offset(batch);
   }
 
   bool valid() const {
@@ -2615,6 +2644,8 @@ inline void validate_fft_axis(const Plan<T>& P, const AxisLayout<T>& layout) {
     throw std::invalid_argument("AxisLayout must reference valid data.");
   if (layout.axis_size != P.N)
     throw std::invalid_argument("AxisLayout axis_size must match Plan::N.");
+  if (layout.batch_block > 0 && P.kernel().kind != KernelKind::Stockham)
+    throw std::invalid_argument("AxisLayout batch_block (planes in one layout) needs the Stockham kernel.");
 }
 
 // In-place pre/post transform hooks (hot path, no allocations)
@@ -2630,7 +2661,7 @@ inline void apply_pre_transform(const Plan<T>& P, const AxisLayout<T>& layout) {
   if (mode == Plan<T>::TransformMode::R2C) {
     // Ensure input imaginary parts are zero; not strictly required but stabilizes results
     for (int col = 0; col < B; ++col) {
-      Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+      Complex* base = layout.column_ptr(Eigen::Index(col));
       for (int i = 0; i < N; ++i) {
         Complex& v = base[Eigen::Index(i) * axis_stride];
         if (v.imag() != T(0)) v.imag(T(0));
@@ -2643,7 +2674,7 @@ inline void apply_pre_transform(const Plan<T>& P, const AxisLayout<T>& layout) {
     // If half-spectrum packing is enabled, expand bins 0..N/2 into full Hermitian spectrum
     if (P.half_spectrum) {
       for (int col = 0; col < B; ++col) {
-        Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+        Complex* base = layout.column_ptr(Eigen::Index(col));
         // If stored as polar, convert back to complex
         if (P.store_polar) {
           for (int k = 0; k <= N/2; ++k) {
@@ -2681,7 +2712,7 @@ inline void apply_post_transform(const Plan<T>& P, const AxisLayout<T>& layout) 
   if (mode == Plan<T>::TransformMode::R2C && P.half_spectrum) {
     // Ensure DC and Nyquist are real and zero the redundant half to make packing explicit
     for (int col = 0; col < B; ++col) {
-      Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+      Complex* base = layout.column_ptr(Eigen::Index(col));
       base[0].imag(T(0));
       base[Eigen::Index(N/2) * axis_stride].imag(T(0));
       for (int k = N/2 + 1; k < N; ++k) {
@@ -2693,7 +2724,7 @@ inline void apply_post_transform(const Plan<T>& P, const AxisLayout<T>& layout) 
   // Polar transform requested: overwrite as (mag, phase)
   if (P.store_polar) {
     for (int col = 0; col < B; ++col) {
-      Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+      Complex* base = layout.column_ptr(Eigen::Index(col));
       const int upper = (mode == Plan<T>::TransformMode::R2C && P.half_spectrum) ? (N/2 + 1) : N;
       for (int i = 0; i < upper; ++i) {
         Complex& v = base[Eigen::Index(i) * axis_stride];
@@ -2708,7 +2739,7 @@ inline void apply_post_transform(const Plan<T>& P, const AxisLayout<T>& layout) 
   // Magnitude-only reduction
   if (P.reduce_magnitude) {
     for (int col = 0; col < B; ++col) {
-      Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+      Complex* base = layout.column_ptr(Eigen::Index(col));
       const int upper = (mode == Plan<T>::TransformMode::R2C && P.half_spectrum) ? (N/2 + 1) : N;
       for (int i = 0; i < upper; ++i) {
         Complex& v = base[Eigen::Index(i) * axis_stride];
@@ -2723,7 +2754,7 @@ inline void apply_post_transform(const Plan<T>& P, const AxisLayout<T>& layout) 
   if (mode == Plan<T>::TransformMode::C2R) {
     // Ensure small imaginary drift is cleared
     for (int col = 0; col < B; ++col) {
-      Complex* base = layout.base + Eigen::Index(col) * batch_stride;
+      Complex* base = layout.column_ptr(Eigen::Index(col));
       for (int i = 0; i < N; ++i) {
         Complex& v = base[Eigen::Index(i) * axis_stride];
         if (v.imag() != T(0)) v.imag(T(0));
@@ -2754,7 +2785,7 @@ inline void trace_layout_info(const char* alg,
   }
   for (int bi = 0; bi < std::min(3, B); ++bi) {
     std::ostringstream _oss2;
-    const void* ptr = static_cast<const void*>(layout.base + static_cast<std::size_t>(bi) * (std::size_t)batch_stride);
+    const void* ptr = static_cast<const void*>(layout.column_ptr(Eigen::Index(bi)));
     _oss2 << "[" << alg << "] base[" << bi << "]=" << ptr;
     TraceLogger::instance().log(_oss2.str());
   }
@@ -3394,17 +3425,17 @@ inline void fft_inplace_2d_planes(std::complex<T>* base,
   // Stockham gathers its lanes through any axis stride: along a row of a
   // ColMajor plane the axis stride is `rows` and consecutive rows are the
   // lanes, so each point's lanes are one contiguous run. No transpose, no
-  // scratch plane.
-  const Eigen::Index plane = rows * cols;
-  for (Eigen::Index p = 0; p < planes; ++p) {
-    AxisLayout<T> axis1_layout;
-    axis1_layout.base = base + p * plane;
-    axis1_layout.axis_size = cols;
-    axis1_layout.batch_size = rows;
-    axis1_layout.axis_stride = rows;
-    axis1_layout.batch_stride = 1;
-    fft_apply_axis(axis1_plan, axis1_layout);
-  }
+  // scratch plane. Every plane's rows are one blocked layout (block = plane):
+  // one dispatch across all planes and lane groups.
+  AxisLayout<T> axis1_layout;
+  axis1_layout.base = base;
+  axis1_layout.axis_size = cols;
+  axis1_layout.batch_size = rows * planes;
+  axis1_layout.axis_stride = rows;
+  axis1_layout.batch_stride = 1;
+  axis1_layout.batch_block = rows;
+  axis1_layout.block_stride = rows * cols;
+  fft_apply_axis(axis1_plan, axis1_layout);
 }
 
 namespace detail {
@@ -3656,8 +3687,7 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
         << " lane_stride=" << lane_stride << "\n";
 #endif
     const ptrdiff_t max_offset = (layout_capture.batch_size > 0 && layout_capture.axis_size > 0)
-                                     ? (ptrdiff_t(layout_capture.batch_size - 1) *
-                                            ptrdiff_t(layout_capture.batch_stride) +
+                                     ? (ptrdiff_t(layout_capture.batch_offset(layout_capture.batch_size - 1)) +
                                         ptrdiff_t(layout_capture.axis_size - 1) *
                                             ptrdiff_t(layout_capture.axis_stride))
                                      : 0;
@@ -3666,7 +3696,7 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
     // store loops below carry no per-element bounds test.
     const ptrdiff_t axis_span = ptrdiff_t(N - 1) * ptrdiff_t(layout_capture.axis_stride);
     for (int lane = 0; lane < width; ++lane) {
-      const ptrdiff_t base_idx = ptrdiff_t(start + lane) * ptrdiff_t(layout_capture.batch_stride);
+      const ptrdiff_t base_idx = ptrdiff_t(layout_capture.batch_offset(Eigen::Index(start + lane)));
       lane_bases[static_cast<size_t>(lane)] = base_idx;
       if (base_idx < 0 || base_idx > max_offset || base_idx + axis_span < 0 ||
           base_idx + axis_span > max_offset) {
@@ -3697,15 +3727,17 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
     timing_internal::ScopedTimer __t_pre_load(timing_internal::Bin::PreButterfly);
 #endif
     // Fused copies (radix-4 path): when the worker's lanes are one contiguous
-    // run of the layout (batch_stride == 1, e.g. the axis-1 pass of a ColMajor
+    // run of the layout (e.g. the axis-1 pass of a ColMajor
     // plane), the last butterfly pass of the forward transform writes the
     // layout directly (no store sweep; the inverse keeps its store loop, which
     // applies 1/N), and the first pass reads it directly (no load sweep) when
     // the pass spans at most fuse_load_max_bytes(). Past that the data is
     // in DRAM and the load loop's one sequential stream beats the first
     // pass's four page-crossing streams.
-    const bool lanes_contiguous = radix4 && stages >= 3 && layout_capture.batch_stride == 1 &&
-                                  layout_capture.axis_stride > 0;
+    bool lanes_contiguous = radix4 && stages >= 3 && layout_capture.axis_stride > 0;
+    for (int lane = 1; lanes_contiguous && lane < safe_width; ++lane) {
+      lanes_contiguous = lane_bases[static_cast<size_t>(lane)] == lane_bases[0] + lane;
+    }
     const bool fuse_store = lanes_contiguous && !P.inverse;
     const bool fuse_load =
         lanes_contiguous &&
@@ -3991,7 +4023,26 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
   };
 
   // Use the plan dispatcher to optionally parallelize across frames; default runs inline.
-  P.dispatcher()->parallel_for(static_cast<size_t>(B), static_cast<size_t>(lane_cols), process_chunk);
+  // A worker claims up to EIGFFT_STOCKHAM_GROUPS_PER_CLAIM adjacent lane groups
+  // at a time (keeping at least 4 claims per worker), so neighbouring lane
+  // groups (adjacent cache lines when the lanes are consecutive rows) stay on
+  // one core instead of alternating between cores.
+  const size_t lane_groups = (static_cast<size_t>(B) + static_cast<size_t>(lane_cols) - 1) /
+                             static_cast<size_t>(lane_cols);
+  const size_t per_claim = std::min<size_t>(
+      EIGFFT_STOCKHAM_GROUPS_PER_CLAIM,
+      std::max<size_t>(1, lane_groups / (4 * static_cast<size_t>(workspace_threads))));
+  if (per_claim <= 1) {
+    P.dispatcher()->parallel_for(static_cast<size_t>(B), static_cast<size_t>(lane_cols), process_chunk);
+  } else {
+    P.dispatcher()->parallel_for(
+        static_cast<size_t>(B), per_claim * static_cast<size_t>(lane_cols),
+        [&](size_t start, size_t end, int worker_id) {
+          for (size_t c = start; c < end; c += static_cast<size_t>(lane_cols)) {
+            process_chunk(c, std::min(end, c + static_cast<size_t>(lane_cols)), worker_id);
+          }
+        });
+  }
 
 #if EIGFFT_TRACE_STOCKHAM
   TraceLogger::instance().log(std::string("[stockham] dispatch=") + std::to_string(dispatch_id) + std::string(" parallel_for complete"));

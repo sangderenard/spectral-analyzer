@@ -544,10 +544,14 @@ def invariants(n=256, dx=0.5e-6):
 
 
 def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-6, rays_per_patch=200, strip=4e-6,
-                 seed=1, rotation_deg=0.0):
+                 seed=1, rotation_deg=0.0, exit_rays_per_contribution=8.0):
     """The handoff, rays in -> waves through -> rays out, on an iris painted only along its
-    blade edges (``iris_edge_wave_regions``).  Collimated rays cross each edge patch; the native
-    W2 exit returns each as its geometric continuation or an edge-diffracted ray.  A straight
+    blade edges (``iris_edge_wave_regions``).  Collimated rays from one laser mode (one declared
+    coherence identity) cross each edge patch; each patch receives them coherently
+    (``WaveReceptionContract``, coherence classes): the rays through a patch are one field, solved
+    once, and leave as the geometric continuations of the rays that entered the opening plus rays
+    drawn from the edge-diffracted field's angular spectrum (``exit_rays_per_contribution`` per
+    arriving ray for the diffracted share of the exit power).  A straight
     edge diffracts perpendicular to itself, so the exit directions (the far field) carry a spike
     along each edge normal, both senses: N spikes for an even blade count, 2N for an odd one;
     geometric optics alone gives none.  The collimated beam lights a strip +-``strip`` across each
@@ -557,7 +561,11 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
     rays through one patch share one wave solve).
     The pitch carries angles to asin(lambda / 2 dx) = %.0f deg; the spikes are read within 150 mrad."""
     import time
-    from camera_software.optical_transport_graph import iris_edge_wave_regions
+    from camera_software.optical_transport_graph import (
+        WaveReceptionContract, WaveReceptionPolicy, iris_edge_wave_regions)
+    from camera_software.complex_optical_operators import (
+        ComplexOperatorStateBlock, ComplexOpticalOperator, ComplexSourceMode, TransverseBasis,
+        install_source_mode_block)
     from camera_software.physical_aperture import LivePhysicalAperture
     import _spectral_kernels as kernels
     from ray_tracer_bridge import per_tri_spectral_to_mat_buf
@@ -574,7 +582,10 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
                                          rotation_rad=math.radians(rotation_deg))
         regions = iris_edge_wave_regions(iris.key, iris, (0.0, 0.0, 0.0), axis, patch_radius_m=patch,
                                          longitudinal_step_m=1e-6, longitudinal_steps=4)
-        payload = np.ascontiguousarray(iris.wave_payload(axis, center_m=(0.0, 0.0, 0.0)))
+        reception = WaveReceptionContract(policy=WaveReceptionPolicy.COHERENCE_CLASSES,
+                                          exit_rays_per_contribution=exit_rays_per_contribution)
+        payload = np.ascontiguousarray([*iris.wave_payload(axis, center_m=(0.0, 0.0, 0.0)),
+                                        *reception.trailer()], np.float64)
         for _key, region in regions:
             tr.add_scale_context(pos=np.asarray(region["center_m"]), radius=region["radius_m"], scale_type=1,
                                  dt_m=region["longitudinal_step_m"], n_substeps=region["longitudinal_steps"],
@@ -595,13 +606,26 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
             local = lc + across * nrm + along * t
             origins.append(local[:, :1] * ex + local[:, 1:] * ey + np.array((0.0, 0.0, -3e-5)))
         origins = np.vstack(origins)
+        # One laser mode: every ray's tag bound to one Jones mode and coherence identity.
+        tags = np.arange(1, len(origins) + 1, dtype=np.uint64)
+        modes = ComplexOperatorStateBlock()
+        modes.add_basis(TransverseBasis.from_direction(axis))
+        modes.add_operator(ComplexOpticalOperator())
+        modes.add_source_mode(ComplexSourceMode(jones=np.asarray([1.0, 0.0]), power_weight=1.0,
+                                                coherence_id=1, basis_id=0))
+        install_source_mode_block(tr, tags, modes, mode_indices=np.zeros(len(tags), np.uint32))
         t0 = time.time()
         for start in range(0, len(origins), 2000):
             o = origins[start:start + 2000]
             tr.submit_rays(o, np.tile([0.0, 0.0, 1.0], (len(o), 1)), np.ones((len(o), 1), np.complex128),
-                           max_bounces=3, min_amplitude=1e-14)
+                           tags=tags[start:start + 2000], max_bounces=3, min_amplitude=1e-14)
             while tr.in_flight_count():
                 time.sleep(.005)
+        reception_ledger = {}
+        for stats in tr.wave_arena_stats():
+            for key, value in stats["reception"].items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    reception_ledger[key] = reception_ledger.get(key, 0) + value
         floats = np.asarray(tr.drain_wave_exit_states(10 ** 7)).reshape(-1, 160).view(np.float32).reshape(-1, 40)
         d = floats[:, 12:15].astype(np.float64)
         # Each exit's patch: the region centre nearest its exit position (patches are 2 radii apart).
@@ -657,6 +681,7 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
             "rays_in": int(len(origins)), "exit_records": int(len(floats)), "exit_power": float(power.sum()),
             "exit_power_per_ray": float(power.sum() / max(len(origins), 1)), "diffracted_power": float(w.sum()),
             "rotation_deg": float(rotation_deg), "dx_m": float(dx),
+            "exit_rays_per_contribution": float(exit_rays_per_contribution), "reception": reception_ledger,
             "normals_deg": [float(e) for e in normals], "spike_offsets_deg": [float(o) for o in offsets],
             "spike_offset_se_deg": [float(v) for v in ses],
             "spike_peak_offsets_deg": [float(v) for v in peak_offsets],

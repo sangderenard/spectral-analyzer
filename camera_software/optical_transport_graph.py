@@ -146,6 +146,58 @@ class WaveBoundaryContract:
                 raise ValueError("a material wall needs a thickness")
 
 
+class WaveReceptionPolicy(str, Enum):
+    """How a T4 window receives arriving rays (WaveArena::reception_policy)."""
+
+    PER_RAY = "per-ray"
+    COHERENCE_CLASSES = "coherence-classes"
+
+
+NATIVE_WAVE_RECEPTION_POLICY: dict[WaveReceptionPolicy, int] = {
+    WaveReceptionPolicy.PER_RAY: 0,
+    WaveReceptionPolicy.COHERENCE_CLASSES: 1,
+}
+WAVE_RECEPTION_TRAILER_MAGIC = 1_380_143_188.0  # 0x52435054, "RCPT"
+
+
+@dataclass(frozen=True)
+class WaveReceptionContract:
+    """The terms on which a T4 window receives rays (2026-12-04).
+
+    ``per-ray``: one march and one representative exit per arriving ray.
+    ``coherence-classes``: every ray whose source declares a coherence identity
+    (a complex source-mode binding) is held until the epoch closes -- the
+    pipeline's quiescent frontier, or ``capacity`` held rays.  Rays of one class
+    (coherence id, direction, spectral identity, BDPT family) are summed as one
+    field from their samples and solved once; the class leaves as rays drawn
+    from its field, ``exit_rays_per_contribution`` per held ray for the share of
+    exit power that is not geometric, at most ``max_exit_rays``.  Rays with no
+    declared coherence identity are one-ray classes and keep the per-ray path.
+    """
+
+    policy: WaveReceptionPolicy = WaveReceptionPolicy.PER_RAY
+    exit_rays_per_contribution: float = 1.0
+    max_exit_rays: int = 4096
+    capacity: int = 4096
+
+    def validate(self) -> None:
+        WaveReceptionPolicy(self.policy)
+        if not (math.isfinite(self.exit_rays_per_contribution)
+                and self.exit_rays_per_contribution > 0.0):
+            raise ValueError("reception exit_rays_per_contribution must be positive")
+        if int(self.max_exit_rays) < 1 or int(self.capacity) < 1:
+            raise ValueError("reception max_exit_rays and capacity must be >= 1")
+
+    def trailer(self) -> tuple[float, ...]:
+        """The arena payload's RCPT trailer (ray_tracer.cpp wave_reception_trailer)."""
+        self.validate()
+        return (
+            float(NATIVE_WAVE_RECEPTION_POLICY[WaveReceptionPolicy(self.policy)]),
+            float(self.exit_rays_per_contribution), float(self.max_exit_rays),
+            float(self.capacity), 6.0, WAVE_RECEPTION_TRAILER_MAGIC,
+        )
+
+
 @dataclass(frozen=True)
 class OpticalNodeSpec:
     key: str
@@ -502,6 +554,7 @@ def wave_context_nodes(
     boundary: WaveBoundaryStyle = WaveBoundaryStyle.PADDED_ABSORBING,
     periodic_explicit: bool = False,
     boundary_contract: WaveBoundaryContract | None = None,
+    reception_contract: WaveReceptionContract | None = None,
     center_m: Sequence[float] | None = None,
     axis: Sequence[float] = (0.0, 0.0, 1.0),
     radius_m: float | None = None,
@@ -521,6 +574,8 @@ def wave_context_nodes(
         raise ValueError("periodic FFT boundaries must be explicitly authored")
     contract = boundary_contract or WaveBoundaryContract()
     contract.validate(boundary, lane_count)
+    reception = reception_contract or WaveReceptionContract()
+    reception.validate()
     prefix = str(key)
     entry = OpticalNodeSpec(
         key=f"{prefix}.entry",
@@ -645,6 +700,10 @@ def wave_context_nodes(
             "propagation": propagation.value,
             "boundary": boundary.value,
             "boundary_contract": dataclasses.asdict(contract),
+            "reception_contract": {
+                **dataclasses.asdict(reception),
+                "policy": WaveReceptionPolicy(reception.policy).value,
+            },
             "state_layout": "solid-contiguous-state-block",
             "allocation": "cold-only",
             "medium_n_real": float(medium_n_real),
@@ -800,8 +859,11 @@ def install_optical_graph(
             key: tuple(value) if isinstance(value, list) else value
             for key, value in dict(descriptor.get("boundary_contract", {})).items()
         })
+        reception = WaveReceptionContract(**dict(
+            descriptor.get("reception_contract", {})))
         payload = np.ascontiguousarray(
-            [*payload, *contract.trailer(style, node.lane_count)], np.float64
+            [*payload, *contract.trailer(style, node.lane_count),
+             *reception.trailer()], np.float64
         )
         payloads.append(payload)
         context_id = int(add_context(
@@ -1478,6 +1540,9 @@ def compile_compound_lens_graph(
         if isinstance(parameters.get("boundary_contract"), Mapping):
             parameters["boundary_contract"] = WaveBoundaryContract(
                 **parameters["boundary_contract"])
+        if isinstance(parameters.get("reception_contract"), Mapping):
+            parameters["reception_contract"] = WaveReceptionContract(
+                **parameters["reception_contract"])
         wave_nodes, wave_links = wave_context_nodes(
             str(region_key),
             lane_count,
@@ -1536,6 +1601,9 @@ __all__ = [
     "WaveBoundaryStyle",
     "WaveBoundaryContract",
     "NATIVE_WAVE_BOUNDARY_KIND",
+    "WaveReceptionPolicy",
+    "WaveReceptionContract",
+    "NATIVE_WAVE_RECEPTION_POLICY",
     "OpticalNodeSpec",
     "OpticalLinkSpec",
     "OpticalTransportGraphSpec",

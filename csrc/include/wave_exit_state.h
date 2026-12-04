@@ -20,6 +20,9 @@ enum WaveExitStateFlags : std::uint32_t {
     WAVE_EXIT_JONES_VALID        = 1u << 1,
     WAVE_EXIT_PHASE_ANCHOR_VALID = 1u << 2,
     WAVE_EXIT_CONTINUOUS_SAMPLE  = 1u << 3,
+    /* drawn from a closed coherent reception class's field, not a
+     * representative of one ray (WaveArena::reception_policy) */
+    WAVE_EXIT_RECEPTION_SAMPLE   = 1u << 4,
 };
 
 struct alignas(16) WaveExitStateRecord {

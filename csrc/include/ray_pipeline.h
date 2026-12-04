@@ -139,9 +139,20 @@ struct ChildRay {
     RayIntent intent;
 };
 
+/* Explicit role of a T4 queue item, never encoded in an impossible ray
+ * value. A ReceptionClosure item is the completion credit raised at the
+ * pipeline's quiescent frontier (every live ray is waiting in a reception
+ * pool, so no further contribution can arrive in the open epoch); it carries
+ * no ray and is not counted in flight. */
+enum class WaveIntentRole : uint8_t {
+    Ray = 0,
+    ReceptionClosure = 1,
+};
+
 struct WaveIntent {
     RayIntent ray;
     int       arena_id = -1;
+    WaveIntentRole role = WaveIntentRole::Ray;
     /* Small scheduling sidecar.  Exact N-lane field blocks belong to the
      * arena/backend and are not replicated on every geometric ray. */
     complex_transport::RaySidecar complex{};
@@ -909,6 +920,39 @@ struct WaveArena {
      * the aperture centre away from the patch): its exit follows the geometric
      * theory of diffraction instead of the representative mean ray. */
     bool             aperture_painted = false;
+    /* Coherent reception (WaveReceptionContract; the payload's RCPT trailer).
+     * PerRay keeps one march and one representative exit per ray. Coherence-
+     * Classes pools every ray whose source declares a coherence identity (a
+     * source-mode binding) until its epoch closes; rays of one class (coherence
+     * id, direction, spectral identity, BDPT family) are summed as one field,
+     * solved once, and leave as rays drawn from that field: the geometric part
+     * along each ray's own line, the rest from the class's angular spectrum, as
+     * many as the declared budget asks, not one per arrival. Rays without a
+     * declared coherence identity are one-ray classes and keep the PerRay path.
+     * Pending rays stay in flight; pending storage is cold-reserved. */
+    int              reception_policy = 0;   /* 0 PerRay, 1 CoherenceClasses */
+    double           reception_exit_rays_per_contribution = 1.0;
+    int              reception_max_exit_rays = 4096;
+    int              reception_capacity = 0;
+    uint64_t         reception_epoch = 0;
+    std::vector<WaveIntent> reception_pending;
+    struct ReceptionLedger {
+        uint64_t epochs = 0;
+        uint64_t classes = 0;
+        uint64_t contributions = 0;
+        uint64_t capacity_closures = 0;
+        uint64_t geometric_rays = 0;
+        uint64_t diffracted_rays = 0;
+        uint64_t failed_marches = 0;
+        uint64_t refused_linked = 0;      /* linked arenas keep PerRay      */
+        double carried_power = 0.0;        /* sum |a|^2 |J|^2 of contributions */
+        double reconstructed_power = 0.0;  /* class fields as deposited        */
+        double marched_power = 0.0;        /* class fields at the exit plane   */
+        double absorbed_power = 0.0;       /* material + border, in the march  */
+        double geometric_power = 0.0;      /* carried by geometric exits       */
+        double diffracted_power = 0.0;     /* carried by spectrum-drawn exits  */
+        double evanescent_power = 0.0;     /* non-propagating spectrum, kept   */
+    } reception_ledger;
     wave_t4::Progress       progress;
     wave_t4::AngularSpectrumPlan angular_plan;
     double           wavelengths_m[32] = {};
@@ -1378,6 +1422,11 @@ struct WaveArenaSnapshot {
     int boundary_linked_to_arena;
     double material_absorbed_power;
     double numerical_border_absorbed_power;
+    /* Coherent reception (WaveArena::reception_*). */
+    int reception_policy;
+    int reception_pending;
+    uint64_t reception_epoch;
+    WaveArena::ReceptionLedger reception;
 };
 
 /* Same-process managed-time checkpoint for mutable T4 wave state.

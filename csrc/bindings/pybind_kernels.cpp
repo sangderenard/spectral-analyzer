@@ -3778,6 +3778,30 @@ struct PyRayTracer
             d["material_absorbed_power"] = s.material_absorbed_power;
             d["numerical_border_absorbed_power"] =
                 s.numerical_border_absorbed_power;
+            {
+                py::dict reception;
+                const auto& r = s.reception;
+                reception["policy"] = s.reception_policy == 1
+                    ? "coherence-classes" : "per-ray";
+                reception["pending"] = s.reception_pending;
+                reception["epoch"] = s.reception_epoch;
+                reception["epochs"] = r.epochs;
+                reception["classes"] = r.classes;
+                reception["contributions"] = r.contributions;
+                reception["capacity_closures"] = r.capacity_closures;
+                reception["geometric_rays"] = r.geometric_rays;
+                reception["diffracted_rays"] = r.diffracted_rays;
+                reception["failed_marches"] = r.failed_marches;
+                reception["refused_linked"] = r.refused_linked;
+                reception["carried_power"] = r.carried_power;
+                reception["reconstructed_power"] = r.reconstructed_power;
+                reception["marched_power"] = r.marched_power;
+                reception["absorbed_power"] = r.absorbed_power;
+                reception["geometric_power"] = r.geometric_power;
+                reception["diffracted_power"] = r.diffracted_power;
+                reception["evanescent_power"] = r.evanescent_power;
+                d["reception"] = std::move(reception);
+            }
             py::list lanes;
             for (int b = 0; b < s.bands; ++b) {
                 py::dict lane;

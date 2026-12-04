@@ -284,6 +284,17 @@ bool angular_spectrum_step_wide(int bands,
                                 float* re,
                                 float* im) noexcept;
 
+/** Forward 2D FFT of `bands` planes in place, on the plan's executor: the
+ * angular spectrum of a field (unnormalized, the same transform a step uses;
+ * index y*nx + x, kernel e^{-i k x}). Used by coherent reception to sample
+ * a closed class's exit directions. */
+bool forward_spectrum(int bands,
+                      int nx,
+                      int ny,
+                      const AngularSpectrumPlan* plan,
+                      float* re,
+                      float* im) noexcept;
+
 /** Apply a finite material slice to an existing complex field in-place.
  * The slice is centered on the field grid and uses the same exact lane
  * specializations as propagation. distance_m is the actual material path

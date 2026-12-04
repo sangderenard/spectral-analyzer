@@ -126,6 +126,40 @@ Sharp material interfaces, physical blades, and baffles are boundary
 operators/geometry. Split-step material phase is reserved for genuinely smooth
 inhomogeneous spans.
 
+## Reception: how a window receives rays
+
+How a T4 window receives arriving rays is a contract too
+(`WaveReceptionContract`, 2026-12-04), carried as the payload's `RCPT` trailer
+(trailers may come in any order):
+
+| policy | what the window does |
+|---|---|
+| `per-ray` (default) | one march and one representative exit per arriving ray |
+| `coherence-classes` | rays whose source declares a coherence identity (a complex source-mode binding) are held until the epoch closes; each class (coherence id, direction, spectral identity, BDPT family) becomes one field, the classes share one batched march, and each class leaves as rays drawn from its field |
+
+The epoch closes at the pipeline's quiescent frontier: every live ray is held
+in a pool, so no further contribution can arrive (the `in_flight` authority
+that releases T5). The credit is an explicit `WaveIntentRole::ReceptionClosure`
+queue item. A full pool (`capacity`) closes early and is counted. Rays are
+sorted by (class, tag) before reduction, so arrival order does not change the
+result. Rays without a declared identity are one-ray classes and keep the
+per-ray path, so coherent and incoherent light share a window.
+
+Each ray is a sample of its class's field: a partition-of-unity weight
+(Gaussian of the class's mean sample spacing) and a tube area chosen so that a
+class of one phase and amplitude is reconstructed with exactly the power it
+carries; differing phases interfere. On a patch painted on an aperture edge the
+exit follows Keller: the geometric field is the class's incident field
+propagated freely and cut by the opening's shadow, its rays continue on their
+own lines; the edge-diffracted remainder leaves as rays drawn from its angular
+spectrum, `exit_rays_per_contribution` per held ray for its share of the exit
+power (at most `max_exit_rays`), not one per arrival. The arena's
+`wave_arena_stats()[i]["reception"]` ledger reports carried, reconstructed,
+marched, absorbed, geometric, diffracted and evanescent power.
+
+Open: the tube each ray stands for is estimated from its neighbours. The
+emitter's ray-bundle contract should declare it instead.
+
 ## Shared port ABI
 
 Every port declares:

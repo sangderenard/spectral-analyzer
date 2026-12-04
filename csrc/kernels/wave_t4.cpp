@@ -1062,6 +1062,25 @@ double wall_fresnel_reflectance(double n1, double n2, double k2) noexcept
     return std::norm((n1 - wall) / (n1 + wall));
 }
 
+bool forward_spectrum(int bands,
+                      int nx,
+                      int ny,
+                      const AngularSpectrumPlan* plan,
+                      float* re,
+                      float* im) noexcept
+{
+    if (!re || !im || bands <= 0 || !plan || plan->nx != nx || plan->ny != ny)
+        return false;
+    auto* executor = static_cast<FftfreeExecutor*>(plan->transform_executor.get());
+    if (!executor) return false;
+    try {
+        executor->transform_multiband(re, im, nx, ny, bands, false);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
 bool measure(int bands,
              int nx,
              int ny,

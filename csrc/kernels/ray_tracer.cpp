@@ -8689,6 +8689,10 @@ struct RayPipelineState {
     }
 
     std::atomic<int>          in_flight{0};
+    /* Rays held in coherent reception pools (a subset of in_flight), and the
+     * latch that keeps at most one closure credit queued. */
+    std::atomic<int>          reception_pooled{0};
+    std::atomic<bool>         reception_close_requested{false};
 
     /* Pre-flagged materials: flag[m]=1 means max reflectance < cfg.min_amplitude,
      * so any opaque ray hitting material m will never produce a viable child.
@@ -9077,6 +9081,9 @@ static void wave_arena_complete(RayPipelineState& ps,
                                 int state_lane = -1,
                                 int lane_count = 0);
 static void pipeline_finish_ray(RayPipelineState& ps, uint8_t color_flag = 255);
+static bool wave_reception_accept(RayPipelineState& ps, WaveArena& arena, WaveIntent& wi);
+static bool wave_reception_close_epoch(RayPipelineState& ps);
+static void wave_reception_request_closure(RayPipelineState& ps);
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * GlPipelineDispatch — GPU compute backend for all four pipeline stages.
@@ -15132,6 +15139,12 @@ public:
             for (size_t wi_index = 0; wi_index < wave_batch.size(); ++wi_index) {
                 if (wave_handled[wi_index]) continue;
                 WaveIntent& wi = wave_batch[wi_index];
+                if (wi.role == WaveIntentRole::ReceptionClosure) {
+                    wave_handled[wi_index] = 1u;
+                    if (!wave_reception_close_epoch(ps))
+                        ps.Q_wave.push(std::move(wi));
+                    continue;
+                }
                 if (wi.arena_id < 0 || wi.arena_id >= (int)ps.arenas.size()) {
                     pipeline_finish_ray(ps, wi.ray.color_flag);
                     wave_handled[wi_index] = 1u;
@@ -15148,6 +15161,18 @@ public:
                     RayPipelineState& ps; int id;
                     ~ComponentClaimGuard() { wave_component_release(ps, id); }
                 } component_claim_guard{ps, wi.arena_id};
+                if (arena.reception_policy == 1) {
+                    for (size_t j = wi_index; j < wave_batch.size(); ++j) {
+                        WaveIntent& candidate = wave_batch[j];
+                        if (wave_handled[j]
+                            || candidate.role != WaveIntentRole::Ray
+                            || candidate.arena_id != wi.arena_id)
+                            continue;
+                        if (wave_reception_accept(ps, arena, candidate))
+                            wave_handled[j] = 1u;
+                    }
+                    if (wave_handled[wi_index]) continue;
+                }
                 if (wi.ray.spectral_resolved && wi.ray.spectral_frequency_hz > 0.0) {
                     std::array<WaveIntent*, 32> cohort{};
                     int cohort_count = 0;
@@ -15823,6 +15848,39 @@ static int wave_boundary_trailer(const RtScaleContext& ctx, WaveBoundaryContract
     return (count - length) * static_cast<int>(sizeof(double));
 }
 
+/* The arena's declared reception, a second end-of-payload trailer:
+ *   [..., policy, exit_rays_per_contribution, max_exit_rays, capacity,
+ *    record_length (6), RCPT]
+ * Policies match WaveArena::reception_policy. Trailers may come in any order. */
+struct WaveReceptionContract {
+    bool declared = false;
+    int policy = 0;
+    double exit_rays_per_contribution = 1.0;
+    int max_exit_rays = 4096;
+    int capacity = 4096;
+};
+
+static int wave_reception_trailer(const RtScaleContext& ctx, WaveReceptionContract* out)
+{
+    constexpr double reception_magic = 1380143188.0; /* "RCPT" */
+    const int count = ctx.payload
+        ? ctx.payload_size_bytes / static_cast<int>(sizeof(double)) : 0;
+    if (count < 6) return ctx.payload_size_bytes;
+    const double* p = static_cast<const double*>(ctx.payload);
+    if (p[count - 1] != reception_magic || p[count - 2] != 6.0)
+        return ctx.payload_size_bytes;
+    const double* r = p + (count - 6);
+    const int policy = static_cast<int>(r[0]);
+    if (policy < 0 || policy > 1 || !(r[1] > 0.0) || r[2] < 1.0 || r[3] < 1.0)
+        return ctx.payload_size_bytes;
+    out->declared = true;
+    out->policy = policy;
+    out->exit_rays_per_contribution = r[1];
+    out->max_exit_rays = static_cast<int>(r[2]);
+    out->capacity = static_cast<int>(r[3]);
+    return (count - 6) * static_cast<int>(sizeof(double));
+}
+
 static bool wave_arena_build(
     WaveArena&               arena,
     int                      id,
@@ -15831,8 +15889,25 @@ static bool wave_arena_build(
     const RayTracerState&    st)
 {
     WaveBoundaryContract boundary_contract;
+    WaveReceptionContract reception_contract;
     RtScaleContext ctx = declared_ctx;
-    ctx.payload_size_bytes = wave_boundary_trailer(declared_ctx, &boundary_contract);
+    for (int trailer = 0; trailer < 2; ++trailer) {
+        int stripped = wave_boundary_trailer(ctx, &boundary_contract);
+        if (stripped == ctx.payload_size_bytes)
+            stripped = wave_reception_trailer(ctx, &reception_contract);
+        if (stripped == ctx.payload_size_bytes) break;
+        ctx.payload_size_bytes = stripped;
+    }
+    if (reception_contract.declared) {
+        arena.reception_policy = reception_contract.policy;
+        arena.reception_exit_rays_per_contribution =
+            reception_contract.exit_rays_per_contribution;
+        arena.reception_max_exit_rays = reception_contract.max_exit_rays;
+        arena.reception_capacity = reception_contract.capacity;
+        if (arena.reception_policy == 1)
+            arena.reception_pending.reserve(
+                static_cast<size_t>(arena.reception_capacity));
+    }
     arena.id     = id;
     arena.context_id = ctx.context_id;
     arena.center = V3d(ctx.center[0], ctx.center[1], ctx.center[2]);
@@ -17273,6 +17348,7 @@ static void pipeline_finish_ray(RayPipelineState& ps, uint8_t color_flag)
     ps.in_flight.fetch_sub(1, std::memory_order_acq_rel);
     if (color_flag != 255)
         bdpt_family_finish(ps, color_flag);
+    wave_reception_request_closure(ps);
 }
 
 static void pipeline_spawn_child(RayPipelineState& ps, RayIntent child)
@@ -17566,6 +17642,754 @@ static void wave_arena_complete(RayPipelineState& ps,
     wave_arena_publish_terminal(
         ps, wi, cr, terminal_arena, exit_records, exit_record_count);
     pipeline_finish_ray(ps, wi.ray.color_flag);
+}
+
+/* ── Coherent reception (WaveArena::reception_*) ─────────────────────────────
+ * A reception arena pools every arriving ray whose source declares a coherence
+ * identity. The pool's epoch closes at the pipeline's quiescent frontier --
+ * every live ray is waiting in a pool, so no further contribution can arrive
+ * (the same in_flight authority that releases T5) -- or when the declared
+ * capacity fills (counted as a capacity closure). At closure the rays are
+ * sorted (class key, tag), so the result does not depend on arrival order;
+ * each class -- (direction, spectral identity, coherence id, BDPT family) --
+ * becomes one field, the classes share one batched march, and each class
+ * leaves as rays drawn from its own field.
+ *
+ * Field from samples: each ray is a sample of its class's field. Sample i gets
+ * the partition-of-unity weight phi_i(x) = W_i(x) / max(sum_j W_j(x), e^-2)
+ * (Gaussian W of width the class's mean nearest-neighbour spacing, its ray-tube
+ * scale; 3 cells for a lone ray), the tube area n_i = sum_x phi_i(x) C(x) cells
+ * with C = sum_j phi_j the coverage, and the field value a_i / sqrt(n_i) with
+ * its own transverse phase. Then sum_i n_i = sum_x C^2: a class of one phase
+ * and amplitude -- a lone ray, two coincident rays, a sampled plane wave -- is
+ * reconstructed with exactly the power it carries, while samples of differing
+ * phase interfere as fields do (opposite phases at one place cancel). Nothing
+ * is renormalized: the ledger reports carried and reconstructed power.
+ *
+ * Exit: on a patch painted on an aperture edge (Keller), the geometric field
+ * G = alpha F is the class's whole incident field propagated freely and cut by
+ * the opening's geometric shadow at the exit plane, projected on the marched
+ * field E; each ray whose line leaves through the opening continues on it with
+ * its share of |G|^2. The edge-diffracted field S = E - G is then the
+ * difference between the exact and the geometric shadow boundary; the beam's
+ * own finite extent and its sampling ripple are the same in E and G and cancel. The edge-diffracted field S = E - G (the whole E elsewhere) leaves
+ * as rays drawn from its angular spectrum |FFT S|^2: a bin (and lane) by its
+ * power, a direction uniformly inside the bin, a position from |S|^2, every
+ * ray carrying P_S / N. N = ceil(exit_rays_per_contribution * contributions *
+ * P_S / (P_S + P_G)), at most max_exit_rays: the budget follows the exit power,
+ * not the arrival count. Evanescent spectrum stays, reported. Direction and
+ * position are drawn independently: their correlation is not kept. */
+
+struct ReceptionItem {
+    int direction = 0;
+    int continuous = 0;
+    uint64_t coherence = 0u;
+    double frequency_hz = 0.0;
+    uint8_t color_flag = 0u;
+    uint64_t tag = 0u;
+    int index = 0;
+    ResolvedSourceJones jones;
+};
+
+static bool reception_same_class(const ReceptionItem& a, const ReceptionItem& b)
+{
+    return a.direction == b.direction && a.continuous == b.continuous
+        && a.coherence == b.coherence && a.frequency_hz == b.frequency_hz
+        && a.color_flag == b.color_flag;
+}
+
+static bool reception_item_less(const ReceptionItem& a, const ReceptionItem& b)
+{
+    if (a.direction != b.direction) return a.direction < b.direction;
+    if (a.continuous != b.continuous) return a.continuous < b.continuous;
+    if (a.coherence != b.coherence) return a.coherence < b.coherence;
+    if (a.frequency_hz != b.frequency_hz) return a.frequency_hz < b.frequency_hz;
+    if (a.color_flag != b.color_flag) return a.color_flag < b.color_flag;
+    if (a.tag != b.tag) return a.tag < b.tag;
+    return a.index < b.index;
+}
+
+static void wave_reception_request_closure(RayPipelineState& ps)
+{
+    const int pooled = ps.reception_pooled.load(std::memory_order_acquire);
+    if (pooled <= 0) return;
+    const int a = ps.in_flight.load(std::memory_order_acquire);
+    if (a != pooled
+        || ps.reception_pooled.load(std::memory_order_acquire) != pooled
+        || ps.in_flight.load(std::memory_order_acquire) != pooled)
+        return;
+    if (ps.reception_close_requested.exchange(true, std::memory_order_acq_rel))
+        return;
+    WaveIntent credit;
+    credit.role = WaveIntentRole::ReceptionClosure;
+    ps.Q_wave.push(std::move(credit));
+}
+
+/* Lane l's propagation wavenumber in the arena medium. */
+static double reception_k(const WaveArena& arena, int lane)
+{
+    const double wavelength = arena.wavelengths_m[lane];
+    return wavelength > 0.0 ? TWO_PI / wavelength : 0.0;
+}
+
+/* The ray's own amplitude slot for class lane b. */
+static int reception_source_slot(const RayIntent& ray, int b, bool continuous)
+{
+    if (!continuous) return b < static_cast<int>(ray.amp.size()) ? b : -1;
+    if (ray.amp.size() == 0) return -1;
+    return std::min<int>(ray.spectral_lane_id, static_cast<int>(ray.amp.size()) - 1);
+}
+
+/* Deposit class samples [begin, end) of `items` into lanes [lane0, lane0 +
+ * width) of the given S/P planes (each lane npix floats), adding to what is
+ * there.
+ * the weights still come from every sample of the class. */
+static void reception_deposit(
+    const WaveArena& arena,
+    const std::vector<WaveIntent>& pending,
+    const std::vector<ReceptionItem>& items,
+    int begin, int end, int lane0, int width, bool continuous,
+    float* s_re, float* s_im, float* p_re, float* p_im)
+{
+    const int m = end - begin;
+    const int nx = arena.nx, ny = arena.ny;
+    const size_t npix = static_cast<size_t>(arena.fft_nx) * arena.fft_ny;
+    const double ox = ((nx - 1) * 0.5) * arena.dx;
+    const double oy = ((ny - 1) * 0.5) * arena.dx;
+    thread_local std::vector<double> px, py, cover, areas;
+    px.assign(static_cast<size_t>(m), 0.0);
+    py.assign(static_cast<size_t>(m), 0.0);
+    for (int i = 0; i < m; ++i) {
+        const RayIntent& ray =
+            pending[static_cast<size_t>(items[static_cast<size_t>(begin + i)].index)].ray;
+        const V3d local = wave_arena_to_local(arena, ray.pos);
+        px[static_cast<size_t>(i)] = (local.x() + ox) / arena.dx;
+        py[static_cast<size_t>(i)] = (local.y() + oy) / arena.dx;
+    }
+    double sigma = 3.0;
+    if (m > 1) {
+        double spacing = 0.0;
+        for (int i = 0; i < m; ++i) {
+            double best = std::numeric_limits<double>::infinity();
+            for (int j = 0; j < m; ++j) {
+                if (j == i) continue;
+                const double ddx = px[static_cast<size_t>(i)] - px[static_cast<size_t>(j)];
+                const double ddy = py[static_cast<size_t>(i)] - py[static_cast<size_t>(j)];
+                best = std::min(best, ddx*ddx + ddy*ddy);
+            }
+            spacing += std::sqrt(best);
+        }
+        sigma = std::max(1.0, spacing / m);
+    }
+    const int reach = static_cast<int>(std::ceil(4.0 * sigma));
+    const double inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    constexpr double floor_weight = 0.1353352832366127;   /* e^-2 */
+    cover.assign(static_cast<size_t>(nx) * ny, 0.0);
+    auto visit = [&](int i, auto&& fn) {
+        const double cx = px[static_cast<size_t>(i)], cy = py[static_cast<size_t>(i)];
+        const int x0 = std::max(0, static_cast<int>(std::floor(cx)) - reach);
+        const int x1 = std::min(nx - 1, static_cast<int>(std::ceil(cx)) + reach);
+        const int y0 = std::max(0, static_cast<int>(std::floor(cy)) - reach);
+        const int y1 = std::min(ny - 1, static_cast<int>(std::ceil(cy)) + reach);
+        for (int iy = y0; iy <= y1; ++iy)
+            for (int ix = x0; ix <= x1; ++ix) {
+                const double ddx = ix - cx, ddy = iy - cy;
+                fn(ix, iy, std::exp(-(ddx*ddx + ddy*ddy) * inv2s2), ddx, ddy);
+            }
+    };
+    for (int i = 0; i < m; ++i)
+        visit(i, [&](int ix, int iy, double w, double, double) {
+            cover[static_cast<size_t>(iy) * nx + ix] += w;
+        });
+    areas.assign(static_cast<size_t>(m), 0.0);
+    for (int i = 0; i < m; ++i)
+        visit(i, [&](int ix, int iy, double w, double, double) {
+            const double c = cover[static_cast<size_t>(iy) * nx + ix];
+            const double d = std::max(c, floor_weight);
+            areas[static_cast<size_t>(i)] += (w / d) * (c / d);
+        });
+    for (int i = 0; i < m; ++i) {
+        const ReceptionItem& item = items[static_cast<size_t>(begin + i)];
+        const RayIntent& ray = pending[static_cast<size_t>(item.index)].ray;
+        const double area = areas[static_cast<size_t>(i)];
+        if (!(area > 0.0)) continue;
+        const double scale = 1.0 / std::sqrt(area);
+        for (int b = 0; b < width; ++b) {
+            const int lane = lane0 + b;
+            const int source = reception_source_slot(ray, b, continuous);
+            if (source < 0) continue;
+            const cd a = ray.amp[source];
+            const cd as = a * item.jones.s * scale, ap = a * item.jones.p * scale;
+            if (std::norm(as) + std::norm(ap) <= 0.0) continue;
+            const double k0 = reception_k(arena, lane);
+            const double kx = k0 * ray.dir.dot(arena.axis_x) * arena.dx;
+            const double ky = k0 * ray.dir.dot(arena.axis_y) * arena.dx;
+            float* sr = s_re + static_cast<size_t>(lane) * npix;
+            float* si = s_im + static_cast<size_t>(lane) * npix;
+            float* pr = p_re + static_cast<size_t>(lane) * npix;
+            float* pi = p_im + static_cast<size_t>(lane) * npix;
+            visit(i, [&](int ix, int iy, double w, double ddx, double ddy) {
+                const double phi =
+                    w / std::max(cover[static_cast<size_t>(iy) * nx + ix], floor_weight);
+                const cd carrier = std::polar(phi, kx * ddx + ky * ddy);
+                const size_t p = static_cast<size_t>(iy + arena.pad_y) * arena.fft_nx
+                               + static_cast<size_t>(ix + arena.pad_x);
+                const cd vs = as * carrier, vp = ap * carrier;
+                sr[p] += static_cast<float>(vs.real());
+                si[p] += static_cast<float>(vs.imag());
+                pr[p] += static_cast<float>(vp.real());
+                pi[p] += static_cast<float>(vp.imag());
+            });
+        }
+    }
+}
+
+static void reception_record(
+    const WaveArena& arena, const ChildRay& child, wave_t4::Direction direction,
+    int lane, int band_id, bool continuous, cd amp_s, cd amp_p,
+    std::array<WaveExitStateRecord, 32>* records, int* count)
+{
+    if (!records || *count >= 32) return;
+    const V3d exit_dir = child.intent.dir;
+    V3d basis_s = arena.axis_x - exit_dir * arena.axis_x.dot(exit_dir);
+    if (basis_s.squaredNorm() <= 1.0e-20)
+        basis_s = arena.axis_y - exit_dir * arena.axis_y.dot(exit_dir);
+    basis_s.normalize();
+    const V3d basis_p = exit_dir.cross(basis_s).normalized();
+    WaveExitStateRecord record{};
+    record.ray_tag = child.intent.tag;
+    record.subpath_id = child.intent.bdpt_subpath_id;
+    record.vertex_index = child.intent.bdpt_vertex;
+    record.stream = child.intent.bdpt_stream;
+    record.direction = static_cast<std::uint8_t>(direction);
+    record.arena_id = arena.id;
+    record.state_lane = continuous ? lane : -1;
+    record.band_id = static_cast<std::uint32_t>(band_id);
+    record.flags = WAVE_EXIT_JONES_VALID | WAVE_EXIT_RECEPTION_SAMPLE;
+    if (continuous) record.flags |= WAVE_EXIT_CONTINUOUS_SAMPLE;
+    for (int axis = 0; axis < 3; ++axis) {
+        record.position_m[static_cast<size_t>(axis)] =
+            static_cast<float>(child.intent.pos[axis]);
+        record.ray_direction[static_cast<size_t>(axis)] =
+            static_cast<float>(exit_dir[axis]);
+        record.basis_s[static_cast<size_t>(axis)] = static_cast<float>(basis_s[axis]);
+        record.basis_p[static_cast<size_t>(axis)] = static_cast<float>(basis_p[axis]);
+    }
+    record.path_length_m = static_cast<float>(child.intent.path_len);
+    const auto& spectral = arena.spectral_lanes[static_cast<size_t>(lane)];
+    complex_transport::ComplexLane meta{};
+    meta.meta.frequency_hz = spectral.frequency_hz;
+    meta.meta.optical_path_m = child.intent.path_len;
+    meta.meta.spectral_pdf = std::max(static_cast<double>(spectral.pdf), 1.0e-30);
+    meta.meta.transport_jacobian = 1.0;
+    meta.meta.coherence_id = spectral.coherence_id;
+    meta.meta.sample_id = child.intent.bdpt_subpath_id;
+    meta.meta.source_lane = static_cast<std::uint16_t>(
+        continuous ? child.intent.spectral_lane_id : band_id);
+    meta.meta.flags = complex_transport::LaneActive | complex_transport::JonesValid
+        | complex_transport::FieldReduction | complex_transport::WaveExit
+        | complex_transport::OpticalPathValid | complex_transport::Coherent;
+    if (continuous) meta.meta.flags |= complex_transport::ContinuousSample;
+    meta.amplitude_s = amp_s;
+    meta.amplitude_p = amp_p;
+    record.lane = complex_transport::pack_gpu(meta);
+    (*records)[static_cast<size_t>((*count)++)] = record;
+}
+
+/* Close one arena's open epoch. The arena is claimed by the caller. */
+static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
+{
+    auto& pending = arena.reception_pending;
+    const int n = static_cast<int>(pending.size());
+    if (n == 0) return;
+    auto& ledger = arena.reception_ledger;
+    ++arena.reception_epoch;
+    ++ledger.epochs;
+    const auto source_state =
+        std::atomic_load_explicit(&ps.complex_source_state, std::memory_order_acquire);
+    thread_local std::vector<ReceptionItem> items;
+    items.clear();
+    for (int i = 0; i < n; ++i) {
+        const RayIntent& ray = pending[static_cast<size_t>(i)].ray;
+        ReceptionItem item;
+        const auto direction = wave_arena_direction(arena, ray);
+        item.direction = static_cast<int>(direction);
+        item.continuous = (ray.spectral_resolved && ray.spectral_frequency_hz > 0.0) ? 1 : 0;
+        item.frequency_hz = item.continuous ? ray.spectral_frequency_hz : 0.0;
+        item.color_flag = ray.color_flag;
+        item.tag = ray.tag;
+        item.index = i;
+        item.jones = pipeline_source_jones(*source_state, arena, direction, ray);
+        item.coherence = item.jones.coherence_id;
+        items.push_back(item);
+    }
+    std::sort(items.begin(), items.end(), reception_item_less);
+    thread_local std::vector<std::pair<int, int>> classes;
+    classes.clear();
+    for (int i = 0; i < n;) {
+        int j = i + 1;
+        while (j < n && reception_same_class(items[static_cast<size_t>(i)], items[static_cast<size_t>(j)]))
+            ++j;
+        classes.emplace_back(i, j);
+        i = j;
+    }
+    ledger.classes += classes.size();
+    ledger.contributions += static_cast<uint64_t>(n);
+
+    const size_t npix = static_cast<size_t>(arena.fft_nx) * arena.fft_ny;
+    const int nb = arena.n_bands;
+    thread_local std::vector<float> scratch;
+    thread_local std::vector<double> bin_cdf, pos_cdf;
+    thread_local std::array<WaveExitStateRecord, 32> record_scratch{};
+    auto* records = ps.cfg.capture_wave_exit_states ? &record_scratch : nullptr;
+    const double ox = ((arena.nx - 1) * 0.5) * arena.dx;
+    const double oy = ((arena.ny - 1) * 0.5) * arena.dx;
+
+    for (size_t c0 = 0; c0 < classes.size();) {
+        const ReceptionItem& head = items[static_cast<size_t>(classes[c0].first)];
+        const bool continuous = head.continuous != 0;
+        const int width = continuous ? 1 : nb;
+        const int per_round = continuous
+            ? nb : std::max(1, std::max(nb, arena.cohort_lanes) / nb);
+        size_t c1 = c0;
+        while (c1 < classes.size() && static_cast<int>(c1 - c0) < per_round) {
+            const ReceptionItem& other = items[static_cast<size_t>(classes[c1].first)];
+            if (other.direction != head.direction || other.continuous != head.continuous) break;
+            ++c1;
+        }
+        const auto direction = static_cast<wave_t4::Direction>(head.direction);
+        const int dir_sign = direction == wave_t4::Direction::Forward ? 1 : -1;
+        const double sign = static_cast<double>(dir_sign);
+
+        /* Seed the round: class k owns lanes [k*width, (k+1)*width). */
+        std::fill(arena.state_block.begin(), arena.state_block.end(), 0.0f);
+        arena.field_active.fill(0u);
+        arena.spectral_mode = continuous
+            ? wave_t4::SpectralMode::ContinuousCohort : wave_t4::SpectralMode::FixedBands;
+        for (int l = 0; l < 32; ++l)
+            arena.spectral_lanes[static_cast<size_t>(l)].active = 0u;
+        const int used = static_cast<int>(c1 - c0);
+        arena.active_lanes = continuous ? nb : std::max(nb, used * nb);
+        float* s_re = arena.field_re(direction, wave_t4::TransverseComponent::S);
+        float* s_im = arena.field_im(direction, wave_t4::TransverseComponent::S);
+        float* p_re = arena.field_re(direction, wave_t4::TransverseComponent::P);
+        float* p_im = arena.field_im(direction, wave_t4::TransverseComponent::P);
+        arena.field_active[static_cast<size_t>(
+            wave_t4::field_index(direction, wave_t4::TransverseComponent::S))] = 1u;
+        arena.field_active[static_cast<size_t>(
+            wave_t4::field_index(direction, wave_t4::TransverseComponent::P))] = 1u;
+        for (size_t c = c0; c < c1; ++c) {
+            const int lane0 = static_cast<int>(c - c0) * width;
+            const ReceptionItem& first = items[static_cast<size_t>(classes[c].first)];
+            const RayIntent& rep = pending[static_cast<size_t>(first.index)].ray;
+            for (int b = 0; b < width; ++b) {
+                const int l = lane0 + b;
+                auto& lane = arena.spectral_lanes[static_cast<size_t>(l)];
+                if (continuous) {
+                    lane.frequency_hz = rep.spectral_frequency_hz;
+                    lane.wavelength_m = (arena.speed_m_s / lane.frequency_hz)
+                                      / arena.n_real_by_lane[l];
+                    lane.pdf = std::max(rep.spectral_pdf, 1.0e-30f);
+                } else {
+                    lane.wavelength_m = arena.fixed_wavelengths_m[b];
+                    lane.frequency_hz = arena.speed_m_s
+                        / (arena.fixed_wavelengths_m[b] * arena.n_real_by_lane[b]);
+                    lane.pdf = 1.0f;
+                }
+                arena.wavelengths_m[l] = lane.wavelength_m;
+                lane.coherence_id = first.coherence;
+                lane.active = 1u;
+            }
+            for (int i = classes[c].first; i < classes[c].second; ++i) {
+                const ReceptionItem& item = items[static_cast<size_t>(i)];
+                const RayIntent& ray = pending[static_cast<size_t>(item.index)].ray;
+                const double jones = std::norm(item.jones.s) + std::norm(item.jones.p);
+                for (int b = 0; b < width; ++b) {
+                    const int source = reception_source_slot(ray, b, continuous);
+                    if (source >= 0) ledger.carried_power += std::norm(ray.amp[source]) * jones;
+                }
+            }
+            reception_deposit(arena, pending, items, classes[c].first, classes[c].second,
+                              lane0, width, continuous, s_re, s_im, p_re, p_im);
+        }
+        arena.progress = {};
+        wave_arena_measure_all(arena);
+        arena.progress.input_power = arena.progress.field_power;
+        ledger.reconstructed_power += arena.progress.field_power;
+        if (!wave_arena_march(arena)) {
+            ++ledger.failed_marches;
+            c0 = c1;
+            continue;
+        }
+        ledger.marched_power += arena.progress.field_power;
+        ledger.absorbed_power += arena.progress.absorbed_power;
+
+        const bool keller = arena.aperture_painted && arena.has_aperture_material;
+        for (size_t c = c0; c < c1; ++c) {
+            const int lane0 = static_cast<int>(c - c0) * width;
+            const int begin = classes[c].first, end = classes[c].second;
+            const int m = end - begin;
+            const ReceptionItem& first = items[static_cast<size_t>(begin)];
+            WaveIntent& rep = pending[static_cast<size_t>(first.index)];
+            /* scratch holds the class's free field, then its edge field S, then
+             * S's spectrum: [S re | S im | P re | P im], width lanes of npix. */
+            scratch.assign(4 * static_cast<size_t>(width) * npix, 0.0f);
+            float* f_sr = scratch.data();
+            float* f_si = f_sr + static_cast<size_t>(width) * npix;
+            float* f_pr = f_si + static_cast<size_t>(width) * npix;
+            float* f_pi = f_pr + static_cast<size_t>(width) * npix;
+            std::array<std::array<cd, 2>, 32> alpha{};
+            std::array<double, 32> geo_lane{};
+            double p_geo = 0.0;
+            if (keller) {
+                /* The class's lanes land at [0, width) of scratch. */
+                const ptrdiff_t shift = static_cast<ptrdiff_t>(lane0) * static_cast<ptrdiff_t>(npix);
+                reception_deposit(arena, pending, items, begin, end, lane0, width, continuous,
+                                  f_sr - shift, f_si - shift, f_pr - shift, f_pi - shift);
+                for (int b = 0; b < width; ++b) {
+                    double wavelength = arena.wavelengths_m[lane0 + b];
+                    if (!(wavelength > 0.0)) continue;
+                    const size_t off = static_cast<size_t>(b) * npix;
+                    wave_t4::angular_spectrum_step(1, arena.fft_nx, arena.fft_ny, arena.dx,
+                        2.0 * arena.half_depth, &wavelength, dir_sign, &arena.angular_plan,
+                        f_sr + off, f_si + off);
+                    wave_t4::angular_spectrum_step(1, arena.fft_nx, arena.fft_ny, arena.dx,
+                        2.0 * arena.half_depth, &wavelength, dir_sign, &arena.angular_plan,
+                        f_pr + off, f_pi + off);
+                    /* The geometric shadow: the opening's transmission at the exit plane. */
+                    for (int jy = 0; jy < arena.fft_ny; ++jy) {
+                        const double y = (jy - arena.pad_y) * arena.dx - oy;
+                        for (int jx = 0; jx < arena.fft_nx; ++jx) {
+                            const double x = (jx - arena.pad_x) * arena.dx - ox;
+                            if (wave_t4::aperture_transmits(arena.aperture_material, x, y)) continue;
+                            const size_t q = off + static_cast<size_t>(jy) * arena.fft_nx + jx;
+                            f_sr[q] = f_si[q] = f_pr[q] = f_pi[q] = 0.0f;
+                        }
+                    }
+                    const size_t lane_off = static_cast<size_t>(lane0 + b) * npix;
+                    for (int comp = 0; comp < 2; ++comp) {
+                        const float* fr = (comp == 0 ? f_sr : f_pr) + off;
+                        const float* fi = (comp == 0 ? f_si : f_pi) + off;
+                        const float* er = (comp == 0 ? s_re : p_re) + lane_off;
+                        const float* ei = (comp == 0 ? s_im : p_im) + lane_off;
+                        double norm = 0.0;
+                        cd overlap(0.0, 0.0);
+                        for (size_t q = 0; q < npix; ++q) {
+                            const cd f(fr[q], fi[q]);
+                            norm += std::norm(f);
+                            overlap += std::conj(f) * cd(er[q], ei[q]);
+                        }
+                        const cd a = norm > 0.0 ? overlap / norm : cd(0.0, 0.0);
+                        alpha[static_cast<size_t>(b)][static_cast<size_t>(comp)] = a;
+                        geo_lane[static_cast<size_t>(b)] += std::norm(a) * norm;
+                    }
+                    p_geo += geo_lane[static_cast<size_t>(b)];
+                }
+            }
+            /* S = E - alpha F in scratch; |S|^2 over the window is the position law. */
+            const size_t plane = static_cast<size_t>(arena.nx) * arena.ny;
+            pos_cdf.assign(static_cast<size_t>(width) * plane, 0.0);
+            for (int b = 0; b < width; ++b) {
+                const size_t off = static_cast<size_t>(b) * npix;
+                const size_t lane_off = static_cast<size_t>(lane0 + b) * npix;
+                for (int comp = 0; comp < 2; ++comp) {
+                    float* fr = (comp == 0 ? f_sr : f_pr) + off;
+                    float* fi = (comp == 0 ? f_si : f_pi) + off;
+                    const float* er = (comp == 0 ? s_re : p_re) + lane_off;
+                    const float* ei = (comp == 0 ? s_im : p_im) + lane_off;
+                    const cd a = alpha[static_cast<size_t>(b)][static_cast<size_t>(comp)];
+                    for (size_t q = 0; q < npix; ++q) {
+                        const cd s = cd(er[q], ei[q]) - a * cd(fr[q], fi[q]);
+                        fr[q] = static_cast<float>(s.real());
+                        fi[q] = static_cast<float>(s.imag());
+                    }
+                }
+                double run = 0.0;
+                for (int iy = 0; iy < arena.ny; ++iy)
+                    for (int ix = 0; ix < arena.nx; ++ix) {
+                        const size_t q = off + static_cast<size_t>(iy + arena.pad_y) * arena.fft_nx
+                                       + static_cast<size_t>(ix + arena.pad_x);
+                        run += static_cast<double>(f_sr[q]) * f_sr[q] + static_cast<double>(f_si[q]) * f_si[q]
+                             + static_cast<double>(f_pr[q]) * f_pr[q] + static_cast<double>(f_pi[q]) * f_pi[q];
+                        pos_cdf[static_cast<size_t>(b) * plane + static_cast<size_t>(iy) * arena.nx + ix] = run;
+                    }
+            }
+            /* Angular spectrum of S; propagating bins form the direction law. */
+            for (int b = 0; b < width; ++b) {
+                const size_t off = static_cast<size_t>(b) * npix;
+                wave_t4::forward_spectrum(1, arena.fft_nx, arena.fft_ny, &arena.angular_plan,
+                                          f_sr + off, f_si + off);
+                wave_t4::forward_spectrum(1, arena.fft_nx, arena.fft_ny, &arena.angular_plan,
+                                          f_pr + off, f_pi + off);
+            }
+            const double inv_n = 1.0 / static_cast<double>(npix);
+            bin_cdf.assign(static_cast<size_t>(width) * npix, 0.0);
+            double run = 0.0, evanescent = 0.0;
+            for (int b = 0; b < width; ++b) {
+                const double k = reception_k(arena, lane0 + b);
+                const size_t off = static_cast<size_t>(b) * npix;
+                for (int jy = 0; jy < arena.fft_ny; ++jy) {
+                    const int my = jy < arena.fft_ny / 2 ? jy : jy - arena.fft_ny;
+                    const double ky = TWO_PI * my / (arena.fft_ny * arena.dx);
+                    for (int jx = 0; jx < arena.fft_nx; ++jx) {
+                        const int mx = jx < arena.fft_nx / 2 ? jx : jx - arena.fft_nx;
+                        const double kx = TWO_PI * mx / (arena.fft_nx * arena.dx);
+                        const size_t q = off + static_cast<size_t>(jy) * arena.fft_nx + jx;
+                        const double w = inv_n * (
+                            static_cast<double>(f_sr[q]) * f_sr[q] + static_cast<double>(f_si[q]) * f_si[q]
+                          + static_cast<double>(f_pr[q]) * f_pr[q] + static_cast<double>(f_pi[q]) * f_pi[q]);
+                        if (kx * kx + ky * ky < k * k) run += w;
+                        else evanescent += w;
+                        bin_cdf[q] = run;
+                    }
+                }
+            }
+            const double p_scat = run;
+            ledger.evanescent_power += evanescent;
+            uint64_t seed = rt_splitmix64(
+                static_cast<uint64_t>(arena.id) ^ rt_splitmix64(arena.reception_epoch)
+                ^ rt_splitmix64(first.coherence ^ (static_cast<uint64_t>(first.color_flag) << 56))
+                ^ rt_splitmix64(first.tag + static_cast<uint64_t>(first.direction)));
+            auto uniform = [&]() {
+                seed = rt_splitmix64(seed);
+                return (seed >> 11) * (1.0 / 9007199254740992.0);
+            };
+            double mean_path = 0.0, carried = 0.0;
+            V3d mean_entry(0.0, 0.0, 0.0);
+            for (int i = begin; i < end; ++i) {
+                const RayIntent& ray = pending[static_cast<size_t>(items[static_cast<size_t>(i)].index)].ray;
+                double w = 0.0;
+                for (int q = 0; q < static_cast<int>(ray.amp.size()); ++q) w += std::norm(ray.amp[q]);
+                mean_path += w * ray.path_len;
+                mean_entry += w * ray.pos;
+                carried += w;
+            }
+            if (carried > 0.0) { mean_path /= carried; mean_entry /= carried; }
+            else { mean_path = rep.ray.path_len; mean_entry = rep.ray.pos; }
+            auto make_child = [&](const RayIntent& lineage, const V3d& exit_point, const V3d& dir,
+                                  const V3d& entry, double entry_path) {
+                ChildRay child;
+                child.intent = lineage;
+                child.intent.dir = dir.normalized();
+                child.intent.pos = exit_point + child.intent.dir * (EPS * 200.0);
+                child.intent.path_len = entry_path
+                    + (exit_point - entry).norm() * arena.n_real_by_lane[0];
+                child.intent.bounce += 1;
+                child.intent.bounces_left = std::max(0, lineage.bounces_left - 1);
+                if (child.intent.bdpt_vertex < 0xFFFFu) child.intent.bdpt_vertex += 1u;
+                child.intent.amp_n_bands = 0;
+                child.intent.amp = VXcd::Zero(continuous
+                    ? std::max<int>(static_cast<int>(lineage.amp.size()), 1) : width);
+                return child;
+            };
+
+            /* Geometric continuations: each ray whose own line leaves through the
+             * opening, on that line, with its share of |G|^2 by lane. */
+            auto leaves_open = [&](const RayIntent& ray) {
+                const V3d local = wave_arena_to_local(arena, ray.pos);
+                const double dir_z = ray.dir.dot(arena.axis_z);
+                if (std::abs(dir_z) <= 1.0e-12) return false;
+                const V3d at = wave_arena_to_local(
+                    arena, ray.pos + ray.dir * ((sign * arena.half_depth - local.z()) / dir_z));
+                return wave_t4::aperture_transmits(arena.aperture_material, at.x(), at.y());
+            };
+            if (keller && p_geo > 0.0) {
+                std::array<double, 32> open_share{};
+                for (int i = begin; i < end; ++i) {
+                    const ReceptionItem& item = items[static_cast<size_t>(i)];
+                    const RayIntent& ray = pending[static_cast<size_t>(item.index)].ray;
+                    if (!leaves_open(ray)) continue;
+                    for (int b = 0; b < width; ++b) {
+                        const int source = reception_source_slot(ray, b, continuous);
+                        if (source < 0) continue;
+                        open_share[static_cast<size_t>(b)] +=
+                            std::norm(alpha[static_cast<size_t>(b)][0] * ray.amp[source] * item.jones.s)
+                          + std::norm(alpha[static_cast<size_t>(b)][1] * ray.amp[source] * item.jones.p);
+                    }
+                }
+                for (int i = begin; i < end; ++i) {
+                    const ReceptionItem& item = items[static_cast<size_t>(i)];
+                    WaveIntent& wi = pending[static_cast<size_t>(item.index)];
+                    const RayIntent& ray = wi.ray;
+                    if (!leaves_open(ray)) continue;
+                    const V3d local = wave_arena_to_local(arena, ray.pos);
+                    const double dir_z = ray.dir.dot(arena.axis_z);
+                    if (std::abs(dir_z) <= 1.0e-12) continue;
+                    const double t = (sign * arena.half_depth - local.z()) / dir_z;
+                    const V3d exit_point = ray.pos + ray.dir * t;
+                    ChildRay child = make_child(ray, exit_point, ray.dir, ray.pos, ray.path_len);
+                    const V3d at = wave_arena_to_local(arena, exit_point);
+                    const int ix = std::max(0, std::min(arena.nx - 1,
+                        static_cast<int>(std::lround((at.x() + ox) / arena.dx))));
+                    const int iy = std::max(0, std::min(arena.ny - 1,
+                        static_cast<int>(std::lround((at.y() + oy) / arena.dx))));
+                    const size_t pix = static_cast<size_t>(iy + arena.pad_y) * arena.fft_nx
+                                     + static_cast<size_t>(ix + arena.pad_x);
+                    int record_count = 0;
+                    double out_power = 0.0;
+                    for (int b = 0; b < width; ++b) {
+                        if (!(open_share[static_cast<size_t>(b)] > 0.0)) continue;
+                        const int source = reception_source_slot(ray, b, continuous);
+                        if (source < 0) continue;
+                        const double g = std::sqrt(geo_lane[static_cast<size_t>(b)]
+                                                   / open_share[static_cast<size_t>(b)]);
+                        const cd gs = g * alpha[static_cast<size_t>(b)][0] * ray.amp[source] * item.jones.s;
+                        const cd gp = g * alpha[static_cast<size_t>(b)][1] * ray.amp[source] * item.jones.p;
+                        const size_t lane_off = static_cast<size_t>(lane0 + b) * npix;
+                        const cd es(s_re[lane_off + pix], s_im[lane_off + pix]);
+                        const cd ep(p_re[lane_off + pix], p_im[lane_off + pix]);
+                        const double phase = std::arg(std::norm(ep) > std::norm(es) ? ep : es);
+                        const double power = std::norm(gs) + std::norm(gp);
+                        const int slot = continuous ? source : b;
+                        child.intent.amp[slot] = std::polar(std::sqrt(power), phase);
+                        out_power += power;
+                        reception_record(arena, child, direction, lane0 + b, slot,
+                                         continuous, gs, gp, records, &record_count);
+                    }
+                    if (out_power <= 0.0) continue;
+                    ledger.geometric_power += out_power;
+                    ++ledger.geometric_rays;
+                    wave_arena_publish_terminal(ps, wi, child, arena.id, records, record_count);
+                }
+            }
+
+            /* Spectrum-drawn exits of S. */
+            const double exit_total = p_geo + p_scat;
+            if (p_scat > 0.0 && exit_total > 0.0) {
+                const double want = std::ceil(arena.reception_exit_rays_per_contribution
+                                              * m * p_scat / exit_total);
+                const int count = static_cast<int>(std::max(1.0, std::min(
+                    want, static_cast<double>(arena.reception_max_exit_rays))));
+                const double each = std::sqrt(p_scat / count);
+                for (int r = 0; r < count; ++r) {
+                    const double target = uniform() * p_scat;
+                    const size_t found = static_cast<size_t>(
+                        std::upper_bound(bin_cdf.begin(), bin_cdf.end(), target) - bin_cdf.begin());
+                    const size_t q = std::min(found, bin_cdf.size() - 1);
+                    const int b = static_cast<int>(q / npix);
+                    const size_t local_q = q % npix;
+                    const int jy = static_cast<int>(local_q / arena.fft_nx);
+                    const int jx = static_cast<int>(local_q % arena.fft_nx);
+                    const int mx = jx < arena.fft_nx / 2 ? jx : jx - arena.fft_nx;
+                    const int my = jy < arena.fft_ny / 2 ? jy : jy - arena.fft_ny;
+                    const double k = reception_k(arena, lane0 + b);
+                    double sx = TWO_PI * (mx + uniform() - 0.5) / (arena.fft_nx * arena.dx) / k;
+                    double sy = TWO_PI * (my + uniform() - 0.5) / (arena.fft_ny * arena.dx) / k;
+                    const double t2 = sx * sx + sy * sy;
+                    if (t2 >= 1.0) {
+                        const double scale = (1.0 - 1.0e-12) / std::sqrt(t2);
+                        sx *= scale; sy *= scale;
+                    }
+                    const V3d dir = arena.axis_x * sx + arena.axis_y * sy
+                        + arena.axis_z * (sign * std::sqrt(std::max(0.0, 1.0 - sx * sx - sy * sy)));
+                    const double* cdf = pos_cdf.data() + static_cast<size_t>(b) * plane;
+                    int px = arena.nx / 2, py = arena.ny / 2;
+                    if (cdf[plane - 1] > 0.0) {
+                        const size_t pick = static_cast<size_t>(
+                            std::upper_bound(cdf, cdf + plane, uniform() * cdf[plane - 1]) - cdf);
+                        const size_t at = std::min(pick, plane - 1);
+                        px = static_cast<int>(at % arena.nx);
+                        py = static_cast<int>(at / arena.nx);
+                    }
+                    const V3d exit_point = arena.center + arena.axis_z * (sign * arena.half_depth)
+                        + arena.axis_x * (px * arena.dx - ox) + arena.axis_y * (py * arena.dx - oy);
+                    ChildRay child = make_child(rep.ray, exit_point, dir, mean_entry, mean_path);
+                    const size_t off = static_cast<size_t>(b) * npix + local_q;
+                    const cd vs(f_sr[off], f_si[off]), vp(f_pr[off], f_pi[off]);
+                    const double mag = std::sqrt(std::norm(vs) + std::norm(vp));
+                    const cd js = mag > 0.0 ? vs / mag : cd(1.0, 0.0);
+                    const cd jp = mag > 0.0 ? vp / mag : cd(0.0, 0.0);
+                    const double phase = std::arg(std::norm(vp) > std::norm(vs) ? vp : vs);
+                    const int slot = continuous
+                        ? std::min<int>(rep.ray.spectral_lane_id, static_cast<int>(child.intent.amp.size()) - 1)
+                        : b;
+                    child.intent.amp[slot] = std::polar(each, phase);
+                    int record_count = 0;
+                    reception_record(arena, child, direction, lane0 + b, slot,
+                                     continuous, each * js, each * jp, records, &record_count);
+                    ledger.diffracted_power += each * each;
+                    ++ledger.diffracted_rays;
+                    wave_arena_publish_terminal(ps, rep, child, arena.id, records, record_count);
+                }
+            }
+        }
+        c0 = c1;
+    }
+    /* Every contribution of the epoch is reduced: its ray finishes. */
+    for (int i = 0; i < n; ++i) {
+        const uint8_t color = pending[static_cast<size_t>(i)].ray.color_flag;
+        ps.reception_pooled.fetch_sub(1, std::memory_order_acq_rel);
+        pipeline_finish_ray(ps, color);
+    }
+    pending.clear();
+}
+
+/* Pool a ray at a reception arena (claimed by the caller). False: not pooled,
+ * the ray keeps the PerRay path. */
+static bool wave_reception_accept(RayPipelineState& ps, WaveArena& arena, WaveIntent& wi)
+{
+    if (arena.reception_policy != 1 || wi.role != WaveIntentRole::Ray
+        || arena.reception_capacity <= 0)
+        return false;
+    const auto source_state =
+        std::atomic_load_explicit(&ps.complex_source_state, std::memory_order_acquire);
+    const auto direction = wave_arena_direction(arena, wi.ray);
+    if (!pipeline_source_jones(*source_state, arena, direction, wi.ray).configured)
+        return false;
+    if (arena.next_forward >= 0 || arena.next_backward >= 0
+        || !arena.forward_links.empty() || !arena.backward_links.empty()) {
+        ++arena.reception_ledger.refused_linked;
+        return false;
+    }
+    arena.reception_pending.push_back(std::move(wi));
+    ps.reception_pooled.fetch_add(1, std::memory_order_acq_rel);
+    if (static_cast<int>(arena.reception_pending.size()) >= arena.reception_capacity) {
+        ++arena.reception_ledger.capacity_closures;
+        wave_reception_close_arena(ps, arena);
+    }
+    wave_reception_request_closure(ps);
+    return true;
+}
+
+/* A closure credit: if the pipeline is still quiescent, claim every reception
+ * arena (all or none; arenas of one component share a claim) and close their
+ * epochs in arena order. False when a claim failed: the caller requeues. */
+static bool wave_reception_close_epoch(RayPipelineState& ps)
+{
+    ps.reception_close_requested.store(false, std::memory_order_release);
+    const int pooled = ps.reception_pooled.load(std::memory_order_acquire);
+    if (pooled <= 0) return true;
+    const int a = ps.in_flight.load(std::memory_order_acquire);
+    if (a != pooled
+        || ps.reception_pooled.load(std::memory_order_acquire) != pooled
+        || ps.in_flight.load(std::memory_order_acquire) != pooled)
+        return true;
+    thread_local std::vector<std::atomic<uint32_t>*> claimed;
+    claimed.clear();
+    bool all = true;
+    for (size_t id = 0; id < ps.arenas.size() && all; ++id) {
+        if (ps.arenas[id].reception_policy != 1) continue;
+        std::atomic<uint32_t>* claim = &*ps.wave_component_claims[id];
+        if (std::find(claimed.begin(), claimed.end(), claim) != claimed.end()) continue;
+        uint32_t expected = 0u;
+        if (!claim->compare_exchange_strong(expected, 1u, std::memory_order_acquire)) {
+            all = false;
+            break;
+        }
+        claimed.push_back(claim);
+    }
+    if (!all) {
+        for (auto* claim : claimed) claim->store(0u, std::memory_order_release);
+        ps.reception_close_requested.store(true, std::memory_order_release);
+        return false;
+    }
+    for (size_t id = 0; id < ps.arenas.size(); ++id) {
+        WaveArena& arena = ps.arenas[id];
+        if (arena.reception_policy == 1 && !arena.reception_pending.empty())
+            wave_reception_close_arena(ps, arena);
+    }
+    for (auto* claim : claimed) claim->store(0u, std::memory_order_release);
+    return true;
 }
 
 /* ── T1: intersector ──────────────────────────────────────────────────────── */
@@ -18866,6 +19690,12 @@ static int pipeline_wave_solver_process_one_batch(RayPipelineState& ps,
         for (int wi_index = 0; wi_index < n; ++wi_index) {
             if (handled[static_cast<size_t>(wi_index)]) continue;
             WaveIntent& wi = batch[static_cast<size_t>(wi_index)];
+            if (wi.role == WaveIntentRole::ReceptionClosure) {
+                handled[static_cast<size_t>(wi_index)] = 1u;
+                if (wave_reception_close_epoch(ps)) any_claimed = true;
+                else ps.Q_wave.push(std::move(wi));
+                continue;
+            }
             if (wi.arena_id < 0 || wi.arena_id >= (int)ps.arenas.size()) {
                 pipeline_finish_ray(ps, wi.ray.color_flag);
                 handled[static_cast<size_t>(wi_index)] = 1u;
@@ -18885,6 +19715,20 @@ static int pipeline_wave_solver_process_one_batch(RayPipelineState& ps,
                 RayPipelineState& ps; int id;
                 ~ComponentClaimGuard() { wave_component_release(ps, id); }
             } component_claim_guard{ps, wi.arena_id};
+            /* Coherent reception: every ray of this arena in the batch whose
+             * source declares a coherence identity joins the arena's pool. */
+            if (arena.reception_policy == 1) {
+                for (int j = wi_index; j < n; ++j) {
+                    WaveIntent& candidate = batch[static_cast<size_t>(j)];
+                    if (handled[static_cast<size_t>(j)]
+                        || candidate.role != WaveIntentRole::Ray
+                        || candidate.arena_id != wi.arena_id)
+                        continue;
+                    if (wave_reception_accept(ps, arena, candidate))
+                        handled[static_cast<size_t>(j)] = 1u;
+                }
+                if (handled[static_cast<size_t>(wi_index)]) continue;
+            }
             {
                 if (wi.ray.spectral_resolved && wi.ray.spectral_frequency_hz > 0.0) {
                     std::array<WaveIntent*, 32> cohort{};
@@ -21969,6 +22813,10 @@ int ray_pipeline_get_wave_arena_snapshot(const RayPipelineState* ps,
     out->aperture_material_n_imag =
         arena.aperture_material.material_n_imag;
     out->transverse_half_extent_m = arena.radius;
+    out->reception_policy = arena.reception_policy;
+    out->reception_pending = static_cast<int>(arena.reception_pending.size());
+    out->reception_epoch = arena.reception_epoch;
+    out->reception = arena.reception_ledger;
     out->longitudinal_extent_m = 2.0 * arena.half_depth;
     out->sample_pitch_m = arena.dx;
     out->longitudinal_step_m = arena.dz;

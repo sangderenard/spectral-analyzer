@@ -544,14 +544,17 @@ def invariants(n=256, dx=0.5e-6):
 
 
 def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-6, rays_per_patch=200, strip=4e-6,
-                 seed=1, rotation_deg=0.0, exit_rays_per_contribution=8.0):
+                 seed=1, rotation_deg=0.0, exit_rays_per_contribution=8.0, declared_tube=True):
     """The handoff, rays in -> waves through -> rays out, on an iris painted only along its
     blade edges (``iris_edge_wave_regions``).  Collimated rays from one laser mode (one declared
     coherence identity) cross each edge patch; each patch receives them coherently
     (``WaveReceptionContract``, coherence classes): the rays through a patch are one field, solved
     once, and leave as the geometric continuations of the rays that entered the opening plus rays
     drawn from the edge-diffracted field's angular spectrum (``exit_rays_per_contribution`` per
-    arriving ray for the diffracted share of the exit power).  A straight
+    arriving ray, each carrying its share of the diffracted power).  The laser declares its
+    ray bundle's tube (``declared_tube``: each ray stands for its strip's area / its ray count),
+    so the received field is the plane wave itself, not the random sampling's density ripple.
+    A straight
     edge diffracts perpendicular to itself, so the exit directions (the far field) carry a spike
     along each edge normal, both senses: N spikes for an even blade count, 2N for an odd one;
     geometric optics alone gives none.  The collimated beam lights a strip +-``strip`` across each
@@ -606,13 +609,17 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
             local = lc + across * nrm + along * t
             origins.append(local[:, :1] * ex + local[:, 1:] * ey + np.array((0.0, 0.0, -3e-5)))
         origins = np.vstack(origins)
-        # One laser mode: every ray's tag bound to one Jones mode and coherence identity.
+        # One laser mode: every ray's tag bound to one Jones mode and coherence identity. The
+        # source declares its ray bundle's tube: each ray stands for its strip's area / its ray
+        # count, and a collimated plane wave has no solid angle (RayBundleContract tube).
         tags = np.arange(1, len(origins) + 1, dtype=np.uint64)
+        tube_area = (2 * strip) * (1.2 * patch) / rays_per_patch
         modes = ComplexOperatorStateBlock()
         modes.add_basis(TransverseBasis.from_direction(axis))
         modes.add_operator(ComplexOpticalOperator())
         modes.add_source_mode(ComplexSourceMode(jones=np.asarray([1.0, 0.0]), power_weight=1.0,
-                                                coherence_id=1, basis_id=0))
+                                                coherence_id=1, basis_id=0,
+                                                tube_area_m2=tube_area if declared_tube else 0.0))
         install_source_mode_block(tr, tags, modes, mode_indices=np.zeros(len(tags), np.uint32))
         t0 = time.time()
         for start in range(0, len(origins), 2000):
@@ -681,7 +688,7 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
             "rays_in": int(len(origins)), "exit_records": int(len(floats)), "exit_power": float(power.sum()),
             "exit_power_per_ray": float(power.sum() / max(len(origins), 1)), "diffracted_power": float(w.sum()),
             "rotation_deg": float(rotation_deg), "dx_m": float(dx),
-            "exit_rays_per_contribution": float(exit_rays_per_contribution), "reception": reception_ledger,
+            "exit_rays_per_contribution": float(exit_rays_per_contribution), "declared_tube": bool(declared_tube), "reception": reception_ledger,
             "normals_deg": [float(e) for e in normals], "spike_offsets_deg": [float(o) for o in offsets],
             "spike_offset_se_deg": [float(v) for v in ses],
             "spike_peak_offsets_deg": [float(v) for v in peak_offsets],

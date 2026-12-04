@@ -4980,6 +4980,48 @@ int nearest_boundary(vec3 ro,vec3 rd,out float best) {return nearest_filtered(ro
 // (measured ~37x dimmer than glass on identical geometry). This samples one
 // of the same light sources the forward pass emits from and tests visibility
 // directly against this shader's own BVH, independent of voxel resolution.
+// ─── Declared emitter angular laws (RayBundleContract) ─────────────────────────
+// Camera-only rows appended to the area-NEE source view after its uSourceCount
+// roots (studio_native_emitters.camera_emitter_law_rows); uEmitterLawRow is 1 +
+// the first law row, and 0 (the unset default) when every emitter is Lambertian. The law of the emitting triangle's
+// material returns p(theta) * pi / cos(theta): its declared radiance over a
+// Lambertian emitter's of the same exitance (1 for Lambertian), so NEE and a
+// direct emitter hit see the same law the forward roots were launched with.
+uniform int uEmitterLawRow;
+vec3 studio_nee_normal = vec3(0.0), studio_nee_out = vec3(0.0);  // the last area-NEE connection
+float studio_law_word(int i) {
+    int r = i / 12, c = i - r * 12;
+    SourceRec s = bdpt_sources[r];
+    vec4 v = c < 4 ? s.pos_weight : (c < 8 ? s.dir_kind : s.packet);
+    return v[c & 3];
+}
+float studio_emitter_law(int tri_id, vec3 normal, vec3 out_dir, float frequency) {
+    if (uEmitterLawRow <= 0 || tri_id < 0) return 1.0;
+    int base = (uEmitterLawRow - 1) * 12;
+    uint mat = floatBitsToUint(shade_tris[tri_id].emissive.z);
+    if (int(mat) >= int(studio_law_word(base))) return 1.0;
+    int at = int(studio_law_word(base + 1 + int(mat)));
+    if (at <= 0) return 1.0;
+    at += base;
+    float c = dot(normal, out_dir);
+    if (c <= 0.0) return 0.0;
+    // atan2 keeps a narrow law (a laser's 1e-4 rad) resolved; acos(c) does not in float.
+    float theta = atan(length(cross(normal, out_dir)), c);
+    int nodes = int(studio_law_word(at)), bands = int(studio_law_word(at + 1));
+    int band = 0; float best = 1e30;
+    for (int b = 0; b < bands; ++b) {
+        float d = abs(log(max(frequency, 1.0) / studio_law_word(at + 2 + b)));
+        if (d < best) { best = d; band = b; }
+    }
+    int th = at + 2 + bands + band * 2 * nodes, pd = th + nodes;
+    if (theta > studio_law_word(th + nodes - 1)) return 0.0;
+    int lo = 0, hi = nodes - 1;
+    while (hi - lo > 1) { int mid = (lo + hi) / 2; if (studio_law_word(th + mid) <= theta) lo = mid; else hi = mid; }
+    float t0 = studio_law_word(th + lo), t1 = studio_law_word(th + hi);
+    float f = t1 > t0 ? clamp((theta - t0) / (t1 - t0), 0.0, 1.0) : 0.0;
+    return mix(studio_law_word(pd + lo), studio_law_word(pd + hi), f) * PI / c;
+}
+
 float sample_direct_light(vec3 p, vec3 n, inout uint rng, out float src_freq_hz, out vec3 direct_bands, out float area_factor, out int area_tri) {
     src_freq_hz = 0.0;
     direct_bands = vec3(0.0);
@@ -5006,7 +5048,12 @@ float sample_direct_light(vec3 p, vec3 n, inout uint rng, out float src_freq_hz,
         int shadow_hit=nearest_hit(p+wi*1e-6,wi,shadow_t);
         if(shadow_hit>=0 && shadow_t<dist-2e-6)return 0.0;
         float weight=cos_surf*cos_light/dist2*float(uSourceCount)*src.packet.z/PI;
-        direct_bands=src.dir_kind.xyz*weight;
+        int law_tri=int(src.packet.y)-1;
+        vec3 law=vec3(studio_emitter_law(law_tri,light_normal,-wi,studio_band_frequency(0)),
+                      studio_emitter_law(law_tri,light_normal,-wi,studio_band_frequency(1)),
+                      studio_emitter_law(law_tri,light_normal,-wi,studio_band_frequency(2)));
+        studio_nee_normal=light_normal;studio_nee_out=-wi;
+        direct_bands=src.dir_kind.xyz*weight*law;
         area_factor=weight;
         area_tri=int(src.packet.y)-1;
         return direct_bands.x;
@@ -5334,7 +5381,7 @@ void main() {
                 if(dot(rd,tri.normal.xyz)<0.0 && emission_via_bsdf)
                     for(int i=0;i<nl;++i) {
                         float f=uFixed3Transport!=0?studio_band_frequency(i):uLayerCentersHz[i];
-                        lum[i]+=throughput[i]*studio_emitter_radiance(tri,f);
+                        lum[i]+=throughput[i]*studio_emitter_radiance(tri,f)*studio_emitter_law(hit_id,tri.normal.xyz,-rd,f);
                     }
                 if(tri.mat_out.w>=0.999)break;
             }
@@ -5443,7 +5490,8 @@ void main() {
                     float direct_layer = (uNEEFullSpectrum != 0 && uFixed3Transport != 0)
                         ? direct_bands[i] : direct * freqW;
                     if(uNEEAreaSources != 0) direct_layer=(uFixed3Transport != 0 ? direct_bands[i] :
-                        area_tri>=0?area_factor*studio_emitter_radiance(load_tri(area_tri),uLayerCentersHz[i]):0.0)*diff;
+                        area_tri>=0?area_factor*studio_emitter_radiance(load_tri(area_tri),uLayerCentersHz[i])
+                        *studio_emitter_law(area_tri,studio_nee_normal,studio_nee_out,uLayerCentersHz[i]):0.0)*diff;
                     lum[i] += throughput[i] * direct_layer * refl
                               * clamp(aw, 0.0, 1.0) * opacity;
                 }
@@ -10508,6 +10556,7 @@ class SensorAccumulator:
         self._ssbo_sources_nee = 0
         self._ssbo_sources_original = 0
         self._nee_area_sources = False
+        self._nee_law_row = -1
         # Forward emission state — populated by update_sources() after construction
         self._fwd_prog = 0
         self._ssbo_sources_fwd = 0
@@ -10601,15 +10650,21 @@ class SensorAccumulator:
         from camera_designer.spectral_sensor_basis import fixed3_nee_records
         from OpenGL.GL import (glGenBuffers, glBindBuffer, glBufferData,
                                GL_SHADER_STORAGE_BUFFER, GL_STATIC_DRAW)
+        law_rows = None
         if area_scene is not None:
-            from camera_designer.studio_native_emitters import area_nee_records
+            from camera_designer.studio_native_emitters import area_nee_records, camera_emitter_law_rows
             records = area_nee_records(source_records, *area_scene[:4])
             self._nee_area_sources = True
+            law_rows = camera_emitter_law_rows(len(np.asarray(area_scene[2], np.float32).reshape(-1, 32, 12)))
         else:
             records = fixed3_nee_records(source_records)
             self._nee_area_sources = False
         if len(records) != self._nee_source_count:
             raise ValueError("NEE records must match the declared source count")
+        # Camera-only: the declared emitter laws follow the roots (uEmitterLawRow).
+        self._nee_law_row = -1 if law_rows is None or not len(records) else len(records)
+        if law_rows is not None and len(records):
+            records = np.ascontiguousarray(np.vstack([records, law_rows]), np.float32)
         if not int(original_buffer):
             raise ValueError("NEE integration needs the original forward source buffer")
         self._ssbo_sources_original = int(original_buffer)
@@ -11089,6 +11144,9 @@ class SensorAccumulator:
         _u1i(b'uSourceCount',     self._nee_source_count)
         _u1i(b'uNEEFullSpectrum', int(full_spectrum_nee))
         _u1i(b'uNEEAreaSources', int(self._nee_area_sources))
+        # Declared emitter laws ride on the camera-only NEE view; without it every emitter is
+        # evaluated as the Lambertian surface it was before laws were declared.
+        _u1i(b'uEmitterLawRow', self._nee_law_row + 1 if (full_spectrum_nee and self._nee_area_sources) else 0)
         if getattr(self, '_caustic_photons', None) is not None:
             if not self._nee_area_sources:raise ValueError('caustic photons own L S+ D only beside area NEE')
             self._caustic_photons.bind_camera(self._prog)

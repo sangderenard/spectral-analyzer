@@ -1745,7 +1745,18 @@ int ray_pipeline_submit_emissive_triangles(
     double            launch_dir_y,
     double            launch_dir_z,
     double            launch_divergence_rad,
-    uint32_t          seed);
+    uint32_t          seed,
+    /* launch_mode 2: the emitter's declared polar law about the face normal
+     * (RayBundleContract). law_theta[band*law_nodes + k] is the polar angle
+     * at quantile k/(law_nodes-1) of the band's angular PDF, law_pdf the PDF
+     * per steradian there; law_bands is 1 (one law) or the band count.
+     * unique_tags: tag = (tri_id << 32) | j, j the ray's index on its
+     * triangle in this call, so source modes can be bound by tag. */
+    const double*     law_theta = nullptr,
+    const double*     law_pdf = nullptr,
+    int               law_nodes = 0,
+    int               law_bands = 0,
+    bool              unique_tags = false);
 
 /* Non-blocking drain: pop up to max_n records from the output queue.
  * Appends to out.  Returns count appended (0 if output queue is empty). */

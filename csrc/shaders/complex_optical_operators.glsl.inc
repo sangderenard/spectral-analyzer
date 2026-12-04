@@ -26,8 +26,8 @@ struct ComplexSourceMode {
     uint basis_id;
     uint operator_id;
     uint flags;
-    uint reserved0;
-    uint reserved1;
+    float tube_area_m2;        // ray bundle's declared tube per ray; 0 = undeclared
+    float tube_solid_angle_sr;
 };
 
 vec2 complex_mul(vec2 a, vec2 b) {

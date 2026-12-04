@@ -31,7 +31,11 @@ struct alignas(16) PackedOperatorGpu {
 };
 
 /* Three std430 vec4 slots. The Jones vector is normalized; power_weight is a
- * power fraction. Distinct coherence ids are accumulated incoherently. */
+ * power fraction. Distinct coherence ids are accumulated incoherently.
+ * tube_area_m2 / tube_solid_angle_sr: the ray bundle's declared tube per ray
+ * (emitting area / ray count, solid angle / ray count; RayBundleContract).
+ * Zero means undeclared: a coherent reception then estimates the tube from
+ * the class's samples. */
 struct alignas(16) PackedSourceModeGpu {
     float amplitude_s_re;
     float amplitude_s_im;
@@ -43,8 +47,8 @@ struct alignas(16) PackedSourceModeGpu {
     std::uint32_t basis_id;
     std::uint32_t operator_id;
     std::uint32_t flags;
-    std::uint32_t reserved0;
-    std::uint32_t reserved1;
+    float tube_area_m2;
+    float tube_solid_angle_sr;
 };
 
 static_assert(std::is_standard_layout<PackedTransverseBasisGpu>::value,

@@ -1,5 +1,6 @@
 """Derived views of existing named emitter definitions, never another registry."""
 from pathlib import Path
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -61,6 +62,25 @@ def named_emitter(key):
     return dict(key=key,label=label,source=path.relative_to(ROOT).as_posix(),revision=hashlib.sha256(raw).hexdigest(),definition=definition,
                 wavelengths_nm=wavelengths.tolist(),spectral_power=density.tolist(),preview_rgb=np.maximum(rgb,0).tolist(),preview_chromaticity=preview.tolist(),filter_rgb_matrix=matrix.tolist(),
                 projection='original named spectral shape distributes existing fixture gain; PDF converted relative to equal-energy white for native RGB; fixed1/3 integrated-bin approximation; no peak normalization or calibrated-watt claim'),native
+
+
+def named_ray_bundle(key,wavelengths_um):
+    """The named emitter's ray-bundle contract on a transport grid (emitter_ray_bundles).
+
+    EmitterProfile presets declare coherence, polarization and their surface's angular law;
+    LightSpec configs (configs/lights) declare none, so their surface is the Lambertian,
+    incoherent, unpolarized surface Studio has always launched."""
+    return _named_ray_bundle(key,tuple(float(w) for w in np.asarray(wavelengths_um,float).reshape(-1)))
+
+
+@lru_cache(maxsize=64)
+def _named_ray_bundle(key,wavelengths):
+    from .emitter_ray_bundles import ray_bundle_contract,surface_default_contract
+    definition,_=named_emitter(key)
+    if definition['source'].startswith('presets/emitters/'):
+        from .emitter_profile import emitter_from_dict
+        return ray_bundle_contract(emitter_from_dict(definition['definition']),wavelengths)
+    return surface_default_contract(key,wavelengths)
 
 
 def export_named_emitters():
@@ -146,4 +166,7 @@ def named_source_material(reference,wavelengths_um,profile_database,surface=None
     for i,(wavelength,energy) in enumerate(zip(wavelengths_um,power)):
         frequency=299792458./(wavelength*1e-6)
         bands.append(dict(center_hz=frequency,bandwidth_hz=frequency*1e-4,reflectance=float(surface_bands[i,2]),transmittance=float(surface_bands[i,3]),diffuse_frac=float(surface_bands[i,4]),emission=float(energy),reemission=float(surface_bands[i,6]),ior_real=float(surface_bands[i,7]),ior_imag=float(surface_bands[i,8])))
-    return key,dict(base,emission_rgb=preview.tolist(),emit_profile_idx=float(profile_database.index_of(key)),spectral_bands=bands)
+    # The emitter's ray-bundle contract (coherence, polarization, surface angular law) is a
+    # derived view of the named profile: named_ray_bundle(profile, transport grid).
+    return key,dict(base,emission_rgb=preview.tolist(),emit_profile_idx=float(profile_database.index_of(key)),spectral_bands=bands,
+                    ray_bundle=dict(version=1,profile=reference['profile']))

@@ -95,7 +95,7 @@ float sci_scalar_response(uint interval,int band,float value,uint flags) {
     # raises instead of silently claiming that a response has been copied.
     expressions = [
         ('lum', '+=', r'throughput\[i\] \* vol_lum\[i\]', 0),
-        ('lum', '+=', r'throughput\[i\]\*studio_emitter_radiance\(tri,f\)', 1),
+        ('lum', '+=', r'throughput\[i\]\*studio_emitter_radiance\(tri,f\)\*studio_emitter_law\(hit_id,tri\.normal\.xyz,-rd,f\)', 1),
         ('lum', '+=', r'throughput\[i\] \* source_radiance \* tri.albedo.w \* emission_weight', 2),
         ('lum', '+=', r'throughput\[i\] \* sample_layer_energy\(hp, i\) \* refl \* cos_in\s*\* clamp\(aw, 0.0, 1.0\) \* opacity', 3),
         ('lum', '+=', r'throughput\[i\] \* direct_layer \* refl\s*\* clamp\(aw, 0.0, 1.0\) \* opacity', 4),

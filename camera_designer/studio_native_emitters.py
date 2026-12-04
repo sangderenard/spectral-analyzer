@@ -65,10 +65,13 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42):
     try:
         tracer.set_tri_ior(0,len(selected),int(native.MAT_FLAG_EMISSIVE))
         expected = 0
+        # Each emitter launches its declared surface law (ray-bundle contract); a material
+        # without a declaration, or a Lambertian one, keeps the cosine launcher.
+        launch = {int(m): material_launch_kwargs(int(m), wavelengths_um) for m in np.unique(mat_ids[selected])}
         for i, count in enumerate(counts):
             expected += tracer.submit_emissive_triangles(np.array([i],np.int32),int(count),
                 max_bounces=1,min_amplitude=0.,max_children=1,seed=int(seed),
-                use_gpu_compute=False,gpu_all_stages=False)
+                use_gpu_compute=False,gpu_all_stages=False,**launch[int(mat_ids[selected[i]])])
         deadline=time.monotonic()+10.
         while tracer.in_flight_count() and time.monotonic()<deadline:
             time.sleep(.001)
@@ -104,6 +107,54 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42):
         return rows
     finally:
         tracer.stop_pipeline()
+
+
+def material_ray_bundle(material_id, wavelengths_um):
+    """The ray-bundle contract a MatBuf material declares (named sources: their profile's), or
+    None when the material declares none."""
+    from material_db import MaterialDatabase
+    db=MaterialDatabase.instance();names=db.names()
+    if not 0<=int(material_id)<len(names):return None
+    material=db._materials[names[int(material_id)]]
+    declared=material.get('ray_bundle') if isinstance(material,dict) else getattr(material,'ray_bundle',None)
+    if declared is None:return None
+    if not isinstance(declared,dict) or declared.get('version')!=1 or set(declared)!={'version','profile'}:
+        raise ValueError('invalid material ray-bundle declaration')
+    from .studio_named_emitters import named_ray_bundle
+    return named_ray_bundle(declared['profile'],wavelengths_um)
+
+
+def material_launch_kwargs(material_id, wavelengths_um):
+    contract=material_ray_bundle(material_id, wavelengths_um)
+    return {} if contract is None or contract.angular.lambertian else contract.launch_kwargs()
+
+
+# The camera evaluates the same laws at area-NEE connections and direct emitter hits on its
+# fixed:3 bands (the area_nee_records emission columns).
+CAMERA_LAW_WAVELENGTHS_NM = (650., 550., 450.)
+
+
+def camera_emitter_law_rows(material_count):
+    """Camera-only rows appended after the area-NEE roots: the declared angular law of every
+    material whose surface is not Lambertian, or None when every emitter is Lambertian.
+
+    Floats from the section start: [material count, offset per material (0 = Lambertian)],
+    then per declared law [nodes, bands, band frequency Hz..., per band theta[nodes],
+    pdf[nodes]] (quantile tables of RayBundleContract.angular)."""
+    wavelengths=np.asarray(CAMERA_LAW_WAVELENGTHS_NM)/1000.
+    header=[float(material_count)]+[0.]*int(material_count);body=[]
+    for m in range(int(material_count)):
+        contract=material_ray_bundle(m,wavelengths)
+        if contract is None or contract.angular.lambertian:continue
+        header[1+m]=float(1+int(material_count)+len(body))
+        theta,pdf=contract.angular.theta,contract.angular.pdf
+        body+=[float(theta.shape[1]),float(len(theta)),*(299792458./(wavelengths*1e-6))]
+        for b in range(len(theta)):body+=[*theta[b],*pdf[b]]
+    if not body:return None
+    words=np.asarray(header+body,np.float32)
+    rows=np.zeros((-(-len(words)//12),12),np.float32);rows.reshape(-1)[:len(words)]=words
+    if not np.isfinite(rows).all():raise ValueError('camera emitter law rows are not finite')
+    return rows
 
 
 def emitter_spectrum(material_id):

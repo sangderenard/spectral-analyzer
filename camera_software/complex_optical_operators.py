@@ -686,6 +686,10 @@ class ComplexSourceMode:
     basis_id: int
     operator_id: int = 0
     flags: int = 0
+    # The ray bundle's declared tube per ray (RayBundleContract): emitting area
+    # per ray [m^2] and solid angle per ray [sr]. 0 = undeclared.
+    tube_area_m2: float = 0.0
+    tube_solid_angle_sr: float = 0.0
 
     def __post_init__(self) -> None:
         field = np.asarray(self.jones, np.complex128).reshape(2)
@@ -704,6 +708,11 @@ class ComplexSourceMode:
         ):
             if not 0 <= int(value) <= 0xFFFFFFFF:
                 raise ValueError(f"{name} must fit uint32")
+        for name in ("tube_area_m2", "tube_solid_angle_sr"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0.0 or value > float(np.finfo(np.float32).max):
+                raise ValueError(f"{name} must be finite, non-negative and fit float32")
+            object.__setattr__(self, name, value)
         object.__setattr__(self, "jones", field / norm)
         object.__setattr__(self, "power_weight", weight)
 
@@ -725,6 +734,8 @@ class ComplexSourceMode:
         words[7] = np.uint32(self.basis_id)
         words[8] = np.uint32(self.operator_id)
         words[9] = np.uint32(self.flags)
+        floats[10] = self.tube_area_m2
+        floats[11] = self.tube_solid_angle_sr
         return words
 
 

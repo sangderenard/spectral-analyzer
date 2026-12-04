@@ -145,20 +145,49 @@ sorted by (class, tag) before reduction, so arrival order does not change the
 result. Rays without a declared identity are one-ray classes and keep the
 per-ray path, so coherent and incoherent light share a window.
 
-Each ray is a sample of its class's field: a partition-of-unity weight
-(Gaussian of the class's mean sample spacing) and a tube area chosen so that a
-class of one phase and amplitude is reconstructed with exactly the power it
-carries; differing phases interfere. On a patch painted on an aperture edge the
-exit follows Keller: the geometric field is the class's incident field
-propagated freely and cut by the opening's shadow, its rays continue on their
-own lines; the edge-diffracted remainder leaves as rays drawn from its angular
-spectrum, `exit_rays_per_contribution` per held ray for its share of the exit
-power (at most `max_exit_rays`), not one per arrival. The arena's
-`wave_arena_stats()[i]["reception"]` ledger reports carried, reconstructed,
-marched, absorbed, geometric, diffracted and evanescent power.
+Each ray is a sample of its class's field: a partition-of-unity weight and the
+tube area the ray stands for. When the source declares its tube (the ray-bundle
+contract below, carried in the source mode), the tube at arrival is
+`(a0 + L^2 w) / |cos|` (emitting area and solid angle per ray, optical path,
+obliquity) and the field is `a / sqrt(tube)` wherever the class covers the
+window: a sampled plane wave is uniform whatever the sample positions, and the
+partition's spill past the bundle's edge (about two tube widths) shows as
+reconstructed power above carried power in the ledger. This free-space law does
+not follow optics between emitter and window. Without a declared tube the area
+is estimated from the class's own samples (Gaussian of the mean sample spacing,
+chosen so a class of one phase and amplitude keeps exactly its carried power),
+which leaves the random sampling's density ripple in the field. On a patch
+painted on an aperture edge the exit follows Keller: the geometric field is the
+class's incident field propagated freely and cut by the opening's shadow, its
+rays continue on their own lines; the edge-diffracted remainder leaves as rays
+drawn from its angular spectrum, `exit_rays_per_contribution` per held ray
+whatever its share of the power (at most `max_exit_rays`), each carrying its
+share of that power. The arena's `wave_arena_stats()[i]["reception"]` ledger
+reports carried, reconstructed, marched, absorbed, geometric, diffracted and
+evanescent power.
 
-Open: the tube each ray stands for is estimated from its neighbours. The
-emitter's ray-bundle contract should declare it instead.
+## Ray bundles: what an emitter declares
+
+An emitting mesh (a Studio light panel, a Phong shop light, any emissive
+surface) launches rays that are samples of one source.
+`camera_designer.emitter_ray_bundles.RayBundleContract` is the declaration,
+derived from the emitter's `EmitterProfile`:
+
+| field | from | used by |
+|---|---|---|
+| coherence | `PhaseState`: coherent / spatially coherent bind one coherence id per polarization mode; incoherent and partial stay unbound (surface points are mutually incoherent) | coherent reception |
+| polarization | `coherent_mode_decomposition`, phase offset applied | source modes |
+| angular law | `AngularDistribution.radiance_weight` about the face normal, front hemisphere, per band for composites | native launch (`launch_mode=2` quantile tables; Lambertian keeps `launch_mode=0`), Studio camera NEE and direct emitter hits |
+| tube | emitting area / N, participation solid angle / N | coherent reception |
+
+`submit_ray_bundle` launches a bundle with unique tags
+(`tri_id << 32 | j`) and binds a coherent bundle's tags before launch. Studio's
+named emitters carry `ray_bundle: {version, profile}` on their material; native
+roots launch that law and the camera evaluates the same law
+(`p(theta) pi / cos(theta)`, 1 for Lambertian) from rows appended to its
+camera-only NEE view. LightSpec configs declare no law and stay the Lambertian,
+incoherent, unpolarized surface. Refused: measured and projective laws,
+radial/azimuthal polarization, mixed-coherence and coherent composite profiles.
 
 ## Shared port ABI
 

@@ -8909,6 +8909,9 @@ struct ResolvedSourceJones {
     cd s{1.0, 0.0};
     cd p{0.0, 0.0};
     uint64_t coherence_id = 0u;
+    /* The ray bundle's declared tube per ray (0 = undeclared). */
+    double tube_area_m2 = 0.0;
+    double tube_solid_angle_sr = 0.0;
     bool configured = false;
 };
 
@@ -8975,6 +8978,10 @@ static ResolvedSourceJones pipeline_source_jones(
     result.coherence_id =
         static_cast<uint64_t>(packed.coherence_lo)
         | (static_cast<uint64_t>(packed.coherence_hi) << 32u);
+    if (std::isfinite(packed.tube_area_m2) && packed.tube_area_m2 > 0.0f)
+        result.tube_area_m2 = packed.tube_area_m2;
+    if (std::isfinite(packed.tube_solid_angle_sr) && packed.tube_solid_angle_sr > 0.0f)
+        result.tube_solid_angle_sr = packed.tube_solid_angle_sr;
     result.configured = true;
     return result;
 }
@@ -17675,9 +17682,9 @@ static void wave_arena_complete(RayPipelineState& ps,
  * own finite extent and its sampling ripple are the same in E and G and cancel. The edge-diffracted field S = E - G (the whole E elsewhere) leaves
  * as rays drawn from its angular spectrum |FFT S|^2: a bin (and lane) by its
  * power, a direction uniformly inside the bin, a position from |S|^2, every
- * ray carrying P_S / N. N = ceil(exit_rays_per_contribution * contributions *
- * P_S / (P_S + P_G)), at most max_exit_rays: the budget follows the exit power,
- * not the arrival count. Evanescent spectrum stays, reported. Direction and
+ * ray carrying P_S / N. N = ceil(exit_rays_per_contribution * contributions), at
+ * most max_exit_rays: the diffracted field has its own sample budget whatever its
+ * share of the power (a power-share budget left an edge patch about 3 rays). Evanescent spectrum stays, reported. Direction and
  * position are drawn independently: their correlation is not kept. */
 
 struct ReceptionItem {
@@ -17766,8 +17773,32 @@ static void reception_deposit(
         px[static_cast<size_t>(i)] = (local.x() + ox) / arena.dx;
         py[static_cast<size_t>(i)] = (local.y() + oy) / arena.dx;
     }
+    /* A class whose every sample declares its bundle's tube (RayBundleContract)
+     * uses it: the tube per ray at arrival is (a0 + L^2 w) / |cos|, a0 the
+     * emitting area per ray, w the solid angle per ray, L the optical path
+     * from the emitter, |cos| the obliquity on the window. This is the
+     * free-space law: optics between emitter and window change the tube and
+     * are not followed (no tangent map is carried). */
+    thread_local std::vector<double> declared;
+    declared.assign(static_cast<size_t>(m), 0.0);
+    bool all_declared = m > 0;
+    double declared_mean = 0.0;
+    for (int i = 0; i < m && all_declared; ++i) {
+        const ReceptionItem& item = items[static_cast<size_t>(begin + i)];
+        const RayIntent& ray = pending[static_cast<size_t>(item.index)].ray;
+        const double a0 = item.jones.tube_area_m2, w = item.jones.tube_solid_angle_sr;
+        const double obliquity = std::abs(ray.dir.dot(arena.axis_z));
+        if (!(a0 > 0.0 || w > 0.0) || !(obliquity > 1.0e-6)) { all_declared = false; break; }
+        const double L = std::max(0.0, ray.path_len);
+        const double cells = (a0 + L * L * w) / obliquity / (arena.dx * arena.dx);
+        if (!(cells > 0.0) || !std::isfinite(cells)) { all_declared = false; break; }
+        declared[static_cast<size_t>(i)] = cells;
+        declared_mean += cells / m;
+    }
     double sigma = 3.0;
-    if (m > 1) {
+    if (all_declared) {
+        sigma = std::max(1.0, std::sqrt(declared_mean));
+    } else if (m > 1) {
         double spacing = 0.0;
         for (int i = 0; i < m; ++i) {
             double best = std::numeric_limits<double>::infinity();
@@ -17802,7 +17833,9 @@ static void reception_deposit(
             cover[static_cast<size_t>(iy) * nx + ix] += w;
         });
     areas.assign(static_cast<size_t>(m), 0.0);
-    for (int i = 0; i < m; ++i)
+    if (all_declared)
+        areas = declared;
+    else for (int i = 0; i < m; ++i)
         visit(i, [&](int ix, int iy, double w, double, double) {
             const double c = cover[static_cast<size_t>(iy) * nx + ix];
             const double d = std::max(c, floor_weight);
@@ -18256,8 +18289,10 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena)
             /* Spectrum-drawn exits of S. */
             const double exit_total = p_geo + p_scat;
             if (p_scat > 0.0 && exit_total > 0.0) {
-                const double want = std::ceil(arena.reception_exit_rays_per_contribution
-                                              * m * p_scat / exit_total);
+                /* The diffracted field is sampled on its own budget: its share of the
+                 * power is small (an edge's few wavelengths) but its angular spectrum is
+                 * the whole result, so a power-share budget leaves it a few rays. */
+                const double want = std::ceil(arena.reception_exit_rays_per_contribution * m);
                 const int count = static_cast<int>(std::max(1.0, std::min(
                     want, static_cast<double>(arena.reception_max_exit_rays))));
                 const double each = std::sqrt(p_scat / count);
@@ -20498,9 +20533,16 @@ int ray_pipeline_submit_emissive_triangles(
     double            launch_dir_y,
     double            launch_dir_z,
     double            launch_divergence_rad,
-    uint32_t          seed)
+    uint32_t          seed,
+    const double*     law_theta,
+    const double*     law_pdf,
+    int               law_nodes,
+    int               law_bands,
+    bool              unique_tags)
 {
     if (!ps || !ps->st || !tri_ids || n_tris <= 0 || rays_per_tri <= 0)
+        return 0;
+    if (launch_mode == 2 && (!law_theta || !law_pdf || law_nodes < 2 || law_bands < 1))
         return 0;
 
     RayTracerState& st = *ps->st;
@@ -20802,6 +20844,7 @@ int ray_pipeline_submit_emissive_triangles(
             emit_n.normalize();
 
             double dx = 0.0, dy = 0.0, au = 0.5, av = 0.5;
+            double law_pdf_sa = 0.0;
             rt_progressive_disk(static_cast<uint64_t>(sample_idx - 1u),
                                 static_cast<double>(seed) * 0.013,
                                 dx, dy, au, av, rotate_r, rotate_th);
@@ -20822,6 +20865,24 @@ int ray_pipeline_submit_emissive_triangles(
                 } else {
                     dir = axis;
                 }
+            } else if (launch_mode == 2) {
+                /* Declared polar law: the disk radius^2 is the quantile, its
+                 * angle the azimuth, so the stratification carries over. */
+                const int law_band = law_bands > 1
+                    ? std::min(law_bands - 1, static_cast<int>(seq % static_cast<uint64_t>(nb))) : 0;
+                const double* th = law_theta + static_cast<size_t>(law_band) * law_nodes;
+                const double q = std::min(1.0, dx * dx + dy * dy) * (law_nodes - 1);
+                const int k = std::min(law_nodes - 2, static_cast<int>(q));
+                const double f = q - k;
+                const double theta = th[k] + f * (th[k + 1] - th[k]);
+                const double rr = std::sqrt(dx * dx + dy * dy);
+                const double cphi = rr > 0.0 ? dx / rr : 1.0, sphi = rr > 0.0 ? dy / rr : 0.0;
+                V3d t, b, nn;
+                rt_frame_from_normal(emit_n, t, b, nn);
+                dir = (std::cos(theta) * nn
+                       + std::sin(theta) * (cphi * t + sphi * b)).normalized();
+                law_pdf_sa = law_pdf[static_cast<size_t>(law_band) * law_nodes + k] * (1.0 - f)
+                           + law_pdf[static_cast<size_t>(law_band) * law_nodes + k + 1] * f;
             } else if (has_target) {
                 const V3d target(interaction_target_x,
                                  interaction_target_y + interaction_target_r * dx,
@@ -20890,7 +20951,7 @@ int ray_pipeline_submit_emissive_triangles(
             }
             ri.src_id = static_cast<int>(di);
             ri.tag = (static_cast<uint64_t>(static_cast<uint32_t>(tri_id)) << 32)
-                   | static_cast<uint64_t>(morton_key);
+                   | static_cast<uint64_t>(unique_tags ? static_cast<uint32_t>(j) : morton_key);
             ri.color_flag = 0u;
             ri.bounces_left = max_bounces;
             ri.min_amplitude = min_amplitude;
@@ -20903,7 +20964,8 @@ int ray_pipeline_submit_emissive_triangles(
             if (bdpt_emit_n.dot(dir) < 0.0)
                 bdpt_emit_n = -bdpt_emit_n;
             const double cos_emit = std::max(0.0, bdpt_emit_n.dot(dir));
-            const float pdf_emit_sa = static_cast<float>(std::max(cos_emit / M_PI, 1.0e-12));
+            const float pdf_emit_sa = static_cast<float>(std::max(
+                launch_mode == 2 ? law_pdf_sa : cos_emit / M_PI, 1.0e-12));
             const int grp = (tri_id >= 0 && static_cast<size_t>(tri_id) < st.tri_param_group_of_tri.size())
                 ? st.tri_param_group_of_tri[static_cast<size_t>(tri_id)] : -1;
 

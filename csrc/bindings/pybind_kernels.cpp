@@ -2099,13 +2099,40 @@ struct PyRayTracer
         double               launch_dir_x = -1.0,
         double               launch_dir_y = 0.0,
         double               launch_dir_z = 0.0,
-        double               launch_divergence_rad = 0.0)
+        double               launch_divergence_rad = 0.0,
+        py::object           angular_law_theta = py::none(),
+        py::object           angular_law_pdf = py::none(),
+        bool                 unique_tags = false)
     {
         auto ids = tri_ids.request();
         if (ids.ndim != 1)
             throw std::invalid_argument("tri_ids must be a 1-D int32 array");
         if (rays_per_tri <= 0 || ids.size <= 0)
             return 0;
+        py::array_t<double, py::array::c_style | py::array::forcecast> law_theta, law_pdf;
+        int law_nodes = 0, law_bands = 0;
+        if (launch_mode == 2) {
+            if (angular_law_theta.is_none() || angular_law_pdf.is_none())
+                throw std::invalid_argument("launch_mode 2 needs angular_law_theta and angular_law_pdf");
+            law_theta = py::array_t<double, py::array::c_style | py::array::forcecast>(angular_law_theta);
+            law_pdf = py::array_t<double, py::array::c_style | py::array::forcecast>(angular_law_pdf);
+            if (law_theta.ndim() != 2 || law_pdf.ndim() != 2
+                    || law_theta.shape(0) != law_pdf.shape(0) || law_theta.shape(1) != law_pdf.shape(1)
+                    || law_theta.shape(1) < 2 || law_theta.shape(0) < 1)
+                throw std::invalid_argument("angular law tables must be matching [bands, nodes>=2] arrays");
+            law_bands = static_cast<int>(law_theta.shape(0));
+            law_nodes = static_cast<int>(law_theta.shape(1));
+            const double* th = law_theta.data();
+            const double* pd = law_pdf.data();
+            for (py::ssize_t i = 0; i < law_theta.size(); ++i) {
+                if (!std::isfinite(th[i]) || th[i] < 0.0 || th[i] > M_PI || !std::isfinite(pd[i]) || pd[i] < 0.0)
+                    throw std::invalid_argument("angular law tables must be finite: theta in [0, pi], pdf >= 0");
+                if (i % law_nodes && th[i] < th[i - 1])
+                    throw std::invalid_argument("angular law quantiles must not decrease");
+            }
+        } else if (!angular_law_theta.is_none() || !angular_law_pdf.is_none()) {
+            throw std::invalid_argument("angular law tables are read only by launch_mode 2");
+        }
 
         {
             std::lock_guard<std::mutex> lk(_pipeline_mu);
@@ -2136,7 +2163,12 @@ struct PyRayTracer
             launch_dir_y,
             launch_dir_z,
             launch_divergence_rad,
-            static_cast<uint32_t>(seed));
+            static_cast<uint32_t>(seed),
+            law_nodes ? law_theta.data() : nullptr,
+            law_nodes ? law_pdf.data() : nullptr,
+            law_nodes,
+            law_bands,
+            unique_tags);
     }
 
     /*
@@ -7347,6 +7379,9 @@ Call drain_records() to collect output records.)doc")
              py::arg("launch_dir_y") = 0.0,
              py::arg("launch_dir_z") = 0.0,
              py::arg("launch_divergence_rad") = 0.0,
+             py::arg("angular_law_theta") = py::none(),
+             py::arg("angular_law_pdf") = py::none(),
+             py::arg("unique_tags") = false,
 R"doc(Non-blocking native forward-light submit.
 Builds emissive UV domains from the supplied triangles, fills each domain with
 a complete Mortonized UV/angle ray budget, creates RayIntents from mat_buf band emission,
@@ -7355,7 +7390,14 @@ is kept for ABI compatibility but is interpreted as the per-emissive-domain UV
 budget.
 The optional
 interaction target is a world-space sphere; sampled emitter rays that cannot
-intersect it are not launched.)doc")
+intersect it are not launched.
+launch_mode 0 is the cosine (Lambertian) law, 1 a collimated cone about
+launch_dir, 2 the emitter's declared polar law about the face normal
+(camera_designer.emitter_ray_bundles.RayBundleContract): angular_law_theta and
+angular_law_pdf are [bands or 1, nodes] tables of the polar angle at quantile
+k/(nodes-1) and the PDF per steradian there. unique_tags=True tags each ray
+(tri_id << 32) | j, j its index on its triangle in this call, so source modes
+can be bound by tag; the default keeps the Morton tag.)doc")
         .def("ensure_pipeline", &PyRayTracer::ensure_pipeline,
              py::arg("max_children") = 2,
              py::arg("seed") = 42,

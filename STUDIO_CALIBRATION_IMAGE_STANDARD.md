@@ -212,19 +212,20 @@ and imaginary parts differently.
 | Stockham, AVX-512, serial | 2.8 | 31 ms | 0.58 s |
 | Stockham, AVX-512, 8 threads | 1.5 | 16 ms | 0.31 s |
 | Transpose-free, threaded passes, AVX-512, serial | 1.0 | 11 ms | 0.22 s |
-| **Transpose-free, threaded passes, AVX-512, 8 threads (default)** | **0.31** | **3.2 ms** | **65 ms** |
+| Transpose-free, threaded passes, AVX-512, 8 threads | 0.31 | 3.2 ms | 65 ms |
+| **Split re/im endpoints, AVX-512, 8 threads (default)** | **0.26** | **2.7 ms** | **56 ms** |
 | numpy.fft, complex128, 1 thread (same step) | | 54 ms | 1.16 s |
 | scipy.fft, complex64, workers=1 (same step) | | 14 ms | 0.29 s |
 
-At 4096^2 the default is 73x this morning's step, 18x numpy and 4.5x scipy.fft (pocketfft; its
-`workers` does not split one 2D transform). The last two rows are the same to the bit as the rows
-above them (`kernel_parity`, 4 cases, 1, 8 and 16 threads). The instruction set is the CMake cache
+At 4096^2 the default is 85x this morning's step, 21x numpy and 5.2x scipy.fft (pocketfft; its
+`workers` does not split one 2D transform). The last three rows are the same to the bit as the rows
+above them (`kernel_parity`, 4 cases, 1, 2, 4, 8 and 16 threads). The instruction set is the CMake cache
 variable `SPECTRAL_MSVC_ARCH` (default `AVX512`; `AVX2`, `AVX`, or empty for SSE2). An AVX-512
 binary needs a CPU with AVX-512F.
 
 The thread count is `SPECTRAL_T4_FFT_THREADS` (read once per process; default 8, clamped to
-fftfree's maximum of 16 and to the hardware). 12 and 16 threads gain under 15 % on 8, so 8 leaves
-the other cores to the ray stages.
+fftfree's maximum of 16 and to the hardware). 16 threads gain 6-18 % on 8, so 8 leaves the other
+cores to the ray stages.
 
 Where the time went, and what changed:
 - **Not Python dispatch.** A call has about 10 us of fixed cost (14 us at n = 8). The rate is flat
@@ -242,6 +243,12 @@ Where the time went, and what changed:
   whose Stockham axis-1 pass reads rows in place: no transposes. Packing, unpacking and the transfer
   multiply run on the same shared pool (`parallel_elements`, `wave_t4.cpp`). At 8 threads the step
   went from 1.5 to 0.31 ns, the same to the bit.
+- **The pack and unpack sweeps.** From 4 threads fftfree's first pass reads T4's separate real and
+  imaginary arrays and its last inverse pass writes them (`fft_2d_planes_split`, split endpoints on
+  `AxisLayout`), so the two sweeps through memory are gone: 0.31 to 0.26 ns at 8 threads, 10-17 %
+  per case, the same to the bit. Below 4 threads the sweeps stay: the split store writes two
+  half-lines on two pages per element, and on 1 and 2 threads that cost more than the sweeps saved
+  (1024^2 x 8 bands, 1 thread: 108 vs 94.5 ms).
 - **The threading race was fftfree's WorkerPool, not a kernel.** A worker that had drained a job
   and decremented `pending` saw `active` still set, re-entered the same job and decremented
   again. The caller then returned while another worker was still inside a chunk. The symptom was
@@ -255,7 +262,7 @@ Where the time went, and what changed:
     job slot.
 
 The wall times in 8.2 were measured on serial Cooley-Tukey. At the default, the FFT part of the
-same work costs about 1/75 of that (23 / 0.31). Python-side masks and references do not shrink.
+same work costs about 1/88 of that (23 / 0.26). Python-side masks and references do not shrink.
 
 **Memory per step.**
 - Native: two float32 planes, plus fftfree's resident interleaved spectrum, about **16 B x bands

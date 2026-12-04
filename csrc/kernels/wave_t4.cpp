@@ -91,7 +91,8 @@ struct FftfreeExecutor {
      * threads (rel_err 1.8e-7), so the CT measurement fallback keeps the pool.
      *
      * 2026-12-03: the plans run fftfree's Stockham kernel (not CT, so not the
-     * race of 1). Every pool job -- fftfree's kernel work and this file's
+     * race of 1). Every pool job -- fftfree's kernel work (whose first and
+     * last passes also read and write re/im from 4 threads) and this file's
      * packing, unpacking and transfer multiply (parallel_elements) -- goes
      * through T4FftPool, which serializes callers (2). The output is the
      * same to the bit at 1, 8 and 16 threads. Thread count: T4FftPool. */
@@ -284,19 +285,50 @@ struct FftfreeExecutor {
      * place (no transposes, no scratch plane) in one dispatch across all
      * bands; the Cooley-Tukey measurement fallback keeps the transposes,
      * threaded on the plan's dispatcher. Each band is a (nx rows, ny cols)
-     * ColMajor plane, band stride nx*ny. */
-    void transform_core(int nx, int ny, int n_bands, bool inverse)
+     * ColMajor plane, band stride nx*ny.
+     *
+     * in_re/in_im, when set, are the input (packed into `interleaved`);
+     * out_re/out_im, when set, receive the result (unpacked from it). From
+     * 4 threads fftfree's first pass reads the split input and its last pass
+     * writes the split output (fft_2d_planes_split), with no separate sweeps;
+     * below that pack_bands/unpack_bands run. */
+    void transform_core(int nx, int ny, int n_bands, bool inverse,
+                        const float* in_re = nullptr, const float* in_im = nullptr,
+                        float* out_re = nullptr, float* out_im = nullptr)
     {
-        /* The shared pool runs one job at a time (T4FftPool). */
-        std::unique_lock<std::mutex> pool_lock;
+        const std::size_t total = static_cast<std::size_t>(nx) * ny
+                                 * static_cast<std::size_t>(n_bands);
         T4FftPool& shared = T4FftPool::instance();
-        if (shared.threads > 1)
-            pool_lock = std::unique_lock<std::mutex>(shared.mutex);
-
-        auto& axis0 = inverse ? inverse_x.plan() : forward_x.plan();
-        auto& axis1 = inverse ? inverse_y.plan() : forward_y.plan();
-        eigfft::fft_inplace_2d_planes<float>(
-            interleaved.data(), nx, ny, n_bands, axis0, axis1);
+        /* Split endpoints from 4 threads: they save the pack and unpack
+         * sweeps through memory, but their store writes two half-lines on
+         * two pages per element where the complex store writes one line, so
+         * they pay only once the pool is bandwidth-bound. Measured 2026-12-03
+         * (7900X, AVX-512, best of 2), split vs pack/unpack:
+         *   1 thread  1024^2 x 8: 108 vs 94.5 ms (slower)
+         *   2 threads 1024^2 x 8:  59 vs 53 ms   (slower)
+         *   4 threads 2048^2 x 3:  55 vs 59 ms,  4096^2: 76 vs 82
+         *   8 threads 2048^2 x 3: 40.2 vs 46.5,  4096^2: 57.1 vs 63.3
+         *  16 threads 2048^2 x 3: 35.1 vs 43.1,  4096^2: 52.6 vs 59.8
+         * Each element gets the same float operations either way. */
+        const bool split = shared.threads >= 4;
+        if (!split && in_re) pack_bands(in_re, in_im, total);
+        if (interleaved.size() < total) interleaved.resize(total);
+        {
+            /* The shared pool runs one job at a time (T4FftPool). */
+            std::unique_lock<std::mutex> pool_lock;
+            if (shared.threads > 1)
+                pool_lock = std::unique_lock<std::mutex>(shared.mutex);
+            auto& axis0 = inverse ? inverse_x.plan() : forward_x.plan();
+            auto& axis1 = inverse ? inverse_y.plan() : forward_y.plan();
+            if (split)
+                eigfft::fft_2d_planes_split<float>(
+                    interleaved.data(), nx, ny, n_bands, axis0, axis1,
+                    in_re, in_im, out_re, out_im);
+            else
+                eigfft::fft_inplace_2d_planes<float>(
+                    interleaved.data(), nx, ny, n_bands, axis0, axis1);
+        }
+        if (!split && out_re) unpack_bands(out_re, out_im, total);
     }
 
     void pack_bands(const float* re, const float* im, std::size_t total)
@@ -323,11 +355,7 @@ struct FftfreeExecutor {
     void transform_multiband(
         float* re, float* im, int nx, int ny, int n_bands, bool inverse)
     {
-        const std::size_t total = static_cast<std::size_t>(nx) * ny
-                                 * static_cast<std::size_t>(n_bands);
-        pack_bands(re, im, total);
-        transform_core(nx, ny, n_bands, inverse);
-        unpack_bands(re, im, total);
+        transform_core(nx, ny, n_bands, inverse, re, im, re, im);
     }
 
     void transform(float* re, float* im, int nx, int ny, bool inverse)
@@ -343,10 +371,7 @@ struct FftfreeExecutor {
     void forward_then_hold(const float* re, const float* im,
                            int nx, int ny, int n_bands)
     {
-        const std::size_t total = static_cast<std::size_t>(nx) * ny
-                                 * static_cast<std::size_t>(n_bands);
-        pack_bands(re, im, total);
-        transform_core(nx, ny, n_bands, false);
+        transform_core(nx, ny, n_bands, false, re, im);
     }
 
     /* Resolves every active band's transfer table, then complex-multiplies
@@ -406,10 +431,7 @@ struct FftfreeExecutor {
      * re/im -- the other half of the forward_then_hold() pair. */
     void hold_then_inverse(float* re, float* im, int nx, int ny, int n_bands)
     {
-        const std::size_t total = static_cast<std::size_t>(nx) * ny
-                                 * static_cast<std::size_t>(n_bands);
-        transform_core(nx, ny, n_bands, true);
-        unpack_bands(re, im, total);
+        transform_core(nx, ny, n_bands, true, nullptr, nullptr, re, im);
     }
 };
 

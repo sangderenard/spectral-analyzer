@@ -89,6 +89,16 @@ against pocketfft C++ and MKL; the method and data are in `bench/README.md`.
   counted it is faster than cuFFT in every cell. Its round-trip error is 5-8e-16. On
   one core it is behind: 1.07-2.04x pocketfft's time and 1.01-1.50x MKL's. c64 on one
   core is also behind at 8 x 4096^2 (1.22x pocketfft's time).
+- **Split re/im endpoints (2026-12-03, late):** `AxisLayout` has optional
+  `split_in_re/im` and `split_out_re/im` (Stockham, plain C2C only; `validate_fft_axis`
+  refuses them otherwise). A load reads its elements from two real arrays instead of
+  `base`; a store writes them to two real arrays. `fft_2d_planes_split` uses them on the
+  first and last pass of a multi-plane 2D transform; `fft_inplace_2d_planes` is that call
+  with no endpoints. Other kernels pack and unpack on the plan's dispatcher. The normal
+  path's round trip is unchanged (c64 and c128, 1 and 8 threads, 512^2 to 2048^2, 1 and 8
+  bands: 0.94-1.03x, within run-to-run noise), and fftfree's tests, `restore_test` and
+  `threads_trace_test` pass. T4 uses the endpoints from 4 threads (`wave_t4.cpp`,
+  `transform_core`).
 
 The useful T4-facing capabilities are:
 

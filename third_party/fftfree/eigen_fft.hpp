@@ -1622,6 +1622,16 @@ struct AxisLayout {
   // layout (and one dispatch) can span several planes. Stockham kernel only.
   Eigen::Index batch_block = 0;
   Eigen::Index block_stride = 0;
+  // Optional split-complex endpoints (Stockham kernel, plain C2C only). With
+  // split_in_re set, the pass reads element o as (split_in_re[o], split_in_im[o])
+  // instead of base[o]; with split_out_re set, it writes the result's real and
+  // imaginary parts there instead of base[o]. Same offsets as base. Set both and
+  // base is unused; set one and base is the other end. This folds a caller's
+  // pack (re, im -> complex) into the first pass and its unpack into the last.
+  const T* split_in_re = nullptr;
+  const T* split_in_im = nullptr;
+  T* split_out_re = nullptr;
+  T* split_out_im = nullptr;
   const MetadataRequest<T>* metadata_requests = nullptr;
   int metadata_request_count = 0;
 
@@ -2638,6 +2648,14 @@ inline void tiled_transpose_colmajor_planes(const std::complex<T>* src, Eigen::I
 }
 
 // Shared input validation for FFT axis execution (hot-path small inline)
+// Whether a pass on this plan can read or write split (re, im) endpoints: the
+// Stockham kernel, plain C2C, no output shaping.
+template<class T>
+inline bool stockham_split_capable(const Plan<T>& P) {
+  return P.kernel().kind == KernelKind::Stockham && P.transform_mode == Plan<T>::TransformMode::C2C &&
+         !P.store_polar && !P.reduce_magnitude;
+}
+
 template<class T>
 inline void validate_fft_axis(const Plan<T>& P, const AxisLayout<T>& layout) {
   if (!layout.valid())
@@ -2646,6 +2664,10 @@ inline void validate_fft_axis(const Plan<T>& P, const AxisLayout<T>& layout) {
     throw std::invalid_argument("AxisLayout axis_size must match Plan::N.");
   if (layout.batch_block > 0 && P.kernel().kind != KernelKind::Stockham)
     throw std::invalid_argument("AxisLayout batch_block (planes in one layout) needs the Stockham kernel.");
+  if ((layout.split_in_re || layout.split_out_re) && !stockham_split_capable(P))
+    throw std::invalid_argument("AxisLayout split endpoints need the Stockham kernel and a plain C2C plan.");
+  if ((layout.split_in_re && !layout.split_in_im) || (layout.split_out_re && !layout.split_out_im))
+    throw std::invalid_argument("AxisLayout split endpoints need both real and imaginary arrays.");
 }
 
 // In-place pre/post transform hooks (hot path, no allocations)
@@ -3364,6 +3386,13 @@ inline void fft_inplace_2d_planes(std::complex<T>* base, Eigen::Index rows, Eige
                                   Eigen::Index tile_cols = 128);
 
 template<class T>
+inline void fft_2d_planes_split(std::complex<T>* base, Eigen::Index rows, Eigen::Index cols,
+                                Eigen::Index planes, const Plan<T>& axis0_plan,
+                                const Plan<T>& axis1_plan, const T* in_re, const T* in_im,
+                                T* out_re, T* out_im, Eigen::Index tile_rows = 64,
+                                Eigen::Index tile_cols = 128);
+
+template<class T>
 inline void fft_inplace_2d(Eigen::Ref<Eigen::Matrix<std::complex<T>, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>> X,
                            const Plan<T>& axis0_plan,
                            const Plan<T>& axis1_plan,
@@ -3388,6 +3417,34 @@ inline void fft_inplace_2d_planes(std::complex<T>* base,
                                   Eigen::Index tile_rows,
                                   Eigen::Index tile_cols)
 {
+  fft_2d_planes_split<T>(base, rows, cols, planes, axis0_plan, axis1_plan, nullptr, nullptr,
+                         nullptr, nullptr, tile_rows, tile_cols);
+}
+
+// As fft_inplace_2d_planes, with split (re, im) endpoints: when in_re is set the
+// input is (in_re, in_im) instead of base, and when out_re is set the result
+// goes to (out_re, out_im) instead of base (all rows*cols*planes, same layout).
+// base is the complex working buffer either way. With the Stockham kernel the
+// first pass reads the split input and the last pass writes the split output,
+// so the caller's pack and unpack sweeps disappear; other kernels pack and
+// unpack on axis0_plan's dispatcher. The split store writes two half-lines on
+// two pages per element where the complex store writes one line: measured on
+// a 7900X (T4, 2026-12-03) it pays from 4 threads and loses on 1 and 2, where
+// separate sweeps are faster.
+template<class T>
+inline void fft_2d_planes_split(std::complex<T>* base,
+                                Eigen::Index rows,
+                                Eigen::Index cols,
+                                Eigen::Index planes,
+                                const Plan<T>& axis0_plan,
+                                const Plan<T>& axis1_plan,
+                                const T* in_re,
+                                const T* in_im,
+                                T* out_re,
+                                T* out_im,
+                                Eigen::Index tile_rows,
+                                Eigen::Index tile_cols)
+{
   using Complex = typename Plan<T>::Complex;
   if (axis0_plan.N != rows) {
     throw std::invalid_argument("axis0_plan length must match matrix rows.");
@@ -3396,6 +3453,16 @@ inline void fft_inplace_2d_planes(std::complex<T>* base,
     throw std::invalid_argument("axis1_plan length must match matrix cols.");
   }
   if (planes <= 0) return;
+  const size_t total = size_t(rows) * size_t(cols) * size_t(planes);
+  const size_t kSweepChunk = 32768;
+  const bool split_in_native = in_re && detail::stockham_split_capable(axis0_plan);
+  const bool split_out_native =
+      out_re && axis1_plan.kernel().kind == KernelKind::Stockham && detail::stockham_split_capable(axis1_plan);
+  if (in_re && !split_in_native) {
+    axis0_plan.dispatcher()->parallel_for(total, kSweepChunk, [&](size_t start, size_t end, int) {
+      for (size_t i = start; i < end; ++i) base[i] = Complex(in_re[i], in_im[i]);
+    });
+  }
 
   AxisLayout<T> axis0_layout;
   axis0_layout.base = base;
@@ -3403,6 +3470,10 @@ inline void fft_inplace_2d_planes(std::complex<T>* base,
   axis0_layout.batch_size = cols * planes;
   axis0_layout.axis_stride = 1;
   axis0_layout.batch_stride = rows;
+  if (split_in_native) {
+    axis0_layout.split_in_re = in_re;
+    axis0_layout.split_in_im = in_im;
+  }
   fft_apply_axis(axis0_plan, axis0_layout);
 
   if (axis1_plan.kernel().kind != KernelKind::Stockham) {
@@ -3420,6 +3491,14 @@ inline void fft_inplace_2d_planes(std::complex<T>* base,
     fft_apply_axis(axis1_plan, axis1_layout);
     detail::tiled_transpose_colmajor_planes<T>(scratch, cols, rows, base, planes,
                                                axis0_plan.dispatcher(), tile_rows, tile_cols);
+    if (out_re) {
+      axis0_plan.dispatcher()->parallel_for(total, kSweepChunk, [&](size_t start, size_t end, int) {
+        for (size_t i = start; i < end; ++i) {
+          out_re[i] = base[i].real();
+          out_im[i] = base[i].imag();
+        }
+      });
+    }
     return;
   }
   // Stockham gathers its lanes through any axis stride: along a row of a
@@ -3435,7 +3514,19 @@ inline void fft_inplace_2d_planes(std::complex<T>* base,
   axis1_layout.batch_stride = 1;
   axis1_layout.batch_block = rows;
   axis1_layout.block_stride = rows * cols;
+  if (split_out_native) {
+    axis1_layout.split_out_re = out_re;
+    axis1_layout.split_out_im = out_im;
+  }
   fft_apply_axis(axis1_plan, axis1_layout);
+  if (out_re && !split_out_native) {
+    axis0_plan.dispatcher()->parallel_for(total, kSweepChunk, [&](size_t start, size_t end, int) {
+      for (size_t i = start; i < end; ++i) {
+        out_re[i] = base[i].real();
+        out_im[i] = base[i].imag();
+      }
+    });
+  }
 }
 
 namespace detail {
@@ -3738,9 +3829,13 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
     for (int lane = 1; lanes_contiguous && lane < safe_width; ++lane) {
       lanes_contiguous = lane_bases[static_cast<size_t>(lane)] == lane_bases[0] + lane;
     }
-    const bool fuse_store = lanes_contiguous && !P.inverse;
+    const T* const split_in_re = layout_capture.split_in_re;
+    const T* const split_in_im = layout_capture.split_in_im;
+    T* const split_out_re = layout_capture.split_out_re;
+    T* const split_out_im = layout_capture.split_out_im;
+    const bool fuse_store = lanes_contiguous && !P.inverse && !split_out_re;
     const bool fuse_load =
-        lanes_contiguous &&
+        lanes_contiguous && !split_in_re &&
         double(N) * double(layout_capture.axis_stride) * double(sizeof(Complex)) <=
             fuse_load_max_bytes();
     Complex* const plane_lanes = layout_capture.base + lane_bases[0];
@@ -3757,6 +3852,26 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
         std::abs(layout_capture.axis_stride) * ptrdiff_t(sizeof(Complex)) >= ptrdiff_t(4096);
     const ptrdiff_t lane_first = lane_bases[0];
     const ptrdiff_t lane_last = lane_bases[static_cast<size_t>(safe_width - 1)];
+    if (split_in_re) {
+    // Split input: the same gather from two real arrays (the caller's pack).
+    for (int i = 0; i < N; ++i) {
+      const ptrdiff_t off = ptrdiff_t(i) * ptrdiff_t(layout_capture.axis_stride);
+      Complex* dest = stage_in + i * lane_capacity;
+      const T* re_row = split_in_re + off;
+      const T* im_row = split_in_im + off;
+      if (prefetch_gather && i + kGatherAhead < N) {
+        const ptrdiff_t ahead = ptrdiff_t(kGatherAhead) * ptrdiff_t(layout_capture.axis_stride);
+        EIGFFT_PREFETCH_READ(re_row + ahead + lane_first);
+        EIGFFT_PREFETCH_READ(re_row + ahead + lane_last);
+        EIGFFT_PREFETCH_READ(im_row + ahead + lane_first);
+        EIGFFT_PREFETCH_READ(im_row + ahead + lane_last);
+      }
+      for (int lane = 0; lane < safe_width; ++lane) {
+        const ptrdiff_t lb = lane_bases[static_cast<size_t>(lane)];
+        dest[lane] = Complex(re_row[lb], im_row[lb]);
+      }
+    }
+    } else
     for (int i = 0; i < N; ++i) {
       const ptrdiff_t off = ptrdiff_t(i) * ptrdiff_t(layout_capture.axis_stride);
       Complex* dest = stage_in + i * lane_capacity;
@@ -3988,6 +4103,21 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
   #if EIGFFT_TIMING
       timing_internal::ScopedTimer __t_post_store(timing_internal::Bin::PostButterfly);
   #endif
+      if (split_out_re) {
+      // Split output: the same scaled scatter into two real arrays (the caller's unpack).
+      for (int i = 0; i < N; ++i) {
+        const ptrdiff_t off = ptrdiff_t(i) * ptrdiff_t(layout_capture.axis_stride);
+        const Complex* src = final_buf + i * lane_capacity;
+        T* re_row = split_out_re + off;
+        T* im_row = split_out_im + off;
+        for (int lane = 0; lane < safe_width; ++lane) {
+          const ptrdiff_t lb = lane_bases[static_cast<size_t>(lane)];
+          const Complex v = src[lane] * scale;
+          re_row[lb] = v.real();
+          im_row[lb] = v.imag();
+        }
+      }
+      } else
       for (int i = 0; i < N; ++i) {
         const ptrdiff_t off = ptrdiff_t(i) * ptrdiff_t(layout_capture.axis_stride);
         const Complex* src = final_buf + i * lane_capacity;
@@ -4005,7 +4135,19 @@ void stockham_execute_axis(const Plan<T>& P, const AxisLayout<T>& layout, Kernel
 #if EIGFFT_TIMING
   timing_internal::ScopedTimer __t_post_store2(timing_internal::Bin::PostButterfly);
 #endif
-      if (!fuse_store)
+      if (split_out_re) {
+      for (int i = 0; i < N; ++i) {
+        const ptrdiff_t off = ptrdiff_t(i) * ptrdiff_t(layout_capture.axis_stride);
+        const Complex* src = final_buf + i * lane_capacity;
+        T* re_row = split_out_re + off;
+        T* im_row = split_out_im + off;
+        for (int lane = 0; lane < safe_width; ++lane) {
+          const ptrdiff_t lb = lane_bases[static_cast<size_t>(lane)];
+          re_row[lb] = src[lane].real();
+          im_row[lb] = src[lane].imag();
+        }
+      }
+      } else if (!fuse_store)
       for (int i = 0; i < N; ++i) {
         const ptrdiff_t off = ptrdiff_t(i) * ptrdiff_t(layout_capture.axis_stride);
         const Complex* src = final_buf + i * lane_capacity;

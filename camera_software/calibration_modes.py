@@ -583,8 +583,11 @@ CALIBRATION_MODES: tuple[CalibrationModeSpec, ...] = (
              "Power, reversibility, 8-lane parity and plan reuse at a new pitch.",
              "each identity within its floating-point tolerance"),
             ("painted_iris", "Painted iris: rays in, waves through, rays out",
-             "An iris painted with wave patches only along its blade edges (iris_edge_wave_regions): collimated "
-             "rays cross the patches and leave through the native W2 exit as geometric or edge-diffracted rays.",
+             "An iris painted with wave patches only along its blade edges (iris_edge_wave_regions), in the real "
+             "scene: the iris solid is present and one collimated beam lights the whole iris. Rays through a "
+             "patch leave through the native W2 exit as geometric or edge-diffracted rays. "
+             "Run in every supported form: the blade cut by one slice plane or several, the analytic pattern "
+             "or the scene's mesh, the default or the edge-aligned patch frame; each form must pass.",
              "N far-field spikes for an even blade count, 2N for an odd one; each spike on its edge normal "
              "within 2 degrees; spike envelope and between-spike power against the full-aperture Fourier "
              "pattern within 5 %"),

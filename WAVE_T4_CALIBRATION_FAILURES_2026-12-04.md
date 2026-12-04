@@ -237,6 +237,86 @@ Not done: the camera scene does not declare its iris context's solid. That conte
 axis is world +z, while the optical axis after `build_tracer`'s rotation is -X. Its
 blade rows still carry no n, k.
 
+#### The calibration lit thin strips; it now lights the whole iris
+
+Until 2026-12-04, painted_iris lit only a +-4 um strip across each edge, along 60% of each
+patch. It was written that way by an agent on 2026-12-03 (4c5baac), and it graded the result
+against the Fourier pattern of a fully lit iris. So the rows compared a different experiment:
+the strip's own boundaries, and the ends of each lit piece, diffracted into the rows being
+graded. Every painted_iris number above this section, and the "every supported form" table
+below, was measured with those strips. Owner, 2026-12-04: a calibration is the real equipment
+in the real simulation doing a real thing.
+
+painted_iris now runs as the real experiment:
+- the iris solid is always in the scene, whichever obstacle the patches use;
+- one collimated beam covers the whole iris: radius = the opening's corners + 2 patch radii,
+  one ray per 1.5 um square cell (jittered), each ray declaring its cell as its tube;
+- the whole beam is submitted at once, so each patch receives all of its rays in one epoch
+  (36 epochs, 36 classes and no capacity closures for 6 blades, 171k rays, 35 s).
+
+Measured 2026-12-04, seed 1, every form, 588 s. The azimuth row passes in every form.
+
+| form | count 6 / 5 | exponent 6 / 5 | contrast 6 / 5 | mean line 6 / 5 (um) |
+|---|---|---|---|---|
+| several, analytic, default | 6 / 6 | +0.36 / +0.32 | 0.049 / 0.155 | 0.158 / 0.164 |
+| several, analytic, edge | 6 / 10 | +0.33 / +0.29 | 0.040 / 0.162 | 0.178 / 0.193 |
+| several, mesh, default | 6 / 6 | +0.36 / +0.33 | 0.049 / 0.156 | 0.158 / 0.164 |
+| several, mesh, edge | 6 / 10 | +0.33 / +0.30 | 0.042 / 0.162 | 0.163 / 0.167 |
+| one, analytic, default | 2 / 1 | +0.37 / +0.38 | 0.047 / 0.168 | -0.022 / -0.014 |
+| one, analytic, edge | 6 / 5 | +0.38 / +0.31 | 0.040 / 0.154 | -0.129 / -0.109 |
+| one, mesh, default | 2 / 2 | +0.37 / +0.42 | 0.047 / 0.157 | -0.022 / -0.011 |
+| one, mesh, edge | 6 / 6 | +0.36 / +0.31 | 0.040 / 0.155 | -0.122 / -0.089 |
+| expected | 6 / 10 | -1.97 / -1.98 | 0.010 / 0.025 | |
+
+What the real experiment shows:
+- The envelope exponent is +0.29 to +0.42 in every form. With the strips it ranged from
+  +0.12 to +1.23 by form. It no longer depends on the form, so what remains is one systematic
+  fault in the kernel, not in the harness. The light now crosses every patch border, and a
+  field cut off at a patch border diffracts like an edge (the Keller split removes only the
+  blade's straight-through part). That is the leading candidate, and the next measurement.
+- The contrast is 4x (6 blades) and 6x (5 blades) the reference, in every form.
+- The count passes with the blade cut at several planes in the edge frame. In the default
+  frame it passes 6 blades and finds 6 of 10 for 5. The thin screen (one plane) fails in the
+  default frame (2 of 6, 1 or 2 of 10).
+
+#### Every supported form, held to the same bounds (measured with the strips; superseded)
+
+Owner, 2026-12-04: a calibration with several supported forms passes in each, or declares
+each form's own error bound and passes within it. painted_iris now runs in every form
+(`painted_iris_every_form`, the suite's `painted_iris`):
+- blade planes: "several" is a 2 um blade on the plane at 0, cut at three planes; "one" is a
+  0.2 um blade inside the slice (0, 1) um;
+- obstacle: analytic or mesh;
+- frame: default or edge.
+
+No form has a bound of its own yet. Measured 2026-12-04, seed 1, 358 s. The azimuth row
+passes in every form.
+
+| form | count 6 / 5 | exponent 6 / 5 | contrast 6 / 5 | mean line 6 / 5 (um) |
+|---|---|---|---|---|
+| several, analytic, default | 2 / 5 | +0.99 / +0.65 | 0.055 / 0.249 | 0.155 / 0.153 |
+| several, analytic, edge | 6 / 10 | +1.23 / +0.97 | 0.055 / 0.219 | 0.180 / 0.191 |
+| several, mesh, default | 2 / 5 | +0.99 / +0.66 | 0.055 / 0.249 | 0.155 / 0.154 |
+| several, mesh, edge | 6 / 10 | +1.20 / +0.98 | 0.051 / 0.219 | 0.163 / 0.165 |
+| one, analytic, default | 2 / 2 | +0.35 / +0.12 | 0.089 / 0.344 | -0.040 / -0.031 |
+| one, analytic, edge | 6 / 9 | +0.70 / +0.55 | 0.066 / 0.252 | -0.129 / -0.122 |
+| one, mesh, default | 2 / 2 | +0.35 / +0.13 | 0.089 / 0.342 | -0.040 / -0.030 |
+| one, mesh, edge | 6 / 9 | +0.68 / +0.53 | 0.064 / 0.253 | -0.123 / -0.110 |
+| expected | 6 / 10 | -1.97 / -1.98 | 0.010 / 0.025 | |
+
+What this shows:
+- No form passes. The envelope and contrast rows fail everywhere. The count passes only in
+  the edge frame (except one plane, 5 blades: 9 of 10), and the edge frame is the form whose
+  result depends on the edge's sub-cell position.
+- A thin screen in one slice is not easier than a blade cut at several planes. It loses
+  more spikes in the default frame (2 of 10 for 5 blades), although the Keller test's
+  one-plane patches are two-sided (+0.02 to +0.08). The iris's patches and the test's
+  patches therefore differ in something the test does not cover.
+- Mesh equals analytic in the default frame (the one-plane rows match exactly). In the edge
+  frame they differ, with fitted lines 0.180 against 0.163 um. With the edge on the grid,
+  the closed column test and the analytic pattern resolve sub-columns that lie exactly on
+  the edge differently. That is the sub-cell sensitivity again.
+
 ### 5. Known, not the cause here
 
 - Positions and directions of diffracted rays are drawn independently (documented in the
@@ -300,8 +380,9 @@ Compiles are reserved to the compiler efficiency session.
    confirmed, -0.43/-0.45).
 3. Done 2026-12-04: E's edge vs G's line (finding 4): -0.15 um, from the two mask planes;
    one plane gives +0.008 um and a balance of +0.004.
-4. Owner's decision: whether the calibration's blade is a thin screen in one slice, or the
-   Keller split is made to hold for a blade cut at several planes. Then rerun painted_iris.
+4. Decided by the owner 2026-12-04: both blade forms are supported, so painted_iris must pass
+   in each (and in each obstacle and frame), or declare each form's own bound. Done: it runs
+   every form; none passes (table above).
 5. point_phase after the chunked reducer.
 6. The envelope fault (exponent about +1): the spectrum of S against E at pixel-scale
    angles on one patch, to find where the white power enters (S, the exit sampler, or the

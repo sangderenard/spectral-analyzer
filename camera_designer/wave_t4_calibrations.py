@@ -544,12 +544,13 @@ def invariants(n=256, dx=0.5e-6):
 
 
 def iris_scene_tracer(iris, lam, axis=(0.0, 0.0, 1.0), blade_z=0.0, obstacle="analytic"):
-    """The calibration scene: an absorbing far plane at z = 1 m and, with ``obstacle="mesh"``,
-    the iris's own solid (``LivePhysicalAperture.triangle_mesh`` in the arena frame, its
-    centre at z = ``blade_z``) with a material row carrying the blade's complex index.
-    Returns the tracer and the payload tail its edge patches append: none for the analytic
-    pattern, else a painted SOLD trailer naming the iris triangles (one solid), which
-    replaces the pattern in every arena that declares it."""
+    """The calibration scene: the iris's own solid (``LivePhysicalAperture.triangle_mesh`` in
+    the arena frame, its centre at z = ``blade_z``, a material row carrying the blade's complex
+    index) and an absorbing far plane at z = 1 m.  The solid is always there: light that misses
+    the wave patches meets the real blades.  ``obstacle`` chooses what the patches use: the
+    analytic pattern (no payload tail), or the scene's mesh, a painted SOLD trailer naming the
+    iris triangles (one solid), which replaces the pattern in every arena that declares it.
+    Returns the tracer and that tail."""
     import _spectral_kernels as kernels
     from camera_software.optical_transport_graph import wave_solid_trailer
     from ray_tracer_bridge import per_tri_spectral_to_mat_buf
@@ -558,46 +559,55 @@ def iris_scene_tracer(iris, lam, axis=(0.0, 0.0, 1.0), blade_z=0.0, obstacle="an
     freq = np.array([C_LIGHT / lam])
     verts = np.asarray([[-1, -1, 1.0, 1, -1, 1.0, 0, 1, 1.0]], np.float64)   # absorbing far plane
     normals = np.asarray([[0, 0, -1.0]])
-    ior = None
-    tail = ()
-    if obstacle == "mesh":
-        mesh_v, mesh_n = iris.triangle_mesh(axis=axis, center_m=np.asarray(axis, float) * blade_z)
-        tail = wave_solid_trailer([(1, len(mesh_v))], painted=True)
-        verts = np.vstack([verts, mesh_v]); normals = np.vstack([normals, mesh_n])
-        ior = (np.r_[1.0, np.full(len(mesh_v), iris.material_n_real)][:, None],
-               np.r_[0.0, np.full(len(mesh_v), iris.material_n_imag)][:, None])
+    mesh_v, mesh_n = iris.triangle_mesh(axis=axis, center_m=np.asarray(axis, float) * blade_z)
+    tail = wave_solid_trailer([(1, len(mesh_v))], painted=True) if obstacle == "mesh" else ()
+    verts = np.vstack([verts, mesh_v]); normals = np.vstack([normals, mesh_n])
+    ior_re = np.r_[1.0, np.full(len(mesh_v), iris.material_n_real)][:, None]
+    ior_im = np.r_[0.0, np.full(len(mesh_v), iris.material_n_imag)][:, None]
     zero = np.zeros((len(verts), 1))
     mat_idx, mat_buf, mat_count = per_tri_spectral_to_mat_buf(
-        zero, zero, zero, freq, **({} if ior is None else
-                                   {"ior_real_bands": ior[0], "ior_imag_bands": ior[1]}))
+        zero, zero, zero, freq, ior_real_bands=ior_re, ior_imag_bands=ior_im)
     tr = kernels.RayTracer(len(verts), verts, normals, mat_idx, mat_buf, int(mat_count), freq, C_LIGHT,
                            np.zeros(1))
     return tr, tail
 
 
-def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-6, rays_per_patch=200, strip=4e-6,
-                 seed=1, rotation_deg=0.0, exit_rays_per_contribution=8.0, declared_tube=True, edge_aligned=False,
-                 obstacle="analytic"):
+def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-6, beam_radius_m=None,
+                 ray_pitch_m=1.5e-6, seed=1, rotation_deg=0.0, exit_rays_per_contribution=8.0, declared_tube=True, edge_aligned=False,
+                 obstacle="analytic", blade_planes="several", label=""):
     """The handoff, rays in -> waves through -> rays out, on an iris painted only along its
-    blade edges (``iris_edge_wave_regions``).  Collimated rays from one laser mode (one declared
-    coherence identity) cross each edge patch; each patch receives them coherently
+    blade edges (``iris_edge_wave_regions``), in the real scene: the iris solid is there
+    (``iris_scene_tracer``) and one collimated laser beam lights the whole iris.  The beam is a
+    disk of radius ``beam_radius_m`` (default: the opening's corners plus two patch radii, so its
+    rim falls on the blades), sampled by one ray per ``ray_pitch_m`` square cell (jittered);
+    each ray declares its cell as its tube, so the beam is a uniform plane wave.  Rays through
+    the opening away from the edges pass straight; rays on the blades meet the solid; rays
+    through an edge patch are solved as a wave.  The far field is graded against the Fourier
+    pattern of the whole iris under that same uniform light.  (Until 2026-12-04 this
+    calibration lit only +-4 um strips across each edge, in pieces 60%% of a patch long, and
+    graded them against the whole iris's pattern: a different experiment.)  All rays are
+    submitted together, so each patch receives every ray of the beam that crosses it in one
+    epoch.  The rays of one laser mode (one declared coherence identity) crossing a patch
+    are received coherently
     (``WaveReceptionContract``, coherence classes): the rays through a patch are one field, solved
     once, and leave as the geometric continuations of the rays that entered the opening plus rays
     drawn from the edge-diffracted field's angular spectrum (``exit_rays_per_contribution`` per
-    arriving ray, each carrying its share of the diffracted power).  The laser declares its
-    ray bundle's tube (``declared_tube``: each ray stands for its strip's area / its ray count),
-    so the received field is the plane wave itself, not the random sampling's density ripple.
+    arriving ray, each carrying its share of the diffracted power).  ``declared_tube=False``
+    drops the declared tube (the field is then estimated from the sample density).
     A straight
     edge diffracts perpendicular to itself, so the exit directions (the far field) carry a spike
     along each edge normal, both senses: N spikes for an even blade count, 2N for an odd one;
-    geometric optics alone gives none.  The collimated beam lights a strip +-``strip`` across each
-    edge (edge diffraction comes from within a few wavelengths of it; the spike directions do not
-    depend on the strip).  Rows: the spike count, and each spike's power-weighted
+    geometric optics alone gives none.  Rows: the spike count, and each spike's power-weighted
     azimuth against its edge normal (error bar: a bootstrap over the edge patches, since the
     rays through one patch share one wave solve).
     ``obstacle="mesh"``: each patch's obstacle is the iris solid in the scene (its triangles'
     chords and silhouette, ``iris_scene_tracer``) in place of the analytic pattern; for this
     extruded iris the two are expected to agree.
+    ``blade_planes``: where the march's slice planes cut the blade (slices 1 um, the arena's
+    planes at -1, 0, +1 um).  ``"several"``: a 2 um blade centred on the plane at 0, cut at
+    three planes.  ``"one"``: a 0.2 um blade centred in the slice (0, 1) um, a thin screen
+    inside one slice.  Both are supported forms, and each must pass
+    (``painted_iris_every_form``).  ``label`` prefixes every row and ledger key.
     The pitch carries angles to asin(lambda / 2 dx) = %.0f deg; the spikes are read within 150 mrad."""
     import time
     from camera_software.optical_transport_graph import (
@@ -607,21 +617,26 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
         install_source_mode_block)
     from camera_software.physical_aperture import LivePhysicalAperture
     axis = (0.0, 0.0, 1.0)
+    thickness, blade_z = {"several": (2e-6, 0.0), "one": (0.2e-6, 0.5e-6)}[blade_planes]
+    prefix = f"{label} " if label else ""
     rows, field = [], {"lam": lam, "blades": {}}
     for n in blades:
         iris = LivePhysicalAperture.iris(f"wave.calibration.iris{n}", blade_count=n, opening_radius_m=radius,
-                                         assembly_radius_m=radius + 0.2e-3, thickness_m=2e-6,
+                                         assembly_radius_m=radius + 0.2e-3, thickness_m=thickness,
                                          rotation_rad=math.radians(rotation_deg))
-        tr, solid_tail = iris_scene_tracer(iris, lam, axis, 0.0, obstacle)
+        tr, solid_tail = iris_scene_tracer(iris, lam, axis, blade_z, obstacle)
         regions = iris_edge_wave_regions(iris.key, iris, (0.0, 0.0, 0.0), axis, patch_radius_m=patch,
                                          longitudinal_step_m=1e-6, longitudinal_steps=4,
                                          edge_aligned=edge_aligned)
+        # Capacity above any patch's share of the beam: an epoch closes at the quiescent
+        # frontier, after the whole beam has arrived, never part-way through a patch.
         reception = WaveReceptionContract(policy=WaveReceptionPolicy.COHERENCE_CLASSES,
-                                          exit_rays_per_contribution=exit_rays_per_contribution)
+                                          exit_rays_per_contribution=exit_rays_per_contribution,
+                                          capacity=1 << 16)
         for _key, region in regions:
             # With edge_aligned, each patch's transverse x axis runs along its blade edge
             # (payload version 3), so every edge lies on the march grid.
-            payload = np.ascontiguousarray([*iris.wave_payload(axis, center_m=(0.0, 0.0, 0.0),
+            payload = np.ascontiguousarray([*iris.wave_payload(axis, center_m=(0.0, 0.0, blade_z),
                                                                frame_x=region.get("aperture_frame_x")),
                                             *reception.trailer(), *solid_tail], np.float64)
             tr.add_scale_context(pos=np.asarray(region["center_m"]), radius=region["radius_m"], scale_type=1,
@@ -631,23 +646,19 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
                            wave_grid_dx_m=dx)
         ex, ey, _ez = LivePhysicalAperture.frame(axis)
         rng = np.random.default_rng(seed)
-        origins = []
-        for _key, region in regions:
-            c = np.asarray(region["center_m"]); lc = np.array((c @ ex, c @ ey))
-            # The blade edge under this patch: its polygon sector.
-            k = int(((math.atan2(lc[1], lc[0]) - iris.rotation_rad) % (2 * math.pi)) // (2 * math.pi / n))
-            p0, p1 = iris.edge_segments()[k]
-            t = (p1 - p0) / np.linalg.norm(p1 - p0); nrm = np.array((t[1], -t[0]))
-            across = rng.uniform(-strip, strip, (rays_per_patch, 1))
-            along = rng.uniform(-.6 * patch, .6 * patch, (rays_per_patch, 1))
-            local = lc + across * nrm + along * t
-            origins.append(local[:, :1] * ex + local[:, 1:] * ey + np.array((0.0, 0.0, -3e-5)))
-        origins = np.vstack(origins)
+        # The beam: a disk over the whole iris, one ray per pitch-square cell, jittered in it.
+        beam = float(beam_radius_m) if beam_radius_m is not None else radius + 2 * patch
+        pitch = float(ray_pitch_m)
+        cells = np.arange(-beam, beam, pitch) + 0.5 * pitch
+        gx, gy = np.meshgrid(cells, cells, indexing="ij")
+        local = np.column_stack([gx.ravel(), gy.ravel()]) + rng.uniform(-.5 * pitch, .5 * pitch, (gx.size, 2))
+        local = local[np.hypot(local[:, 0], local[:, 1]) <= beam]
+        origins = local[:, :1] * ex + local[:, 1:] * ey + np.array((0.0, 0.0, -3e-5))
         # One laser mode: every ray's tag bound to one Jones mode and coherence identity. The
-        # source declares its ray bundle's tube: each ray stands for its strip's area / its ray
-        # count, and a collimated plane wave has no solid angle (RayBundleContract tube).
+        # source declares its ray bundle's tube: each ray stands for its cell, and a collimated
+        # plane wave has no solid angle (RayBundleContract tube).
         tags = np.arange(1, len(origins) + 1, dtype=np.uint64)
-        tube_area = (2 * strip) * (1.2 * patch) / rays_per_patch
+        tube_area = pitch * pitch
         modes = ComplexOperatorStateBlock()
         modes.add_basis(TransverseBasis.from_direction(axis))
         modes.add_operator(ComplexOpticalOperator())
@@ -656,12 +667,10 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
                                                 tube_area_m2=tube_area if declared_tube else 0.0))
         install_source_mode_block(tr, tags, modes, mode_indices=np.zeros(len(tags), np.uint32))
         t0 = time.time()
-        for start in range(0, len(origins), 2000):
-            o = origins[start:start + 2000]
-            tr.submit_rays(o, np.tile([0.0, 0.0, 1.0], (len(o), 1)), np.ones((len(o), 1), np.complex128),
-                           tags=tags[start:start + 2000], max_bounces=3, min_amplitude=1e-14)
-            while tr.in_flight_count():
-                time.sleep(.005)
+        tr.submit_rays(origins, np.tile([0.0, 0.0, 1.0], (len(origins), 1)),
+                       np.ones((len(origins), 1), np.complex128), tags=tags, max_bounces=3, min_amplitude=1e-14)
+        while tr.in_flight_count():
+            time.sleep(.005)
         reception_ledger = {}
         for stats in tr.wave_arena_stats():
             for key, value in stats["reception"].items():
@@ -722,10 +731,11 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
         peaks = [i for i in range(72) if smooth[i] > .35 * smooth.max()
                  and smooth[i] >= smooth[i - 1] and smooth[i] >= smooth[(i + 1) % 72]]
         field["blades"][n] = dict(slope=slope[diff], power=w, hist=hist, normals=normals, seconds=time.time() - t0)
-        LEDGER.setdefault("painted_iris", {})[f"{n} blades"] = {
+        LEDGER.setdefault("painted_iris", {})[f"{prefix}{n} blades"] = {
             "rays_in": int(len(origins)), "exit_records": int(len(floats)), "exit_power": float(power.sum()),
             "exit_power_per_ray": float(power.sum() / max(len(origins), 1)), "diffracted_power": float(w.sum()),
-            "rotation_deg": float(rotation_deg), "dx_m": float(dx), "edge_aligned": bool(edge_aligned), "obstacle": str(obstacle),
+            "rotation_deg": float(rotation_deg), "dx_m": float(dx), "beam_radius_m": beam, "ray_pitch_m": pitch, "edge_aligned": bool(edge_aligned), "obstacle": str(obstacle),
+            "blade_planes": str(blade_planes), "blade_thickness_m": float(thickness), "blade_z_m": float(blade_z),
             "exit_rays_per_contribution": float(exit_rays_per_contribution), "declared_tube": bool(declared_tube), "reception": reception_ledger,
             "normals_deg": [float(e) for e in normals], "spike_offsets_deg": [float(o) for o in offsets],
             "spike_offset_se_deg": [float(v) for v in ses],
@@ -735,23 +745,45 @@ def painted_iris(lam=550e-9, blades=(6, 5), radius=0.3e-3, patch=25e-6, dx=0.5e-
             "peak_spacings_deg": [float(v) for v in np.diff([5 * i + 2.5 for i in peaks] + [5 * peaks[0] + 362.5])]
             if peaks else []}
         share = float(w.sum() / max(power.sum(), 1e-300))
-        rows.append(_row(f"{n} blades: far-field spikes (count)", len(peaks), len(normals), float("nan"), 0,
+        rows.append(_row(f"{prefix}{n} blades: far-field spikes (count)", len(peaks), len(normals), float("nan"), 0,
                          relative=False, rays=len(origins), patches=len(regions)))
-        rows.append(_row(f"{n} blades: spike azimuth - edge normal (deg), each spike", offsets, np.zeros(len(normals)),
+        rows.append(_row(f"{prefix}{n} blades: spike azimuth - edge normal (deg), each spike", offsets, np.zeros(len(normals)),
                          ses, 2.0, relative=False))
-        rows.append(_info(_row(f"{n} blades: spike azimuth by density peak - edge normal (deg), each spike",
+        rows.append(_info(_row(f"{prefix}{n} blades: spike azimuth by density peak - edge normal (deg), each spike",
                                peak_offsets, np.zeros(len(normals)), peak_ses, 2.0, relative=False)))
-        rows.append(_info(_row(f"{n} blades: edge-diffracted share of exit power", share, share, float("nan"), 1)))
+        rows.append(_info(_row(f"{prefix}{n} blades: edge-diffracted share of exit power", share, share, float("nan"), 1)))
         # Envelope (battery T1): power per unit polar angle along the spikes, and between them,
         # against the Fraunhofer pattern of the whole iris (numpy FFT of the area-sampled opening,
         # independent of T4 and of the edge model).  Edge diffraction falls as theta^-2.
         env = _iris_envelope(iris, lam, phi, w, np.hypot(slope[diff, 0], slope[diff, 1]), normals, half)
         field["blades"][n]["envelope"] = env
-        rows.append(_row(f"{n} blades: spike envelope exponent (power per unit angle ~ theta^p) vs full-aperture Fourier",
+        rows.append(_row(f"{prefix}{n} blades: spike envelope exponent (power per unit angle ~ theta^p) vs full-aperture Fourier",
                          env["p_w2"], env["p_fourier"], env["p_w2_se"], .05))
-        rows.append(_row(f"{n} blades: between-spike / on-spike power, 20-100 mrad, vs full-aperture Fourier",
+        rows.append(_row(f"{prefix}{n} blades: between-spike / on-spike power, 20-100 mrad, vs full-aperture Fourier",
                          env["contrast_w2"], env["contrast_fourier"], env["contrast_w2_se"], .05))
     FIELDS["painted_iris"] = field
+    return rows
+
+
+PAINTED_IRIS_FORMS = tuple(
+    (planes, obstacle, aligned)
+    for planes in ("several", "one") for obstacle in ("analytic", "mesh") for aligned in (False, True))
+
+
+def painted_iris_every_form(forms=PAINTED_IRIS_FORMS, **kwargs):
+    """painted_iris in every supported form (owner, 2026-12-04: a calibration with several
+    supported forms passes in each, or declares each form's own error bound and passes within
+    it).  The forms: where the slice planes cut the blade (several, one), the obstacle (the
+    analytic pattern, the scene's mesh) and the patch frame (default, along the edge).  Every
+    form is held to the same bounds; none has a bound of its own yet.  The pictures show the
+    first form."""
+    rows, first_field = [], None
+    for planes, obstacle, aligned in forms:
+        label = f"[{planes} plane{'s' if planes == 'several' else ''}, {obstacle}, " \
+                f"{'edge' if aligned else 'default'} frame]"
+        rows += painted_iris(blade_planes=planes, obstacle=obstacle, edge_aligned=aligned, label=label, **kwargs)
+        first_field = first_field or FIELDS["painted_iris"]
+    FIELDS["painted_iris"] = first_field
     return rows
 
 
@@ -1309,7 +1341,7 @@ CALIBRATIONS = {
     "double_slit": double_slit,
     "airy": airy,
     "invariants": invariants,
-    "painted_iris": painted_iris,
+    "painted_iris": painted_iris_every_form,
     # battery v2 (2026-12-03)
     "boundary": boundary,
     "evanescent": evanescent,

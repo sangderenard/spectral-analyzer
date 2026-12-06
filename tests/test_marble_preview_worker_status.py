@@ -22,6 +22,34 @@ def test_atomic_status_retries_transient_permission_error(tmp_path, monkeypatch)
     assert target.read_text(encoding="utf-8") == '{"state": "exposing"}'
 
 
+def test_native_sensor_uses_existing_hdr_preview_and_status_route(tmp_path):
+    import json
+    import numpy as np
+
+    from camera_designer.film_response import normalize_film_response
+    from camera_designer.marble_color_profile import sensor_to_linear_srgb
+    raw = np.zeros((4, 4, 3), np.float32)
+    raw[1, 2] = [.4, .2, .1]
+    camera = {'eye_m': [0., 0., 1.], 'target_m': [0., 0., 0.],
+              'up_m': [0., 1., 0.], 'fov_degrees': 30.}
+    response = normalize_film_response()
+    status = worker._snapshot(
+        None, tmp_path, 'native-test', 1, 0.1, 0.01, 32, 16,
+        finished=True, transport='fixed:3', film_response=response,
+        native_sensor_image=raw, native_camera=camera,
+        native_geometry_stats={'placed_optics': {'lenses': 1}})
+    assert status['state'] == 'complete'
+    assert status['camera'] == 'Spectral native T5 pixel-cone sensor'
+    assert status['visible_pixels'] == 1
+    assert status['frames'][0]['camera'] == camera
+    assert json.loads((tmp_path / 'status.json').read_text()) == status
+    assert (tmp_path / status['image']).is_file()
+    with np.load(tmp_path / status['hdr']) as hdr:
+        np.testing.assert_array_equal(hdr['linear_rgb_exposure'], raw)
+        np.testing.assert_allclose(hdr['linear_srgb_exposure'],
+                                   sensor_to_linear_srgb(raw, response)[0])
+
+
 def test_timed_shop_cutoff_precedes_routed_flash_and_sensor_admission():
     frames=[{'t0':0.0,'t1':2.0,'pbr':[0.0]*32,
              'emitter_profiles':{'version':1,'records':[

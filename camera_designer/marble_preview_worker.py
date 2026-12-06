@@ -310,8 +310,19 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
               frame_elapsed: float = 0.0, completed_frames: tuple[dict, ...] = (),
               gamma: float = 1.0, film_response: dict | None = None,
               display_params: dict | None = None, publish_status: bool = True,
-              calibration_regions: dict | None = None, monochrome: bool = False) -> dict:
-    from OpenGL.GL import GL_TEXTURE_2D, GL_RGBA, GL_FLOAT, glBindTexture, glGetTexImage, glFinish
+              calibration_regions: dict | None = None, monochrome: bool = False,
+              native_sensor_image: np.ndarray | None = None,
+              native_camera: dict | None = None,
+              native_geometry_stats: dict | None = None,
+              native_bounce_diagnostic: dict | None = None,
+              native_white_lines: np.ndarray | None = None) -> dict:
+    if native_sensor_image is None:
+        from OpenGL.GL import GL_TEXTURE_2D, GL_RGBA, GL_FLOAT, glBindTexture, glGetTexImage, glFinish
+    elif transport != "fixed:3":
+        raise ValueError("native Studio sensor snapshot requires fixed:3 transport")
+    snapshot_camera = native_camera if native_sensor_image is not None else getattr(accumulator, '_frame_camera', None)
+    snapshot_stats = native_geometry_stats if native_sensor_image is not None else getattr(accumulator, '_geometry_stats', None)
+    snapshot_bounce = native_bounce_diagnostic if native_sensor_image is not None else getattr(accumulator, '_bounce_diagnostic', None)
 
     # Applied after each branch's own exposure/filmic tonemap, on the final
     # [0,1] display value: gamma>1 lifts midtones (the preview looked stark
@@ -322,24 +333,33 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
 
     color_profile = None
     coverage = None
-    glFinish()
+    if native_sensor_image is None:
+        glFinish()
     if transport in ("fixed:3", "fixed:4", "fixed:8"):
         # FilmStack's ordered R/G/B emulsion layers are separate linear
         # RGBA32F exposure textures. Their RGB components repeat the scalar
         # exposure; read one component from each, preserving relative energy.
         layers = []
-        for texture in accumulator._textures[:(8 if transport == "fixed:8" else 4 if transport == "fixed:4" else 3)]:
-            glBindTexture(GL_TEXTURE_2D, texture)
-            raw = glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT)
-            layer = np.frombuffer(raw, dtype=np.float32).reshape(
-                accumulator._h, accumulator._w, 4)
-            layers.append(layer[:, :, 0].copy())
-            if getattr(accumulator, "_history_samples", 0):
-                # sensor_store writes alpha=1 for every sampled pixel,
-                # including a genuinely black/zero-radiance contribution.
-                # clear() restores alpha=0. Luminance is not a coverage test.
-                sampled = np.isfinite(layer[:, :, 3]) & (layer[:, :, 3] > 0)
-                coverage = sampled.copy() if coverage is None else coverage & sampled
+        if native_sensor_image is not None:
+            native_linear = np.asarray(native_sensor_image, np.float32)
+            if (native_linear.ndim != 3 or native_linear.shape[2] != 3
+                    or native_linear.shape[0] != native_linear.shape[1]
+                    or not np.isfinite(native_linear).all()):
+                raise ValueError("native Studio sensor image must be finite square RGB")
+            layers = [native_linear[:, :, band].copy() for band in range(3)]
+        else:
+            for texture in accumulator._textures[:(8 if transport == "fixed:8" else 4 if transport == "fixed:4" else 3)]:
+                glBindTexture(GL_TEXTURE_2D, texture)
+                raw = glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT)
+                layer = np.frombuffer(raw, dtype=np.float32).reshape(
+                    accumulator._h, accumulator._w, 4)
+                layers.append(layer[:, :, 0].copy())
+                if getattr(accumulator, "_history_samples", 0):
+                    # sensor_store writes alpha=1 for every sampled pixel,
+                    # including a genuinely black/zero-radiance contribution.
+                    # clear() restores alpha=0. Luminance is not a coverage test.
+                    sampled = np.isfinite(layer[:, :, 3]) & (layer[:, :, 3] > 0)
+                    coverage = sampled.copy() if coverage is None else coverage & sampled
         nir = layers[6] if transport == "fixed:8" else layers[3] if transport == "fixed:4" else None
         linear = np.stack(layers[:3], axis=2)
         # Preserve raw sensor values. Color characterization precedes all
@@ -349,8 +369,9 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
             linear_output, color_profile = project_spectral_exposure(
                 spectral, (display_params or {}).get("spectral_look", "compressed"))
         else:
-            camera_wb = (getattr(accumulator, '_frame_camera', None) or {}).get('white_balance', 'as_shot')
-            white = getattr(accumulator, '_scene_white_lines', None) if camera_wb == 'as_shot' else None
+            camera_wb = (snapshot_camera or {}).get('white_balance', 'as_shot')
+            white = (native_white_lines if native_sensor_image is not None else
+                     getattr(accumulator, '_scene_white_lines', None)) if camera_wb == 'as_shot' else None
             linear_output, color_profile = sensor_to_linear_srgb(linear, film_response, white)
             color_profile = {**color_profile, 'camera_white_balance': camera_wb}
         display, white = render_linear_srgb(linear_output, {"gamma": gamma, **(display_params or {})})
@@ -380,7 +401,7 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
                     # retouch cannot change a rounding-boundary pixel.
                     linear_srgb_exposure=linear_output,
                     color_profile_json=np.asarray(json.dumps(color_profile, sort_keys=True)),
-                    geometry_stats_json=np.asarray(json.dumps(getattr(accumulator, "_geometry_stats", None), sort_keys=True)),
+                    geometry_stats_json=np.asarray(json.dumps(snapshot_stats, sort_keys=True)),
                 )
             os.replace(temporary_hdr, output / hdr_name)
         # Live retouch: re-tonemap the SAME in-memory linear array this
@@ -423,7 +444,7 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
             with temporary_hdr.open("wb") as stream:
                 np.savez_compressed(stream, linear_mono_exposure=luma.astype(np.float32, copy=False),
                     transport=np.asarray("fixed:1"),
-                    geometry_stats_json=np.asarray(json.dumps(getattr(accumulator, "_geometry_stats", None), sort_keys=True)))
+                    geometry_stats_json=np.asarray(json.dumps(snapshot_stats, sort_keys=True)))
             os.replace(temporary_hdr, output / hdr_name)
     if coverage is not None:
         # Keep the shared display transform's RGB bytes exactly. Only live
@@ -450,8 +471,8 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
     frames = [*completed_frames]
     if finished:
         frame = {"index": frame_index, "image": filename, "hdr": hdr_name}
-        if getattr(accumulator, "_frame_camera", None) is not None:
-            frame["camera"] = accumulator._frame_camera
+        if snapshot_camera is not None:
+            frame["camera"] = snapshot_camera
         frames.append(frame)
     # Delete this epoch's now-superseded intermediate preview/HDR files.
     # Only the just-written frame and any already-"finished" frames (kept
@@ -515,7 +536,9 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
                       "fixed:4@450,550,650,850nm" if transport == "fixed:4" else
                       "fixed:3@450,550,650nm" if transport == "fixed:3"
                       else "fixed:1@587.5618nm"),
-        "camera": ("Spectral exact four-group compound lens"
+        "camera": ("Spectral native T5 pixel-cone sensor"
+                   if native_sensor_image is not None else
+                   "Spectral exact four-group compound lens"
                    if getattr(accumulator, '_compound_lens_spec', None) is not None
                    else "Spectral analytical thin lens"),
     }
@@ -525,10 +548,10 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
         status['rod_bundle_diagnostic']={'unresolved_samples':failed,
             'policy':'twist-following angular partitions among occupied axial rods',
             'warning':('Unresolved cut intersections terminated samples; image is not validated.' if failed else '')}
-    if getattr(accumulator, "_geometry_stats", None) is not None:
-        status["geometry_stats"] = accumulator._geometry_stats
-    if getattr(accumulator, "_bounce_diagnostic", None) is not None:
-        status["bounce_diagnostic"] = accumulator._bounce_diagnostic
+    if snapshot_stats is not None:
+        status["geometry_stats"] = snapshot_stats
+    if snapshot_bounce is not None:
+        status["bounce_diagnostic"] = snapshot_bounce
         status["effective_config"] = "effective_config.json"
     if hdr_name:
         status["hdr"] = hdr_name

@@ -125,6 +125,12 @@ T1 `STRIKE` and `MISS` records now expose `segment_medium_mat_idx` in both
 record drains. `-1` means exterior air; nonnegative values retain the resolved
 material, and `-2` means unresolved. The atmosphere estimator can therefore
 exclude lens and prism interiors from its air-scattering segments.
+`studio_scattering_segments.exterior_history_segments` clips those actual
+light and camera records to the authored atmosphere bounds. A surface strike
+ends at its hit; a miss extends from the recorded escape origin to the box
+exit. The returned amplitude keeps its native record reference point and is
+not silently treated as calibrated radiance. This extraction is the input to
+the still-pending in-scattering estimator.
 
 ## Checks
 

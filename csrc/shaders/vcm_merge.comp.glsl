@@ -206,7 +206,9 @@ void main() {
                                 float b=lv[lbv+LGV_BETA+uint(band)];
                                 if (a<=0.0f||b<=0.0f) continue;
                                 float f=meval_endpoint_response(cmat,band,cpf,cn,cdir,-ldir);
-                                float v=a*b*f/denom;
+                                /* Betas carry sampled-edge transport.  Apply
+                                 * the VM balance weight and disk kernel. */
+                                float v=a*b*f*(selected/denom)/(VCM_PI*merge_radius*merge_radius);
                                 if (f>0.0f && ci==0u) atomicAdd(dbg[7],1u);
                                 if (!finite_pos(v)) continue;
                                 value += v*vec3(rgb_w[band*3],rgb_w[band*3+1],rgb_w[band*3+2]);

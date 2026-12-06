@@ -45,6 +45,10 @@ def test_vcm_merges_at_first_camera_surface_on_cpu_and_gpu(capfd):
     assert gpu_first > 0 and cpu_first > 0
     assert np.isfinite(gpu.image).all() and np.isfinite(cpu.image).all()
     assert gpu_energy > 0 and cpu_energy > 0
+    # This bounded receiver's integrated weld is below 0.05 with the path
+    # throughput contract.  Dividing by the whole path-density sum again
+    # produced about 0.20 and over-weighted sampled predecessor edges.
+    assert gpu_energy < .05 and cpu_energy < .05
     # The GPU and CPU launches use separate sampled populations.  Compare
     # integrated merge energy, not their sparse individual pixel locations.
     assert abs(gpu_energy - cpu_energy) / max(gpu_energy, cpu_energy) < .2

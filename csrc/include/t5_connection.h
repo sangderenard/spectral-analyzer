@@ -1074,7 +1074,11 @@ inline void run_t5_merge(
                                 const double lb = ctx.beta_band_val(l, band);
                                 if (!(cb > 0.0 && lb > 0.0)) continue;
                                 const double f = ctx.endpoint_response(facing, band, -ldir);
-                                const double value = cb * lb * f / denom;
+                                /* T3 betas already carry sampled-edge transport.
+                                 * The density supplies the balance weight; the
+                                 * local disk kernel supplies 1 / vm_area. */
+                                const double value = cb * lb * f
+                                    * (selected / denom) / ctx.vm_area;
                                 if (!(value > 0.0) || !std::isfinite(value)) continue;
                                 double wr=0.0, wg=0.0, wb=0.0;
                                 if (ctx.ps->st && !ctx.ps->st->sensor_observer.wavelength_nm.empty())

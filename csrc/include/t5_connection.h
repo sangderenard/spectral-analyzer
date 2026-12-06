@@ -673,7 +673,11 @@ struct T5ConnContext {
          * amplitude.  Cross-band scalar products are forbidden. */
         const Eigen::Vector3d c_to_l(cx, cy, cz);
         const Eigen::Vector3d l_to_c(-cx, -cy, -cz);
-        const double scale = (double)geom / strategy_pdf * mis_weight;
+        /* T3 beta already carries the sampled-edge material factors; for a
+         * cosine-sampled diffuse edge its reflectance is BRDF*cos/PDF.
+         * The strategy density supplies the balance-heuristic weight only.
+         * Dividing by it again amplifies long paths as area PDFs shrink. */
+        const double scale = (double)geom * mis_weight;
         for (int band = 0; band < n_bands; ++band) {
             const double cb = beta_band_val(c, band);
             const double lb = beta_band_val(l, band);

@@ -1,5 +1,13 @@
 # BDPT Batch-Triage Work Plan + Algorithm Audit (historical)
 
+**2026-12-05 correction:** Section B.0 below is a historical claim, not the
+current T5 estimator. A native Studio depth sweep exposed its missing
+sampled-edge geometry accounting: T3 beta already carries the cosine-diffuse
+BRDF × cosine / PDF factor, while T5 previously divided by the full path
+strategy density again. The current CPU and GPU connection passes multiply
+connection geometry by the balance-heuristic weight `selected_pdf / denom`.
+GGX and refractive-path normalization need their own path-level checks.
+
 > Superseded as run guidance by `THICK_LENS_RENDER_ACCEPTANCE.md`. This file is
 > retained as a June 2026 audit record; its status statements and line numbers
 > describe the implementation at that time and are not current acceptance

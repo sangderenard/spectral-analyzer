@@ -21551,15 +21551,11 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                 {
                     VXcd ra = amp;
                     double R0 = 0.0;
-                    /* ── B.0 INVARIANT: propagate amplitude UN-NORMALISED ────
-                     * Each child amplitude is scaled by the interface factor
-                     * ONLY (reflection ×√R_b, transmission ×√(1-R_b)) and NEVER
-                     * divided by the scatter/sampling PDF.  The MIS density is
-                     * recorded separately (emit_scatter) and all normalisation
-                     * is deferred to T5's single `contrib = f / denom`.  This
-                     * T3 amplitude scale and the T5 `/denom` are a MATCHED PAIR
-                     * — dividing the beta by a PDF here double-counts and biases
-                     * the estimator.  Change one only if you change the other. */
+                    /* The deterministic split carries physical Fresnel
+                     * amplitude: reflection ×sqrt(R_b), transmission
+                     * ×sqrt(1-R_b).  The PDF record describes strategy
+                     * selection for T5 MIS; T5 does not divide this already
+                     * propagated beta by the full path density. */
                     for (int b = 0; b < nb; ++b) {
                         const double n1b = has_pair ? medium_n_real_for_ray(st, medium_from, b, hr.ray)
                             : ((hr.ray.medium_mat_idx >= 0)

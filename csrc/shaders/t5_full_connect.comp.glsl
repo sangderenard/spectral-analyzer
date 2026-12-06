@@ -975,18 +975,13 @@ void main() {
                             n_glass, g_cos, g_from, g_to,
                             spec_r, spec_g, spec_b);
 
-                        /* ── B.0 INVARIANT: betas are carried UN-NORMALISED ──
-                         * `contrib = f / denom` is the balance-heuristic MIS
-                         * estimator f/Σpᵢ.  It is unbiased ONLY because the
-                         * spectral betas (spec_r/g/b) arrive un-normalised:
-                         * T3 propagates amplitude as `amp *= reflectance` with
-                         * NO division by the scatter PDF (see ray_material.comp
-                         * .glsl scatter sites).  All sampling-PDF normalisation
-                         * is DEFERRED to this single `/ denom` here.
-                         * DO NOT divide betas by a sampling PDF in T3: doing so
-                         * double-counts and MUST be paired with removing this
-                         * `/ denom`.  The two sites are a matched pair. */
-                        const float scale = (geom / denom) * max(light_sample_weight, 1.0f);
+                        /* T3's carried beta is the sampled-edge throughput.
+                         * For cosine diffuse sampling, its reflectance factor
+                         * already equals BRDF * cos / sampling-PDF.  The
+                         * strategy densities supply only the MIS weight here;
+                         * dividing by their sum again inflates long paths. */
+                        const float mis_weight = selected_pdf / denom;
+                        const float scale = geom * mis_weight * max(light_sample_weight, 1.0f);
                         const float contrib = (spec_r + spec_g + spec_b) * scale;
                         if (t5_debug_enabled != 0 && contrib > 0.0f && !isinf(contrib) && !isnan(contrib)) {
                             int ebin = clamp((int(floor(log2(contrib))) + 64) / 4, 0, 31);

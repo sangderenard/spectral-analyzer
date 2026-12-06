@@ -106,6 +106,10 @@ scene and worker contracts must carry those medium parameters per shutter
 slice so electrical laser gain and atmosphere stay dynamic. Zero scattering
 must retain the current T5 image. The Phong ribbon can read the same authored
 medium settings as a preview, but it does not substitute for the native bake.
+The native T1 `MISS` receipt now retains its outgoing ray origin, direction
+and spectral amplitude, so a finite atmosphere boundary can terminate and
+integrate a ray that crossed no surface. This changes the photon-history
+record only; it does not yet add scattering to T5.
 
 ## Checks
 

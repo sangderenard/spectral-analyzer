@@ -20511,6 +20511,9 @@ static void pipeline_intersector(RayPipelineState& ps)
                 rec.tag       = intent.tag;
                 rec.src_id    = intent.src_id;
                 rec.bounce    = intent.bounce;
+                rec.seg_start[0] = static_cast<float>(pos0.x());
+                rec.seg_start[1] = static_cast<float>(pos0.y());
+                rec.seg_start[2] = static_cast<float>(pos0.z());
                 rec.pos[0]    = static_cast<float>(pos0.x());
                 rec.pos[1]    = static_cast<float>(pos0.y());
                 rec.pos[2]    = static_cast<float>(pos0.z());
@@ -20523,6 +20526,11 @@ static void pipeline_intersector(RayPipelineState& ps)
                 rec.interaction_flags = intent.interaction_flags;
                 rec.sensor_origin_y = intent.sensor_origin_y;
                 rec.sensor_origin_z = intent.sensor_origin_z;
+                rec.n_bands = std::min((int)intent.amp.size(), st.n_bands);
+                for (int b = 0; b < rec.n_bands; ++b) {
+                    rec.amp_re[b] = static_cast<float>(intent.amp[b].real());
+                    rec.amp_im[b] = static_cast<float>(intent.amp[b].imag());
+                }
                 out_batch.push_back(std::move(rec));
                 finished_colors.push_back(intent.color_flag);
                 continue;

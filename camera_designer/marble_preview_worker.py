@@ -1978,6 +1978,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.native_module_dir:
         sys.path.append(str(args.native_module_dir.resolve()))
+    if args.avi_writer_root:
+        sys.path.insert(0, str(args.avi_writer_root.resolve()))
+    if os.environ.get('ENGINE_TOY_ROOT'):
+        sys.path.insert(0, str(Path(os.environ['ENGINE_TOY_ROOT']).resolve().parent))
     try:
         run(args.payload, args.config, args.out, seconds=args.seconds,
             snapshot_seconds=args.snapshot_seconds, max_epochs=args.max_epochs,

@@ -4,7 +4,7 @@ import numpy as np
 
 # Release switch: worker processes import source anew; enable only after review.
 # Enabled 2026-12-02 on the owner's review ("flip the switch only"): full metals in a group sent
-# as Dielectric (Studio's default 'Dielectric where relevant') take the single-scatter GGX
+# as Auto or Dielectric (Studio's default 'Dielectric where relevant') take the single-scatter GGX
 # conductor with spectral F0. Measured on a gold room before enabling: consistently gold at
 # every brightness (0.67:1:0.48 .. 0.79:1:0.49 raw 650:550:450 under a 0.50:1:0.80 lamp),
 # where the legacy law left dim reflections untinted and mid tones at an impossible 0.001 red.
@@ -40,6 +40,6 @@ def advanced_surface_triangles(fixtures):
     contract=fixtures.get('material_engines')
     if contract and ADVANCED_CONDUCTOR_RUNTIME_ENABLED:
         for group in contract['groups']:
-            if group['engine']=='dielectric':
+            if group['engine'] in ('dielectric','auto'):
                 for r in group['ranges']:mask[r['start']:r['start']+r['count']]=True
     return mask

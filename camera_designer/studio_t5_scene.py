@@ -95,7 +95,7 @@ def native_t5_scene_inputs(scene: tuple, wavelengths_um, spheres=None) -> dict:
 def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
                             placed_lenses=(), placed_prisms=(),
                             camera=None, sensor_resolution=None, aperture_samples=1,
-                            record_t5_connections=False):
+                            record_t5_connections=False, film_response=None):
     """Install the verified Studio scene on the existing native T1–T5 tracer.
 
     An optional Studio camera adds a physical pixel-cone sensor in the same
@@ -162,6 +162,20 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
         np.zeros(len(inputs["freq_hz"]), np.float64),
     )
     try:
+        if film_response is not None:
+            from .marble_color_profile import response_matrix
+            from .spectral_sensor_basis import FIXED3_WAVELENGTHS_NM
+            nm = np.asarray(FIXED3_WAVELENGTHS_NM, np.float64)
+            if not np.array_equal(np.asarray(wavelengths_um, np.float64) * 1000, nm):
+                raise ValueError("native T5 film response requires Studio fixed:3 transport")
+            weights = response_matrix(film_response).T
+            order = np.argsort(nm)
+            nm = nm[order]
+            weights = weights[order]
+            nm = np.r_[nm[0] - 1., nm, nm[-1] + 1.]
+            weights = np.vstack((weights[0], weights, weights[-1]))
+            tracer.configure_sensor_observer(
+                np.asarray(nm, np.float64), np.asarray(weights, np.float64))
         if sensor_ids is not None and not record_t5_connections:
             tracer.set_bdpt_connection_record_limit(0)
         flags = inputs["tri_flags"]

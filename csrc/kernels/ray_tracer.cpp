@@ -24217,7 +24217,10 @@ void ray_pipeline_run_bdpt_connection(RayPipelineState* ps)
         std::vector<float> spectral_weights(static_cast<size_t>(nb_gpu) * 3);
         for (int b = 0; b < nb_gpu; ++b) {
             double wr, wg, wb;
-            band_to_display_rgb(b, ctx.n_bands, ctx.t5_freq_hz, wr, wg, wb);
+            if (ps->st && !ps->st->sensor_observer.wavelength_nm.empty())
+                continuous_sample_rgb(*ps->st, ctx.t5_freq_hz[b], wr, wg, wb);
+            else
+                band_to_display_rgb(b, ctx.n_bands, ctx.t5_freq_hz, wr, wg, wb);
             spectral_weights[b * 3 + 0] = static_cast<float>(wr);
             spectral_weights[b * 3 + 1] = static_cast<float>(wg);
             spectral_weights[b * 3 + 2] = static_cast<float>(wb);

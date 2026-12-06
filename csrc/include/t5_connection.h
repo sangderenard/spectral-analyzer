@@ -689,7 +689,10 @@ struct T5ConnContext {
             if (!(value > 0.0) || !std::isfinite(value)) continue;
             ++acc.positive_bands;
             double wr=0.0, wg=0.0, wb=0.0;
-            band_to_display_rgb(band, n_bands, t5_freq_hz, wr, wg, wb);
+            if (ps->st && !ps->st->sensor_observer.wavelength_nm.empty())
+                continuous_sample_rgb(*ps->st, t5_freq_hz[band], wr, wg, wb);
+            else
+                band_to_display_rgb(band, n_bands, t5_freq_hz, wr, wg, wb);
             out_r += value * wr;
             out_g += value * wg;
             out_b += value * wb;

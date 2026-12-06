@@ -41,7 +41,6 @@ layout(std430, binding=12) coherent buffer VcmDebug { uint dbg[]; };
 
 uniform uint hash_mask;
 uniform float merge_radius;
-uniform int vcm_n_mats;
 uniform int dispatch_base;
 
 uint hash_cell(ivec3 c) {
@@ -112,7 +111,7 @@ bool chain_vertex(uint q, uint ci, uint cb, uint li, uint lb,
  * endpoint is unavailable. */
 bool vcm_density(uint ci, uint cb, uint li, uint lb, out float selected, out float denom) {
     uint N=ci+li+1u;
-    if (N<3u || N>uint(MAX_CHAIN)) return false;
+    if (N<2u || N>uint(MAX_CHAIN)) return false;
     float ef[MAX_EDGES], eb[MAX_EDGES];
     for (uint e=0u; e<N-1u; ++e) {
         if (e<ci) {
@@ -145,7 +144,9 @@ bool vcm_density(uint ci, uint cb, uint li, uint lb, out float selected, out flo
             float p=pre[cut-1u]*suf[cut]; if (finite_pos(p)) denom+=p;
         }
     }
-    for (uint m=1u;m+1u<N;++m) {
+    /* Vertex zero is the first camera surface, not a virtual sensor.  It is
+     * a valid weld position when the light side has already scattered. */
+    for (uint m=0u;m+1u<N;++m) {
         uint vi,fl,pf,ob;
         if (chain_vertex(m,ci,cb,li,lb,vi,fl,pf,ob) && (pf&PDF_DELTA_SPECULAR)==0u) {
             float p=pre[m]*suf[m]*area; if (finite_pos(p)) denom+=p;
@@ -165,7 +166,7 @@ void main() {
     uint cflags=floatBitsToUint(cv[cbv+7u]);
     uint cblock=floatBitsToUint(cv[cbv+18u]);
     int cmat=floatBitsToInt(cv[cbv+21u]);
-    if (ci==0u || (cvinfo>>31)==0u || cblock!=0u || cmat<0 || cmat>=vcm_n_mats ||
+    if ((cvinfo>>31)==0u || cblock!=0u || cmat<0 || cmat>=t5_n_mats ||
         (cflags&MAT_APERTURE_STOP)!=0u || (cpf&PDF_DELTA_SPECULAR)!=0u) return;
     atomicAdd(dbg[1],1u);
     vec3 cp=vec3(cv[cbv],cv[cbv+1u],cv[cbv+2u]);
@@ -196,6 +197,7 @@ void main() {
                     if (photon>=li) {
                         float selected,denom;
                         if (vcm_density(ci,cam_base,li,photon-li,selected,denom)) {
+                            atomicAdd(dbg[6],1u);
                             vec3 ldir=normalize(vec3(lv[lbv+LGV_DIR],lv[lbv+LGV_DIR+1u],lv[lbv+LGV_DIR+2u]));
                             vec3 value=vec3(0.0f);
                             int nb=clamp(n_bands,1,MAX_BANDS);
@@ -205,6 +207,7 @@ void main() {
                                 if (a<=0.0f||b<=0.0f) continue;
                                 float f=meval_endpoint_response(cmat,band,cpf,cn,cdir,-ldir);
                                 float v=a*b*f/denom;
+                                if (f>0.0f && ci==0u) atomicAdd(dbg[7],1u);
                                 if (!finite_pos(v)) continue;
                                 value += v*vec3(rgb_w[band*3],rgb_w[band*3+1],rgb_w[band*3+2]);
                             }

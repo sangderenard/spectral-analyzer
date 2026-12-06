@@ -37,7 +37,9 @@ class Result:
 def run(force_cpu_t5: bool, use_glass: bool = False, *,
         camera_glass: bool = False, camera_bounces: int = 2,
         connector_center_y: float = 0.35,
-        connector_half_y: float = 0.08) -> Result:
+        connector_half_y: float = 0.08,
+        vcm_enabled: bool = False, vcm_radius_m: float = 0.002,
+        light_roots: int = 512) -> Result:
     # receiver faces camera (-X), emitter faces receiver (+X), sensor faces out (-X)
     parts = [
         # The emitter is outside the camera cone, eliminating direct terminal
@@ -96,11 +98,11 @@ def run(force_cpu_t5: bool, use_glass: bool = False, *,
     requested_priority = np.zeros((8, 8), np.float32)
     requested_priority[2:4, 5:7] = 3.0
     tr.configure_sensor_requested_priority_map(requested_priority)
-    tr.set_vcm(False,0.002,0.7)
+    tr.set_vcm(vcm_enabled,vcm_radius_m,0.7)
     tr.set_force_cpu_t5(force_cpu_t5)
     if not force_cpu_t5:
         tr.set_t5_profile(True)
-    nf = tr.submit_emissive_triangles(np.array([2,3],np.int32),512,1.0,1.0,2,0.0,2,17,
+    nf = tr.submit_emissive_triangles(np.array([2,3],np.int32),light_roots,1.0,1.0,2,0.0,2,17,
                                       True,False,"csrc/shaders",1.0,0.0,0.0,0.4)
     ns = tr.submit_sensor_sweep(max_bounces=camera_bounces,min_amplitude=0.0,max_rays=0,
                            pix_offset=0,max_children=2,aperture_samples=2,

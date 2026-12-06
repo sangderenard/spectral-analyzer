@@ -412,7 +412,7 @@ bool candidate_strategy_density(
      * terms would double count energy between the VC and VM estimators.      *
      * vm_area == 0 when no merge pass runs, restoring pure BDPT MIS.         */
     if (vm_area > 0.0f) {
-        for (uint m = 1u; m + 1u < N; ++m) {
+        for (uint m = 0u; m + 1u < N; ++m) {
             float pf = prefix_fwd[m];
             float sb = suffix_bwd[m];
             if (pf <= 0.0f || sb <= 0.0f) continue;

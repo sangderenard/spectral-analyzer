@@ -39,6 +39,7 @@
 #include <future>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -145,6 +146,7 @@ struct T5ConnContext {
     float  inv_w;
     float  inv_h;
     float  t5_min_geom;
+    double vm_area;
 
     /* ── Spectral frequency table for RGB display mapping */
     const Eigen::VectorXd& t5_freq_hz;
@@ -175,6 +177,10 @@ struct T5ConnContext {
         : beta_lut(bl), spectral_sample_lut(sl), pdf_lut(pl), optical_lut(ol)
         , ps(pipeline_state)
         , n_bands(nb), res(r), inv_w(iw), inv_h(ih), t5_min_geom(min_geom)
+        , vm_area((pipeline_state && pipeline_state->cfg.vcm_enabled)
+            ? M_PI * static_cast<double>(pipeline_state->cfg.vcm_merge_radius_m)
+                   * static_cast<double>(pipeline_state->cfg.vcm_merge_radius_m)
+            : 0.0)
         , t5_freq_hz(fhz)
         , conn_mu(mu)
     {}
@@ -572,9 +578,114 @@ struct T5ConnContext {
             const double p = prefix_fwd[cut-1] * suffix_bwd[cut];
             if (p > 0.0 && std::isfinite(p)) out_denom += p;
         }
+        if (vm_area > 0.0) {
+            /* Vertex zero is the first camera surface, so it is an eligible
+             * weld location when a VM pass runs.  Match the GPU VCM cut set. */
+            for (size_t m = 0; m + 1 < N; ++m) {
+                if (!vertex_connectable(*chain[m])) continue;
+                if (!prefix_ok[m] || !suffix_ok[m]) continue;
+                const double p = prefix_fwd[m] * suffix_bwd[m] * vm_area;
+                if (p > 0.0 && std::isfinite(p)) out_denom += p;
+            }
+        }
+        out_denom = std::max(out_denom, out_selected_pdf);
         return out_selected_pdf > 0.0 &&
                out_denom        > 0.0 &&
                std::isfinite(out_denom);
+    }
+
+    /* The VM chain welds camera[ci] to light[li].  The two vertices occupy
+     * one path position, unlike a VC candidate's connecting edge.  Keep the
+     * same forward/reverse area-PDF products and cut enumeration as the GPU
+     * vcm_merge shader, including camera vertex zero (first surface hit). */
+    bool candidate_merge_density(
+        const BdptSubpathView& cam, size_t ci,
+        const BdptSubpathView& light, size_t li,
+        BdptCandidateScratch& scratch, double& selected, double& denom) const
+    {
+        if (!(vm_area > 0.0)) return false;
+        auto& chain = scratch.chain;
+        chain.clear();
+        for (size_t i = 0; i <= ci; ++i) chain.push_back(cam.v[i]);
+        for (size_t i = li; i-- > 0;) chain.push_back(light.v[i]);
+        const size_t N = chain.size();
+        if (N < 2 || N > 32) return false;
+
+        auto& ef = scratch.edge_fwd;
+        auto& eb = scratch.edge_bwd;
+        auto& ef_ok = scratch.edge_fwd_ok;
+        auto& eb_ok = scratch.edge_bwd_ok;
+        ef.assign(N - 1, 0.0); eb.assign(N - 1, 0.0);
+        ef_ok.assign(N - 1, 0u); eb_ok.assign(N - 1, 0u);
+        for (size_t e = 0; e + 1 < N; ++e) {
+            double pf = 0.0, pb = 0.0;
+            bool ok_f = false, ok_b = false;
+            if (e < ci) {
+                const auto& parent = *cam.v[e];
+                const auto& child = *cam.v[e + 1];
+                ok_f = edge_pdf_area_component(parent, parent, child, false, pf);
+                ok_b = edge_pdf_area_component(parent, child, parent, true, pb);
+            } else {
+                const size_t parent_i = li - (e - ci) - 1;
+                const auto& parent = *light.v[parent_i];
+                const auto& child = *light.v[parent_i + 1];
+                ok_f = edge_pdf_area_component(parent, child, parent, true, pf);
+                ok_b = edge_pdf_area_component(parent, parent, child, false, pb);
+            }
+            if (ok_f) { ef[e] = pf; ef_ok[e] = 1u; }
+            if (ok_b) { eb[e] = pb; eb_ok[e] = 1u; }
+        }
+
+        auto& pre = scratch.prefix_fwd;
+        auto& suf = scratch.suffix_bwd;
+        auto& pre_ok = scratch.prefix_ok;
+        auto& suf_ok = scratch.suffix_ok;
+        pre.assign(N, 0.0); suf.assign(N, 0.0);
+        pre_ok.assign(N, 0u); suf_ok.assign(N, 0u);
+        pre[0] = 1.0; pre_ok[0] = 1u;
+        for (size_t i = 1; i < N; ++i) {
+            pre_ok[i] = pre_ok[i - 1] && ef_ok[i - 1];
+            if (pre_ok[i]) pre[i] = std::max(pre[i - 1] * ef[i - 1], 1e-300);
+        }
+        suf[N - 1] = 1.0; suf_ok[N - 1] = 1u;
+        for (size_t i = N - 1; i-- > 0;) {
+            suf_ok[i] = suf_ok[i + 1] && eb_ok[i];
+            if (suf_ok[i]) suf[i] = std::max(suf[i + 1] * eb[i], 1e-300);
+        }
+        if (!pre_ok[ci] || !suf_ok[ci]) return false;
+        selected = pre[ci] * suf[ci] * vm_area;
+        if (!(selected > 0.0) || !std::isfinite(selected)) return false;
+
+        auto chain_valid = [this](const BdptVertexRecord& v) {
+            if (v.tri_id < 0 || (v.flags & MAT_FLAG_APERTURE_STOP) != 0 ||
+                !pdf_for(v.subpath_id, v.vertex_index)) return false;
+            if (const auto* events = optical_for(v)) {
+                for (const auto& oe : *events)
+                    if (oe.reason == BDPT_OPT_ABSORPTION ||
+                        oe.reason == BDPT_OPT_APERTURE_CLIP ||
+                        oe.reason == BDPT_OPT_VIGNETTE_CLIP ||
+                        oe.reason == BDPT_OPT_TIR) return false;
+            }
+            return true;
+        };
+        denom = 0.0;
+        for (size_t cut = 1; cut < N; ++cut) {
+            /* A cut beside an internal delta traversal retains its discrete
+             * mass in the denominator; only the weld itself forbids delta. */
+            if (!chain_valid(*chain[cut - 1]) ||
+                !chain_valid(*chain[cut]) ||
+                !pre_ok[cut - 1] || !suf_ok[cut]) continue;
+            const double p = pre[cut - 1] * suf[cut];
+            if (p > 0.0 && std::isfinite(p)) denom += p;
+        }
+        for (size_t m = 0; m + 1 < N; ++m) {
+            if (!vertex_connectable(*chain[m]) || !pre_ok[m] || !suf_ok[m])
+                continue;
+            const double p = pre[m] * suf[m] * vm_area;
+            if (p > 0.0 && std::isfinite(p)) denom += p;
+        }
+        denom = std::max(denom, selected);
+        return std::isfinite(denom) && denom > 0.0;
     }
 
     /* ─── Connection helpers ─────────────────────────────────────────── */
@@ -841,5 +952,158 @@ inline void run_t5_allpairs(
         fflush(stderr);
     }
     if (ep) std::rethrow_exception(ep);
+}
+
+/* CPU counterpart of vcm_grid_build + vcm_merge.  It shares the exact T1–T4
+ * path records with the connection pass, so authored Studio regions and
+ * framed optical contexts can use the existing VCM weld strategy. */
+struct T5VcmCell {
+    int x, y, z;
+    bool operator==(const T5VcmCell& other) const {
+        return x == other.x && y == other.y && z == other.z;
+    }
+};
+struct T5VcmCellHash {
+    size_t operator()(const T5VcmCell& c) const {
+        uint64_t h = static_cast<uint32_t>(c.x) * 0x8da6b343u;
+        h ^= static_cast<uint32_t>(c.y) * 0xd8163841u;
+        h ^= static_cast<uint32_t>(c.z) * 0xcb1ab31fu;
+        h ^= h >> 16;
+        h *= 0x7feb352du;
+        return static_cast<size_t>(h ^ (h >> 32));
+    }
+};
+
+inline void run_t5_merge(
+    T5ConnContext& ctx,
+    const std::vector<const BdptSubpathView*>& cam_items,
+    const std::vector<const BdptSubpathView*>& light_items,
+    std::vector<T5ThreadAccum>& accums,
+    ThreadPool& pool)
+{
+    if (!(ctx.vm_area > 0.0) || cam_items.empty() || accums.empty()) return;
+    const double radius = std::sqrt(ctx.vm_area / M_PI);
+    if (!(radius > 0.0) || !std::isfinite(radius)) return;
+    struct Photon { const BdptSubpathView* path; size_t index; };
+    std::unordered_map<T5VcmCell, std::vector<Photon>, T5VcmCellHash> grid;
+    auto cell_of = [radius](const BdptVertexRecord& v) {
+        return T5VcmCell{static_cast<int>(std::floor(v.pos[0] / radius)),
+                         static_cast<int>(std::floor(v.pos[1] / radius)),
+                         static_cast<int>(std::floor(v.pos[2] / radius))};
+    };
+    size_t stored = 0;
+    for (const BdptSubpathView* sp : light_items) {
+        for (size_t li = 1; li < sp->v.size(); ++li) {
+            const auto& l = *sp->v[li];
+            if (l.mat_idx < 0 || !sp->prefix_valid[li] ||
+                !ctx.vertex_connectable(l)) continue;
+            grid[cell_of(l)].push_back({sp, li});
+            ++stored;
+        }
+    }
+    if (stored == 0) return;
+
+    const size_t nw = accums.size();
+    const size_t chunk = (cam_items.size() + nw - 1) / nw;
+    std::vector<std::future<void>> futs;
+    futs.reserve(nw);
+    std::atomic<uint64_t> surface_matches{0}, positive_merges{0},
+                          first_surface_positive{0};
+    std::vector<double> merge_energy(nw, 0.0);
+    for (size_t t = 0; t < nw; ++t) {
+        const size_t lo = t * chunk;
+        const size_t hi = std::min(cam_items.size(), lo + chunk);
+        if (lo >= hi) break;
+        futs.push_back(pool.enqueue([&, t, lo, hi]() {
+            auto& acc = accums[t];
+            BdptCandidateScratch scratch;
+            uint64_t local_matches = 0, local_positive = 0,
+                     local_first_surface = 0;
+            for (size_t ck = lo; ck < hi; ++ck) {
+                const auto& cam = *cam_items[ck];
+                for (size_t ci = 0; ci < cam.v.size(); ++ci) {
+                    const auto& c = *cam.v[ci];
+                    if (c.mat_idx < 0 || !cam.prefix_valid[ci] ||
+                        !ctx.vertex_connectable(c)) continue;
+                    const double fy = (c.sensor_origin_y + ctx.ps->sensor_half_w) * ctx.inv_w - 0.5;
+                    const double fz = (c.sensor_origin_z + ctx.ps->sensor_half_h) * ctx.inv_h - 0.5;
+                    if (fy < -1.0 || fy > ctx.res || fz < -1.0 || fz > ctx.res) continue;
+
+                    Eigen::Vector3d cn(c.normal[0], c.normal[1], c.normal[2]);
+                    Eigen::Vector3d cdir(c.dir_in[0], c.dir_in[1], c.dir_in[2]);
+                    if (cn.squaredNorm() <= 0.0 || cdir.squaredNorm() <= 0.0) continue;
+                    cn.normalize(); cdir.normalize();
+                    if (cn.dot(-cdir) < 0.0) cn = -cn;
+                    BdptVertexRecord facing = c;
+                    facing.normal[0] = static_cast<float>(cn.x());
+                    facing.normal[1] = static_cast<float>(cn.y());
+                    facing.normal[2] = static_cast<float>(cn.z());
+                    const auto center = cell_of(c);
+                    double pixel_r = 0.0, pixel_g = 0.0, pixel_b = 0.0;
+                    for (int dx = -1; dx <= 1; ++dx)
+                    for (int dy = -1; dy <= 1; ++dy)
+                    for (int dz = -1; dz <= 1; ++dz) {
+                        auto it = grid.find({center.x + dx, center.y + dy, center.z + dz});
+                        if (it == grid.end()) continue;
+                        for (const Photon& photon : it->second) {
+                            const auto& light = *photon.path;
+                            const size_t li = photon.index;
+                            const auto& l = *light.v[li];
+                            if (l.mat_idx != c.mat_idx ||
+                                !(cell_of(l) == T5VcmCell{center.x + dx, center.y + dy, center.z + dz}))
+                                continue;
+                            const Eigen::Vector3d lp(l.pos[0], l.pos[1], l.pos[2]);
+                            const Eigen::Vector3d cp(c.pos[0], c.pos[1], c.pos[2]);
+                            const Eigen::Vector3d delta = lp - cp;
+                            const double axial = delta.dot(cn);
+                            const Eigen::Vector3d tangent = delta - axial * cn;
+                            const Eigen::Vector3d ln(l.normal[0], l.normal[1], l.normal[2]);
+                            if (std::abs(axial) > 0.125 * radius ||
+                                tangent.squaredNorm() > radius * radius ||
+                                ln.squaredNorm() <= 0.0 ||
+                                std::abs(cn.dot(ln.normalized())) < 0.8) continue;
+                            ++local_matches;
+                            double selected = 0.0, denom = 0.0;
+                            if (!ctx.candidate_merge_density(cam, ci, light, li,
+                                                              scratch, selected, denom)) continue;
+                            Eigen::Vector3d ldir(l.dir_in[0], l.dir_in[1], l.dir_in[2]);
+                            if (ldir.squaredNorm() <= 0.0) continue;
+                            ldir.normalize();
+                            for (int band = 0; band < ctx.n_bands; ++band) {
+                                const double cb = ctx.beta_band_val(c, band);
+                                const double lb = ctx.beta_band_val(l, band);
+                                if (!(cb > 0.0 && lb > 0.0)) continue;
+                                const double f = ctx.endpoint_response(facing, band, -ldir);
+                                const double value = cb * lb * f / denom;
+                                if (!(value > 0.0) || !std::isfinite(value)) continue;
+                                double wr=0.0, wg=0.0, wb=0.0;
+                                if (ctx.ps->st && !ctx.ps->st->sensor_observer.wavelength_nm.empty())
+                                    continuous_sample_rgb(*ctx.ps->st, ctx.t5_freq_hz[band], wr, wg, wb);
+                                else
+                                    band_to_display_rgb(band, ctx.n_bands, ctx.t5_freq_hz, wr, wg, wb);
+                                pixel_r += value * wr;
+                                pixel_g += value * wg;
+                                pixel_b += value * wb;
+                                ++local_positive;
+                                if (ci == 0) ++local_first_surface;
+                            }
+                        }
+                    }
+                    merge_energy[t] += pixel_r + pixel_g + pixel_b;
+                    ctx.splat_sensor_tent(c, pixel_r, pixel_g, pixel_b, acc);
+                }
+            }
+            surface_matches.fetch_add(local_matches, std::memory_order_relaxed);
+            positive_merges.fetch_add(local_positive, std::memory_order_relaxed);
+            first_surface_positive.fetch_add(local_first_surface, std::memory_order_relaxed);
+        }));
+    }
+    for (auto& f : futs) f.get();
+    const double energy = std::accumulate(merge_energy.begin(), merge_energy.end(), 0.0);
+    fprintf(stderr, "[VCM-cpu] stored=%zu surface-matches=%llu positive-bands=%llu first-surface-positive=%llu radius=%.6g energy_rgb=%.6g\n",
+            stored, static_cast<unsigned long long>(surface_matches.load()),
+            static_cast<unsigned long long>(positive_merges.load()),
+            static_cast<unsigned long long>(first_surface_positive.load()), radius, energy);
+    fflush(stderr);
 }
 

@@ -13611,7 +13611,7 @@ public:
             uloc_vcm_grid.base   = glc_GetUniformLocation(prog_vcm_grid, "dispatch_base");
             uloc_vcm_merge.mask   = glc_GetUniformLocation(prog_vcm_merge, "hash_mask");
             uloc_vcm_merge.radius = glc_GetUniformLocation(prog_vcm_merge, "merge_radius");
-            uloc_vcm_merge.nmats  = glc_GetUniformLocation(prog_vcm_merge, "vcm_n_mats");
+            uloc_vcm_merge.nmats  = glc_GetUniformLocation(prog_vcm_merge, "t5_n_mats");
             uloc_vcm_merge.base   = glc_GetUniformLocation(prog_vcm_merge, "dispatch_base");
         }
 
@@ -16022,7 +16022,38 @@ public:
                 par.n_cam_verts = n_tile_cam;
                 par.light_offset = 0u;
                 par.light_batch_size = n_light;
+                auto vcm_pixel_sum = [&]() {
+                    std::vector<uint32_t> bits(3u * n_tile_pix);
+                    glc_MemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+                    glc_BindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo_t5_pix);
+                    glc_GetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                                         (GLsizeiptr)(bits.size() * sizeof(uint32_t)), bits.data());
+                    glc_BindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+                    double sum = 0.0;
+                    for (uint32_t word : bits) {
+                        float value;
+                        std::memcpy(&value, &word, sizeof(float));
+                        if (std::isfinite(value)) sum += value;
+                    }
+                    return sum;
+                };
+                const double vcm_before = (ps.cfg.t5_profile && vcm_buckets)
+                    ? vcm_pixel_sum() : 0.0;
                 dispatch_vcm_merge(ps, par, n_tile_cam, vcm_buckets, vcm_radius);
+                if (ps.cfg.t5_profile && vcm_buckets && ssbo_vcm_debug) {
+                    const double vcm_after = vcm_pixel_sum();
+                    uint32_t vd[8] = {};
+                    glc_BindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo_vcm_debug);
+                    glc_GetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(vd), vd);
+                    glc_BindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+                    fprintf(stderr,
+                            "[VCM-debug] stored=%u receivers=%u hash-visits=%u "
+                            "surface-matches=%u spectral-merges=%u splatted-receivers=%u "
+                            "density-valid=%u first-surface-response=%u energy-rgb=%.9g\n",
+                            vd[0], vd[1], vd[2], vd[3], vd[4], vd[5], vd[6], vd[7],
+                            vcm_after - vcm_before);
+                    fflush(stderr);
+                }
 
                 /* ── Readback tile pixel accum and scatter into full result ── *
                  * Skipped in production GPU mode; result stays zeroed and the   *
@@ -24247,6 +24278,7 @@ void ray_pipeline_run_bdpt_connection(RayPipelineState* ps)
                 n_lv, cam_items.size());
         fflush(stderr);
         run_t5_allpairs(ctx, cam_items, light_items, accums, t5_pool);
+        run_t5_merge(ctx, cam_items, light_items, accums, t5_pool);
     }
 
     uint64_t exact_total = 0;

@@ -496,121 +496,6 @@ float light_beta_sum(uint sl) {
     return total;
 }
 
-/* ── Refractive (glass) connection handling ──────────────────────────────── *
- * A BDPT connection segment that crosses one or more refractive interfaces is
- * NOT a vacuum path: at every glass surface the light is partially reflected
- * (Fresnel) and, beyond the critical angle, totally internally reflected so no
- * transmitted connection exists at all.  bvh_shadow.glsl.inc deliberately lets
- * the segment pass the *visibility* test through glass; here we recover the
- * physics it skipped and weight the connection by the real per-interface
- * Fresnel transmittance, using the identical Snell/Fresnel math and per-band
- * ior_real as the T3 forward pass (meval_ior_real(mat, band)).
- * Matching T3 exactly is what keeps the multi-strategy MIS estimator unbiased:
- * a connection that traverses the lens is attenuated by the same Fresnel factor
- * a forward-traced ray would lose at those surfaces, and a band that hits TIR
- * at any interface drops out of that band's connection (no transmitted path).
- *
- * The crossing geometry (incidence cosine, medium materials on each side) is
- * gathered ONCE per vertex pair; the Fresnel transmittance is then evaluated
- * PER band (glass_transmittance_band), since each wavelength refracts at its
- * own Snell angle and may individually total-internally-reflect.              */
-#define GLASS_MAX_CROSS 8
-
-int gather_glass_crossings(vec3 p0, vec3 p1, int skip0, int skip1,
-                           out float cos_i[GLASS_MAX_CROSS],
-                           out int   mat_from[GLASS_MAX_CROSS],
-                           out int   mat_to[GLASS_MAX_CROSS])
-{
-    vec3  d    = p1 - p0;
-    float dist = length(d);
-    if (dist < 2.0 * SHADOW_T_SELF) return 0;
-    vec3 dir     = d / dist;
-    vec3 inv_dir = vec3(1.0) / dir;
-    float t_max  = dist - SHADOW_T_SELF;
-
-    int n = 0;
-    int stack[SHADOW_STACK_SIZE];
-    int sp = 0;
-    stack[sp++] = 0;  /* root */
-
-    while (sp > 0) {
-        int node = stack[--sp];
-        if (node < 0) continue;
-        if (!_shd_aabb_hit(_shd_bvh_lo(node), _shd_bvh_hi(node),
-                           p0, inv_dir, t_max)) continue;
-
-        int left = _shd_bvh_left(node);
-        if (left == -1) {
-            int ts = _shd_bvh_tri_start(node);
-            int te = _shd_bvh_tri_end(node);
-            for (int k = ts; k < te; ++k) {
-                int ti = shadow_tri_ids[k];
-                if (ti == skip0 || ti == skip1) continue;
-                int tb = ti * TRI_FULL_STRIDE;
-                uint tf = floatBitsToUint(shadow_trifull[tb + 12]);
-                /* Only refractive surfaces matter here; opaque blockers are
-                 * handled by the separate shadow_occluded_except() test. */
-                if ((tf & SHADOW_MAT_FLAG_TRANSMISSIVE) == 0u) continue;
-                vec3 v0 = vec3(shadow_trifull[tb],   shadow_trifull[tb+1], shadow_trifull[tb+2]);
-                vec3 e1 = vec3(shadow_trifull[tb+3], shadow_trifull[tb+4], shadow_trifull[tb+5]);
-                vec3 e2 = vec3(shadow_trifull[tb+6], shadow_trifull[tb+7], shadow_trifull[tb+8]);
-                float t = _shd_mt(v0, e1, e2, p0, dir);
-                if (t <= SHADOW_T_SELF || t >= t_max) continue;
-                if (n >= GLASS_MAX_CROSS) continue;
-                vec3 tn = normalize(vec3(shadow_trifull[tb+9],
-                                         shadow_trifull[tb+10],
-                                         shadow_trifull[tb+11]));
-                int med_pos = floatBitsToInt(shadow_trifull[tb + 14]);
-                int med_neg = floatBitsToInt(shadow_trifull[tb + 15]);
-                /* front: segment travels against the geometric normal, i.e. it
-                 * enters from the +normal (med_pos) side — same convention as T3. */
-                bool front = dot(dir, tn) < 0.0;
-                cos_i[n]    = abs(dot(dir, tn));
-                mat_from[n] = front ? med_pos : med_neg;
-                mat_to[n]   = front ? med_neg : med_pos;
-                n++;
-            }
-        } else {
-            if (sp + 1 < SHADOW_STACK_SIZE) {
-                stack[sp++] = left;
-                stack[sp++] = _shd_bvh_right(node);
-            }
-        }
-    }
-    return n;
-}
-
-/* Per-band Fresnel amplitude-transmittance product across all gathered glass
- * interfaces, evaluated from band `band`'s ior_real.  Returns 0 if ANY interface
- * is in total internal reflection FOR THIS BAND — there is then no transmitted
- * connection for that wavelength, exactly as T3's per-band snell_refract failure
- * sends that band entirely into reflection.
- *
- * This MUST mirror the T3 forward pass to keep the BDPT estimator unbiased: T3
- * now refracts per band (each band uses its own ior_real / Snell angle) and
- * applies a per-band amplitude transmittance ts_b = sqrt(1-R_b).  The T5 betas
- * are amplitude magnitudes (the pixel reduction sums magnitude products
- * linearly), so sqrt(1-R_b) — not the power transmittance (1-R_b) — is correct. */
-float glass_transmittance_band(int band, int n_cross,
-                               float cos_i[GLASS_MAX_CROSS],
-                               int   mat_from[GLASS_MAX_CROSS],
-                               int   mat_to[GLASS_MAX_CROSS])
-{
-    float T = 1.0f;
-    for (int i = 0; i < n_cross; ++i) {
-        float n1 = meval_ior_real(mat_from[i], band);
-        float n2 = meval_ior_real(mat_to[i],   band);
-        float ci = clamp(cos_i[i], 0.0f, 1.0f);
-        float sin2_t = (n1 / n2) * (n1 / n2) * (1.0f - ci * ci);
-        if (sin2_t > 1.0f) return 0.0f;               /* TIR for this band */
-        float ct = sqrt(max(0.0f, 1.0f - sin2_t));
-        float R  = meval_fresnel_R(ci, ct, n1, n2);
-        T *= sqrt(max(0.0f, 1.0f - R));               /* amplitude transmittance */
-        if (T <= 0.0f) return 0.0f;
-    }
-    return T;
-}
-
 vec3 frequency_rgb(float frequency_hz) {
     float wl = 299792458.0 / max(frequency_hz, 1.0) * 1.0e9;
     vec3 c = vec3(0.0);
@@ -630,10 +515,6 @@ void connection_spectral_rgb(uint sc, uint sl,
                              int c_mat, vec3 c_to_l,
                              vec3 l_norm, vec3 l_dir_in, uint l_pdf_flags,
                              int l_mat, vec3 l_to_c,
-                             int n_glass,
-                             float g_cos[GLASS_MAX_CROSS],
-                             int   g_from[GLASS_MAX_CROSS],
-                             int   g_to[GLASS_MAX_CROSS],
                              out float r, out float g, out float b) {
     r = 0.0f;
     g = 0.0f;
@@ -643,7 +524,6 @@ void connection_spectral_rgb(uint sc, uint sl,
     bool any_overlap = false;
     bool any_camera_response = false;
     bool any_light_response = false;
-    bool any_glass_pass = false;
     const uint spectral_sample_id = floatBitsToUint(s_cam[sc + 62u]);
     const float exact_frequency_hz = s_cam[sc + 63u];
     const float exact_spectral_pdf = max(s_cam[sc + 64u], 1.0e-30f);
@@ -653,24 +533,13 @@ void connection_spectral_rgb(uint sc, uint sl,
         if (cb <= 0.0f || lb <= 0.0f) continue;
         any_overlap = true;
 
-        /* Per-band Fresnel transmittance of any glass the straight connection
-         * segment crosses (1.0 in vacuum).  Evaluated per band because each
-         * wavelength refracts at its own Snell angle and may individually hit
-         * total internal reflection — matching the per-band T3 forward split.
-         * A band that TIRs anywhere along the segment contributes nothing. */
-        const float glassT = (n_glass > 0)
-            ? glass_transmittance_band(_b, n_glass, g_cos, g_from, g_to)
-            : 1.0f;
-        if (glassT <= 0.0f) continue;
-        any_glass_pass = true;
-
         const float cf = meval_endpoint_response(
             c_mat, _b, c_pdf_flags, c_norm, c_dir_in, c_to_l);
         const float lf = meval_endpoint_response(
             l_mat, _b, l_pdf_flags, l_norm, l_dir_in, l_to_c);
         if (cf > 0.0f) any_camera_response = true;
         if (lf > 0.0f) any_light_response = true;
-        const float v = cb * lb * cf * lf * glassT;
+        const float v = cb * lb * cf * lf;
         if (v <= 0.0f || isnan(v) || isinf(v)) continue;
         if (spectral_sample_id != 0u && exact_frequency_hz > 0.0f) {
             const vec3 exact = frequency_rgb(exact_frequency_hz)
@@ -685,7 +554,6 @@ void connection_spectral_rgb(uint sc, uint sl,
         }
     }
     if (t5_debug_enabled != 0 && any_overlap) atomicAdd(debug_counts[9], 1u);
-    if (t5_debug_enabled != 0 && any_glass_pass) atomicAdd(debug_counts[10], 1u);
     if (t5_debug_enabled != 0 && any_camera_response) atomicAdd(debug_counts[11], 1u);
     if (t5_debug_enabled != 0 && any_light_response) atomicAdd(debug_counts[12], 1u);
 }
@@ -955,24 +823,11 @@ void main() {
                     if (mis_ok)
                     {
                         if (t5_debug_enabled != 0) atomicAdd(debug_counts[6], 1u);
-                        /* Gather the refractive interfaces this connection segment
-                         * crosses once (geometry is band-independent); the achromatic
-                         * Fresnel transmittance / TIR test is applied inside
-                         * connection_spectral_rgb so glass attenuates the connection
-                         * exactly as T3's forward refraction does, instead of being
-                         * silently ignored. */
-                        float g_cos[GLASS_MAX_CROSS];
-                        int   g_from[GLASS_MAX_CROSS];
-                        int   g_to[GLASS_MAX_CROSS];
-                        int   n_glass = gather_glass_crossings(
-                            c_pos, l_pos, c_tri_id, l_tri_id, g_cos, g_from, g_to);
-
                         float spec_r = 0.0f, spec_g = 0.0f, spec_b = 0.0f;
                         connection_spectral_rgb(
                             sc, sl,
                             c_norm, c_dir_in, c_pdf_flags, c_mat_id, wc,
                             l_norm, l_dir_in, l_pdf_flags, l_mat_id, -wc,
-                            n_glass, g_cos, g_from, g_to,
                             spec_r, spec_g, spec_b);
 
                         /* T3's carried beta is the sampled-edge throughput.

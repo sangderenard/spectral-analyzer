@@ -35,7 +35,9 @@ class Result:
 
 
 def run(force_cpu_t5: bool, use_glass: bool = False, *,
-        camera_glass: bool = False, camera_bounces: int = 2) -> Result:
+        camera_glass: bool = False, camera_bounces: int = 2,
+        connector_center_y: float = 0.35,
+        connector_half_y: float = 0.08) -> Result:
     # receiver faces camera (-X), emitter faces receiver (+X), sensor faces out (-X)
     parts = [
         # The emitter is outside the camera cone, eliminating direct terminal
@@ -49,7 +51,8 @@ def run(force_cpu_t5: bool, use_glass: bool = False, *,
         # camera's first surface.  The alternate full pane tests a camera
         # first-hit delta surface with only one camera bounce.
         parts.append(quad_x(0.30, 0.0, 0.0, 1.10, 0.65, True) if camera_glass
-                     else quad_x(0.75, 0.35, 0.0, 0.08, 0.08, True))
+                     else quad_x(0.75, connector_center_y, 0.0,
+                                 connector_half_y, 0.25, True))
     tris = np.concatenate(parts)
     normals = np.stack([np.cross(t[1]-t[0],t[2]-t[0]) for t in tris])
     normals /= np.linalg.norm(normals, axis=1, keepdims=True)
@@ -284,6 +287,18 @@ def main() -> int:
         failed |= bool(np.any(first_glass.image != 0.0))
         if force_cpu_t5:
             failed |= first_glass.connections != 0
+    # This pane lies across the contributing receiver→emitter connections,
+    # clear of the central camera ray. Fresnel attenuation along a straight
+    # segment would leave energy; a valid Snell-bent connection is not solved.
+    for force_cpu_t5 in (False, True):
+        blocked = run(force_cpu_t5, True, connector_center_y=0.45,
+                      connector_half_y=0.20)
+        print({"connector_glass_block": True, "force_cpu_t5": force_cpu_t5,
+               "linear_sum": float(blocked.image.sum()),
+               "visible_connections": blocked.visible_connections})
+        failed |= bool(np.any(blocked.image != 0.0))
+        if force_cpu_t5:
+            failed |= blocked.visible_connections >= blocked.connections
     return 3 if failed else 0
 
 

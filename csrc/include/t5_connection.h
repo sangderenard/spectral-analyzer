@@ -453,11 +453,10 @@ struct T5ConnContext {
         return (response > 0.0 && std::isfinite(response)) ? response : 0.0;
     }
 
-    bool visible_with_glass(const BdptVertexRecord& a, const BdptVertexRecord& b,
-                            std::vector<double>& glass_t) const
+    bool visible_straight_connection(const BdptVertexRecord& a,
+                                     const BdptVertexRecord& b) const
     {
         const RayTracerState& st = *ps->st;
-        glass_t.assign(static_cast<size_t>(n_bands), 1.0);
         if (st.bvh_nodes.empty()) return true;
         Eigen::Vector3d p0(a.pos[0], a.pos[1], a.pos[2]);
         Eigen::Vector3d p1(b.pos[0], b.pos[1], b.pos[2]);
@@ -474,23 +473,10 @@ struct T5ConnContext {
             bvh_query(st.bvh_nodes, st.bvh_tri_ids, st.tris,
                       orig, d, inv, t_hit, hit_tri);
             if (hit_tri < 0) return true;
-            const Triangle& tri = st.tris[static_cast<size_t>(hit_tri)];
-            if (hit_tri != a.tri_id && hit_tri != b.tri_id) {
-                if ((tri.flags & MAT_FLAG_TRANSMISSIVE) == 0) return false;
-                const bool front = d.dot(tri.normal) < 0.0;
-                const int m1 = front ? tri.medium_pos_mat_idx : tri.medium_neg_mat_idx;
-                const int m2 = front ? tri.medium_neg_mat_idx : tri.medium_pos_mat_idx;
-                const double ci = std::clamp(std::abs(d.dot(tri.normal)), 0.0, 1.0);
-                for (int band = 0; band < n_bands; ++band) {
-                    const double n1 = (m1 >= 0) ? std::max(1.0e-10, (double)mat_band_record(st,m1,band)[7]) : 1.0;
-                    const double n2 = (m2 >= 0) ? std::max(1.0e-10, (double)mat_band_record(st,m2,band)[7]) : 1.0;
-                    const double sin2_t = (n1/n2)*(n1/n2)*(1.0-ci*ci);
-                    if (sin2_t > 1.0) { glass_t[static_cast<size_t>(band)] = 0.0; continue; }
-                    const double ct = std::sqrt(std::max(0.0, 1.0-sin2_t));
-                    glass_t[static_cast<size_t>(band)] *=
-                        std::sqrt(std::max(0.0, 1.0-fresnel_R(ci,ct,n1,n2)));
-                }
-            }
+            /* A straight connection through glass is not a Snell-bent path.
+             * Intervening transmissive faces block T5 just like opaque ones;
+             * sampled T2/T3 subpaths still carry their physical refractions. */
+            if (hit_tri != a.tri_id && hit_tri != b.tri_id) return false;
             const double advance = t_hit + T_SELF * 16.0;
             orig += d * advance;
             remaining -= advance;
@@ -637,8 +623,7 @@ struct T5ConnContext {
             return;
         const double mis_weight = strategy_pdf / denom;
 
-        std::vector<double> glass_t;
-        const bool is_visible = visible_with_glass(c, l, glass_t);
+        const bool is_visible = visible_straight_connection(c, l);
 
         if (ps->cfg.bdpt_max_connections != 0) {
             BdptConnectionRecord cr{};
@@ -668,9 +653,8 @@ struct T5ConnContext {
         ++acc.visible_pairs;
 
         /* Identical spectral contract to t5_full_connect: bands overlap by
-         * index, both endpoint BSDFs are evaluated for the actual connection
-         * direction, and transmissive crossings apply per-band Fresnel
-         * amplitude.  Cross-band scalar products are forbidden. */
+         * index and both endpoint BSDFs use the connection direction.
+         * Cross-band scalar products are forbidden. */
         const Eigen::Vector3d c_to_l(cx, cy, cz);
         const Eigen::Vector3d l_to_c(-cx, -cy, -cz);
         /* T3 beta already carries the sampled-edge material factors; for a
@@ -687,8 +671,7 @@ struct T5ConnContext {
             const double lf = endpoint_response(l, band, l_to_c);
             if (cf > 0.0) ++acc.camera_response_bands;
             if (lf > 0.0) ++acc.light_response_bands;
-            const double gt = glass_t[static_cast<size_t>(band)];
-            const double value = cb * lb * cf * lf * gt * scale;
+            const double value = cb * lb * cf * lf * scale;
             if (!(value > 0.0) || !std::isfinite(value)) continue;
             ++acc.positive_bands;
             double wr=0.0, wg=0.0, wb=0.0;

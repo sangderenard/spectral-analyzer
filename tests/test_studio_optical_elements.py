@@ -70,12 +70,21 @@ def test_canonical_housing_context_traces_to_downstream_screen():
     screen_local = np.asarray([[screen_x, -.04, -.04],
                                [screen_x, .04, -.04],
                                [screen_x, 0., .04]])
-    triangles = np.concatenate((placed.proxy_triangles_m(),
-                                (origin + screen_local @ axes)[None, ...]))
+    upstream_x = -.045
+    upstream_local = np.asarray([[upstream_x, -.04, -.04],
+                                 [upstream_x, .04, -.04],
+                                 [upstream_x, 0., .04]])
+    proxies = placed.proxy_triangles_m()
+    receiver_id = len(proxies)
+    upstream_id = receiver_id + 1
+    triangles = np.concatenate((proxies,
+                                (origin + screen_local @ axes)[None, ...],
+                                (origin + upstream_local @ axes)[None, ...]))
     frequency = np.asarray([299_792_458. / 633e-9], np.float64)
     zero = np.zeros((len(triangles), 1), np.float64)
     diffusion = zero.copy()
-    diffusion[2, 0] = 1.
+    diffusion[receiver_id, 0] = 1.
+    diffusion[upstream_id, 0] = 1.
     ids, materials, count = per_tri_spectral_to_mat_buf(zero, zero, diffusion, frequency)
     tracer = kernels.RayTracer(
         len(triangles), triangles.reshape(-1, 9),
@@ -84,7 +93,7 @@ def test_canonical_housing_context_traces_to_downstream_screen():
         np.zeros(1, np.float64),
     )
     try:
-        placed.register_native_context(tracer, (0, 1))
+        placed.register_native_context(tracer, range(receiver_id))
         tracer.ensure_pipeline(max_children=1, min_amplitude=1e-12)
         incoming_local = np.asarray([-.03, .003, 0.])
         lane_oracle = CompoundLens()
@@ -109,11 +118,11 @@ def test_canonical_housing_context_traces_to_downstream_screen():
         assert not tracer.in_flight_count()
         records = tracer.drain_records(16)
         hits = np.flatnonzero((np.asarray(records["kind"]) == 0)
-                              & (np.asarray(records["hit_tri"]) == 2))
+                              & (np.asarray(records["hit_tri"]) == receiver_id))
         assert len(hits) == 1
         lens_bit = 1 << kernels.SCALE_CONTEXT_KIND_PARAMETRIC_LENS
         proxy_hits = np.flatnonzero((np.asarray(records["kind"]) == 0)
-                                    & np.isin(records["hit_tri"], (0, 1)))
+                                    & np.isin(records["hit_tri"], range(receiver_id)))
         assert len(proxy_hits) == 1
         assert not (int(records["interaction_flags"][proxy_hits[0]]) & lens_bit)
         hit = int(hits[0])
@@ -128,9 +137,9 @@ def test_canonical_housing_context_traces_to_downstream_screen():
         from camera_designer.studio_caustic_photons import native_lens_photon_rows
         geom = np.zeros((len(triangles), 16), np.float32)
         shade = np.zeros_like(geom)
-        shade[2, 1] = 1.  # Studio diffuse receiver
-        shade[2, 7] = 1.  # opaque
-        shade[2, 14] = np.asarray([42], np.uint32).view(np.float32)[0]
+        shade[receiver_id, 1] = 1.  # Studio diffuse receiver
+        shade[receiver_id, 7] = 1.  # opaque
+        shade[receiver_id, 14] = np.asarray([42], np.uint32).view(np.float32)[0]
         photons = native_lens_photon_rows(records, geom, shade, frequency, frequency)
         with pytest.raises(ValueError, match='refracting T2 lane'):
             native_lens_photon_rows(records, geom, shade, frequency * (650. / 633.), frequency)
@@ -143,6 +152,33 @@ def test_canonical_housing_context_traces_to_downstream_screen():
                      + records["amp_im"][hit, 0] ** 2), rel=2e-6,
         )
         assert photons[:, 11].view(np.uint32).tolist() == [42]
+
+        # A real downstream arrival is launched back through the same exact
+        # housing. It must clear both trigger faces and hit upstream geometry.
+        arrived = np.asarray(records["pos"][hit], np.float64)
+        incoming = np.asarray(records["dir"][hit], np.float64)
+        tracer.submit_rays(
+            (arrived - incoming * 1e-5).reshape(1, 3),
+            (-incoming).reshape(1, 3), np.ones((1, 1), np.complex128),
+            color_flags=np.asarray([64], np.uint8),
+            max_bounces=4, min_amplitude=1e-12,
+        )
+        deadline = time.monotonic() + 10.
+        while tracer.in_flight_count() and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert not tracer.in_flight_count()
+        reversed_records = tracer.drain_records(32)
+        reversed_hits = np.flatnonzero(
+            (np.asarray(reversed_records["kind"]) == 0)
+            & (np.asarray(reversed_records["hit_tri"]) == upstream_id))
+        assert len(reversed_hits) == 1
+        reversed_hit = int(reversed_hits[0])
+        assert int(reversed_records["interaction_flags"][reversed_hit]) & lens_bit
+        np.testing.assert_allclose(
+            reversed_records["dir"][reversed_hit], -axes[0], atol=3e-5)
+        expected_back = origin + np.asarray([upstream_x, .003, 0.]) @ axes
+        np.testing.assert_allclose(
+            reversed_records["pos"][reversed_hit], expected_back, atol=1e-5)
     finally:
         tracer.stop_pipeline()
 
@@ -187,7 +223,7 @@ def test_full_studio_native_bridge_installs_placed_lens_context():
              {}, (tri.min(axis=(0, 1)), tri.max(axis=(0, 1))),
              np.zeros((0, 12), np.float32))
     native_scene = scene_with_lens_proxies(scene, (lens,))
-    assert len(native_scene[3]) == 4
+    assert len(native_scene[3]) == 6
     np.testing.assert_array_equal(native_scene[3][:2], tri)
     np.testing.assert_array_equal(native_scene[2], materials)
     inputs = native_t5_scene_inputs(native_scene, (.633,))

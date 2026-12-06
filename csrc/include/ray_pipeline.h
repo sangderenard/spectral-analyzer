@@ -108,6 +108,9 @@ struct RayIntent {
     int              lens_resume_si = -1;
     /* Stable context id of the embedded exact T2 lens sphere currently crossed. */
     int              active_lens_context_id = -1;
+    /* After a completed T2 transfer, ignore only this context's trigger faces
+     * until the ray leaves its sphere; other scene geometry remains live. */
+    int              completed_lens_context_id = -1;
 
     /* Scalar amplitude fast-path: when amp_n_bands > 0 the amp Eigen vector
      * is NOT allocated.  All bands carry (amp_scalar, 0i).  Only valid for

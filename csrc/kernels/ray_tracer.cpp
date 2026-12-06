@@ -370,7 +370,8 @@ static void bvh_query(
     const std::vector<int>&      tri_ids,
     const std::vector<Triangle>& tris,
     const V3d& orig, const V3d& dir, const V3d& inv_dir,
-    double& t_min, int& hit_tri, double min_t = T_SELF)
+    double& t_min, int& hit_tri, double min_t = T_SELF,
+    const std::vector<int>* parametric_groups = nullptr, int skip_group = -1)
 {
     int stack[64];
     int sp = 0;
@@ -386,6 +387,10 @@ static void bvh_query(
             /* Leaf: test each triangle. */
             for (int i = node.tri_start; i < node.tri_end; ++i) {
                 int ti = tri_ids[static_cast<size_t>(i)];
+                if (skip_group >= 0 && parametric_groups
+                    && static_cast<size_t>(ti) < parametric_groups->size()
+                    && (*parametric_groups)[static_cast<size_t>(ti)] == skip_group)
+                    continue;
                 double t;
                 if (ray_triangle_hit(orig, dir, tris[static_cast<size_t>(ti)], t, min_t)
                     && t > min_t && t < t_min)
@@ -20366,12 +20371,25 @@ static void pipeline_intersector(RayPipelineState& ps)
 
             double t_hit   = 1e18;
             int    hit_tri = -1;
+            int skip_proxy_group = -1;
+            if (intent.completed_lens_context_id >= 0
+                && intent.completed_lens_context_id == intent.active_lens_context_id)
+                for (const auto& lens : ps.lens_contexts)
+                    if (lens.context_id == intent.completed_lens_context_id) {
+                        skip_proxy_group = lens.group_id;
+                        break;
+                    }
             if (has_bvh) {
                 V3d inv = dir.cwiseInverse();
                 bvh_query(st.bvh_nodes, st.bvh_tri_ids, st.tris,
-                          pos0, dir, inv, t_hit, hit_tri);
+                          pos0, dir, inv, t_hit, hit_tri, T_SELF,
+                          &st.tri_param_group_of_tri, skip_proxy_group);
             } else {
                 for (size_t ti = 0; ti < st.tris.size(); ++ti) {
+                    if (skip_proxy_group >= 0
+                        && ti < st.tri_param_group_of_tri.size()
+                        && st.tri_param_group_of_tri[ti] == skip_proxy_group)
+                        continue;
                     double tt;
                     if (ray_triangle_hit(pos0, dir, st.tris[ti], tt) && tt > T_SELF && tt < t_hit) {
                         t_hit = tt;  hit_tri = (int)ti;
@@ -20540,8 +20558,10 @@ static void pipeline_intersector(RayPipelineState& ps)
                 if (authored_regions) next.medium_mat_idx = segment_base;
                 if (lens_entering) {
                     next.active_lens_context_id = lens_event_id;
+                    next.completed_lens_context_id = -1;
                 } else {
                     next.active_lens_context_id = -1;
+                    next.completed_lens_context_id = -1;
                     for (const auto& lens : ps.lens_contexts)
                         if (lens.context_id == lens_event_id) {
                             next.interaction_flags |= (1u << lens.context_kind);
@@ -20962,12 +20982,14 @@ static void pipeline_refiner(RayPipelineState& ps)
                     ri.path_len       = tpl;
                     ri.medium_mat_idx = -1;
                     if (ri.active_lens_context_id >= 0) {
+                        ri.completed_lens_context_id = ri.active_lens_context_id;
                         for (const auto& lens : ps.lens_contexts) {
                             if (lens.context_id != ri.active_lens_context_id)
                                 continue;
                             if ((ri.pos - lens.center).squaredNorm()
                                 >= lens.radius * lens.radius) {
                                 ri.active_lens_context_id = -1;
+                                ri.completed_lens_context_id = -1;
                                 ri.interaction_flags |=
                                     (1u << lens.context_kind);
                             }

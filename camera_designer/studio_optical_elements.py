@@ -27,23 +27,24 @@ class PlacedStudioLens:
     payload_f32: np.ndarray
 
     def proxy_triangles_m(self) -> np.ndarray:
-        """Two entrance trigger triangles for T2; the conic remains exact."""
-        face = self.lens.elements[0]
-        x = float(face.x_pos)
-        r = float(face.aperture_r)
-        local = np.asarray([
-            [[x, -r, -r], [x, r, -r], [x, r, r]],
-            [[x, -r, -r], [x, r, r], [x, -r, r]],
-        ], np.float64)
-        return np.asarray(self.origin_m) + local @ np.asarray(self.axes_world)
+        """Trigger T2 from either end surface; the conics remain exact."""
+        local = []
+        for face in (self.lens.elements[0], self.lens.elements[-1]):
+            x = float(face.x_pos)
+            r = float(face.aperture_r)
+            local.extend((
+                [[x, -r, -r], [x, r, -r], [x, r, r]],
+                [[x, -r, -r], [x, r, r], [x, -r, r]],
+            ))
+        return np.asarray(self.origin_m) + np.asarray(local, np.float64) @ np.asarray(self.axes_world)
 
     def register_native_context(self, tracer, proxy_triangle_ids: Sequence[int]) -> tuple[int, int]:
         """Bind the proxy group and its authored sphere to native T1/T2."""
         import _spectral_kernels as kernels
 
         ids = np.asarray(proxy_triangle_ids, np.int32).reshape(-1)
-        if ids.size != 2 or len(set(ids.tolist())) != 2 or np.any(ids < 0):
-            raise ValueError("one placed singlet needs two distinct proxy triangle IDs")
+        if ids.size != 4 or len(set(ids.tolist())) != 4 or np.any(ids < 0):
+            raise ValueError("one placed singlet needs four distinct end-surface proxy triangle IDs")
         group = tracer.register_tri_group(
             0, kernels.TRI_GROUP_SAMPLE_AREA, np.ascontiguousarray(ids),
             parametric_surface={

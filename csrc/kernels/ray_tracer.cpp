@@ -9388,7 +9388,7 @@ static void wave_arena_complete(RayPipelineState& ps,
                                 WaveArena& arena,
                                 int state_lane = -1,
                                 int lane_count = 0);
-static void pipeline_finish_ray(RayPipelineState& ps, uint8_t color_flag = 255);
+static void pipeline_finish_ray(RayPipelineState& ps, uint8_t color_flag);
 static bool wave_reception_accept(RayPipelineState& ps, WaveArena& arena, WaveIntent& wi);
 static bool wave_reception_close_epoch(RayPipelineState& ps);
 static void wave_reception_request_closure(RayPipelineState& ps);
@@ -20328,7 +20328,7 @@ static void pipeline_intersector(RayPipelineState& ps)
     std::vector<RayRecord> out_batch;
     std::vector<HitRecord> hit_batch;
     std::vector<WaveIntent> wave_batch;
-    int finish_count = 0;
+    std::vector<uint8_t> finished_colors;
     while (true) {
         batch.clear();
         int bsz = ps.stats[0].batch_sz.load(std::memory_order_relaxed);
@@ -20343,7 +20343,8 @@ static void pipeline_intersector(RayPipelineState& ps)
         out_batch.clear();
         hit_batch.clear();
         wave_batch.clear();
-        finish_count = 0;
+        finished_colors.clear();
+        finished_colors.reserve(static_cast<size_t>(n));
         out_batch.reserve(static_cast<size_t>(n));
         hit_batch.reserve(static_cast<size_t>(n));
         wave_batch.reserve(static_cast<size_t>(n));
@@ -20492,7 +20493,7 @@ static void pipeline_intersector(RayPipelineState& ps)
                 rec.sensor_origin_y = intent.sensor_origin_y;
                 rec.sensor_origin_z = intent.sensor_origin_z;
                 out_batch.push_back(std::move(rec));
-                ++finish_count;
+                finished_colors.push_back(intent.color_flag);
                 continue;
             }
 
@@ -20508,7 +20509,7 @@ static void pipeline_intersector(RayPipelineState& ps)
             if (!segment_medium.valid) {
                 fprintf(stderr, "[Studio-region] unresolved native medium at ray segment; cancelling pipeline\n");
                 ps.cancel.store(true, std::memory_order_release);
-                ++finish_count;
+                finished_colors.push_back(intent.color_flag);
                 continue;
             }
             const int segment_base = authored_regions
@@ -20759,8 +20760,8 @@ static void pipeline_intersector(RayPipelineState& ps)
         ps.Q_out.push_many_bounded(out_batch, ps.cfg.caller_queue_bound);
         ps.Q_wave.push_many(wave_batch);
         ps.Q_hit.push_many(hit_batch);
-        for (int i = 0; i < finish_count; ++i)
-            pipeline_finish_ray(ps);
+        for (uint8_t color : finished_colors)
+            pipeline_finish_ray(ps, color);
 
         auto t1 = Clock::now();
         ps.stats[0].record(n,
@@ -20828,13 +20829,13 @@ static void pipeline_refiner(RayPipelineState& ps)
                         if (!owned) {
                             fprintf(stderr, "[T2] lens proxy does not belong to active context\n");
                             ps.cancel.store(true, std::memory_order_release);
-                            pipeline_finish_ray(ps);
+                            pipeline_finish_ray(ps, hr.ray.color_flag);
                             continue;
                         }
                     }
                     if (nb_mfld < (int)(8 * sizeof(float))) {
                         /* Interior absorber (no payload or stub) — terminate. */
-                        pipeline_finish_ray(ps);
+                        pipeline_finish_ray(ps, hr.ray.color_flag);
                         continue;
                     }
                     V3d   tpos = rh.refined_pos;
@@ -20930,7 +20931,7 @@ static void pipeline_refiner(RayPipelineState& ps)
                         }
                     }
                     if (absorbed) {
-                        pipeline_finish_ray(ps);
+                        pipeline_finish_ray(ps, hr.ray.color_flag);
                         continue;
                     }
                     if (lens_trace.pause_arena_id >= 0) {

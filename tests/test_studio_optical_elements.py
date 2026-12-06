@@ -253,6 +253,78 @@ def test_full_studio_native_bridge_installs_placed_lens_context():
         assert arrivals[0, 8] == pytest.approx(633., rel=2e-6)
     finally:
         tracer.stop_pipeline()
+    camera_tri = tri.copy()
+    camera_tri[0] = origin + np.array([
+        [-.05, -.04, -.04], [-.05, .04, -.04], [-.05, 0., .04],
+    ]) @ axes
+    camera_scene = (geom[:1], shade[:1], materials, camera_tri[:1],
+                    scene[4], scene[5],
+                    (camera_tri[0].min(axis=0), camera_tri[0].max(axis=0)),
+                    scene[7])
+    camera = {
+        'eye_m': (origin + np.array([.07, 0., 0.]) @ axes).tolist(),
+        'target_m': origin.tolist(), 'up_m': axes[1].tolist(),
+        'fov_degrees': 12., 'aperture_radius_m': .001,
+    }
+    camera_tracer = create_native_t5_tracer(
+        camera_scene, (.633,), placed_lenses=(lens,),
+        camera=camera, sensor_resolution=4)
+    try:
+        camera_tracer.ensure_pipeline(max_children=1, min_amplitude=1e-12)
+        submitted = camera_tracer.submit_sensor_sweep(
+            max_bounces=4, min_amplitude=1e-12, max_rays=0, pix_offset=0,
+            max_children=1, aperture_samples=1, seed=19, exposure_weight=1.)
+        assert submitted == 16
+        deadline = time.monotonic() + 10.
+        while camera_tracer.in_flight_count() and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert not camera_tracer.in_flight_count()
+        vertex_bytes = camera_tracer.drain_bdpt_vertices(128)
+        optical_bytes = camera_tracer.drain_bdpt_optical(128)
+        vertex_dtype = np.dtype({
+            'names': ['subpath_id', 'stream', 'tri_id'],
+            'formats': ['<u4', 'u1', '<i4'],
+            'offsets': [0, 6, 16], 'itemsize': 112,
+        })
+        vertices = vertex_bytes.view(vertex_dtype).reshape(-1)
+        optical_dtype = np.dtype({
+            'names': ['subpath_id', 'stream'], 'formats': ['<u4', 'u1'],
+            'offsets': [0, 9], 'itemsize': 112,
+        })
+        optical = optical_bytes.view(optical_dtype).reshape(-1)
+        camera_emitter = vertices[(vertices['stream'] == 1) & (vertices['tri_id'] == 0)]
+        camera_optical = optical[optical['stream'] == 1]
+        assert len(camera_emitter) > 0
+        assert np.intersect1d(
+            camera_emitter['subpath_id'], camera_optical['subpath_id']).size > 0
+    finally:
+        camera_tracer.stop_pipeline()
+    image_tracer = create_native_t5_tracer(
+        camera_scene, (.633,), placed_lenses=(lens,),
+        camera=camera, sensor_resolution=4)
+    try:
+        image_tracer.set_force_cpu_t5(True)
+        flash_submitted = image_tracer.submit_emissive_triangles(
+            np.array([0], np.int32), 32, 1., 1., 3, 0., 2, 19,
+            False, False, '', 0., 0., 0., 0.)
+        sensor_submitted = image_tracer.submit_sensor_sweep(
+            max_bounces=4, min_amplitude=1e-12, max_rays=0, pix_offset=0,
+            max_children=1, aperture_samples=1, seed=19, exposure_weight=1.)
+        assert flash_submitted == 32 and sensor_submitted == 16
+        deadline = time.monotonic() + 10.
+        while image_tracer.in_flight_count() and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert not image_tracer.in_flight_count()
+        image_tracer.signal_flash_dispatched()
+        image_tracer.signal_sensor_dispatched()
+        image_tracer.join_t5()
+        latch = image_tracer.get_bdpt_latch_state()
+        image = np.asarray(image_tracer.get_sensor_image_linear())
+        assert latch['t5_fired'] >= 1
+        assert image.shape == (4, 4, 3)
+        assert np.isfinite(image).all() and np.any(image > 0)
+    finally:
+        image_tracer.stop_pipeline()
     from camera_designer.studio_caustic_photons import trace_native_lens_photons
     roots = np.zeros((1, 12), np.float32)
     roots[0, :3] = origin + np.array([-.03, .003, 0.]) @ axes

@@ -93,12 +93,12 @@ def native_t5_scene_inputs(scene: tuple, wavelengths_um, spheres=None) -> dict:
 
 
 def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
-                            placed_lenses=(), placed_prisms=()):
+                            placed_lenses=(), placed_prisms=(),
+                            camera=None, sensor_resolution=None, aperture_samples=1):
     """Install the verified Studio scene on the existing native T1–T5 tracer.
 
-    This is the CPU transport path while native GPU T1/T3 lacks the authored
-    region traversal. The renderer must still configure its camera and T5
-    schedule on the returned tracer before submitting work.
+    An optional Studio camera adds a physical pixel-cone sensor in the same
+    world frame as the authored T2 contexts. The caller owns T5 dispatch.
     """
     import _spectral_kernels as native
     from .studio_optical_elements import scene_with_lens_proxies
@@ -107,6 +107,53 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
     proxy_start = len(scene[3])
     native_scene = scene_with_lens_proxies(scene, placed_t2)
     inputs = native_t5_scene_inputs(native_scene, wavelengths_um, spheres)
+    sensor_ids = None
+    if camera is not None:
+        if sensor_resolution is None or not 1 <= int(sensor_resolution) <= 4096:
+            raise ValueError("native Studio camera needs a bounded sensor resolution")
+        if not 1 <= int(aperture_samples) <= 1024:
+            raise ValueError("native Studio camera needs bounded aperture samples")
+        eye = np.asarray(camera["eye_m"], np.float64)
+        target = np.asarray(camera["target_m"], np.float64)
+        up = np.asarray(camera.get("up_m", (0., 1., 0.)), np.float64)
+        fov = float(camera["fov_degrees"])
+        focal = float(camera.get("focal_length_m", .05))
+        aperture = float(camera.get("aperture_radius_m", 0.))
+        if (eye.shape != (3,) or target.shape != (3,) or up.shape != (3,)
+                or not np.isfinite([*eye, *target, *up, fov, focal, aperture]).all()
+                or not 0. < fov < 180. or focal <= 0. or aperture <= 0.):
+            raise ValueError("invalid native Studio camera pose or lens")
+        forward = target - eye
+        if np.linalg.norm(forward) <= 1e-12:
+            raise ValueError("native Studio camera eye and target coincide")
+        forward /= np.linalg.norm(forward)
+        up -= forward * np.dot(up, forward)
+        if np.linalg.norm(up) <= 1e-12:
+            raise ValueError("native Studio camera up is parallel to its view")
+        up /= np.linalg.norm(up)
+        right = np.cross(forward, up)
+        right /= np.linalg.norm(right)
+        up = np.cross(right, forward)
+        half = focal * np.tan(np.deg2rad(fov) * .5)
+        center = eye - focal * forward
+        corners = np.asarray((center - half * right - half * up,
+                              center + half * right - half * up,
+                              center + half * right + half * up,
+                              center - half * right + half * up))
+        sensor = np.asarray(((corners[0], corners[2], corners[1]),
+                             (corners[0], corners[3], corners[2])))
+        sensor_ids = np.asarray((len(inputs["mat_idx"]), len(inputs["mat_idx"]) + 1), np.int32)
+        inputs["verts"] = np.ascontiguousarray(
+            np.concatenate((inputs["verts"], sensor.reshape(2, 9))), np.float64)
+        inputs["normals"] = np.ascontiguousarray(
+            np.concatenate((inputs["normals"], np.tile(forward, (2, 1)))), np.float64)
+        inputs["mat_idx"] = np.ascontiguousarray(
+            np.r_[inputs["mat_idx"], inputs["mat_n_mats"], inputs["mat_n_mats"]], np.int32)
+        inputs["mat_buf"] = np.ascontiguousarray(
+            np.concatenate((inputs["mat_buf"], np.zeros((MAX_SPECTRAL_BANDS, 12), np.float32))))
+        inputs["mat_n_mats"] += 1
+        inputs["tri_flags"] = np.r_[inputs["tri_flags"], np.uint32(0), np.uint32(0)]
+        inputs["tri_region_ids"] = np.r_[inputs["tri_region_ids"], -1, -1].astype(np.int32)
     tracer = native.RayTracer(
         len(inputs["verts"]), inputs["verts"], inputs["normals"],
         inputs["mat_idx"], inputs["mat_buf"], inputs["mat_n_mats"],
@@ -127,6 +174,27 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
             count = len(optic.proxy_triangles_m())
             optic.register_native_context(tracer, range(next_proxy, next_proxy + count))
             next_proxy += count
+        if sensor_ids is not None:
+            tracer.register_tri_group(
+                native.TRI_GROUP_ROLE_EMISSIVE, native.TRI_GROUP_SAMPLE_AREA,
+                inputs["emitter_tri_ids"])
+            tracer.register_tri_group(
+                native.TRI_GROUP_ROLE_SENSOR, native.TRI_GROUP_SAMPLE_PIXEL_CONE,
+                sensor_ids, sensor_camera={
+                    "pos": center, "fwd": forward, "up": up,
+                    "sensor_w_m": 2. * half, "sensor_h_m": 2. * half,
+                    "focal_m": focal, "aperture_radius_m": aperture,
+                    "n_px": int(sensor_resolution), "n_py": int(sensor_resolution),
+                    "n_aperture_samples": int(aperture_samples),
+                    "pixel_stream_divisor": 1, "pixel_stream_phase": 0,
+                    "pixel_stream_phase_from_seed": 0,
+                    "aperture_stop_group_id": -1,
+                })
+            tracer.configure_sensor_image(
+                float(center[0]), float(half), float(half), int(sensor_resolution),
+                0.002, float(eye[0]), float(aperture),
+                float(eye[1]), float(eye[2]), 0)
+            tracer.configure_sensor_pose(center, right, up, eye, right, up)
     except Exception:
         tracer.stop_pipeline()
         raise

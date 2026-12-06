@@ -1302,7 +1302,7 @@ struct RayPipelineConfig {
     int    bdpt_max_spectral = 25000000;  /* BdptSpectralWeightRecord cap */
     int    bdpt_max_pdfs     = 10000000;  /* BdptPdfRecord cap */
     int    bdpt_max_optical  = 10000000;  /* BdptOpticalEventRecord cap */
-    int    bdpt_max_connections = 10000000; /* BdptConnectionRecord cap */
+    int    bdpt_max_connections = 10000000; /* BdptConnectionRecord cap; 0 omits diagnostic records */
 
     /* Total float budget for the GPU BDPT record SSBO (verts+spectral+pdfs+
      * optical sections combined).  Auto-grown caps are rebalanced to fit this

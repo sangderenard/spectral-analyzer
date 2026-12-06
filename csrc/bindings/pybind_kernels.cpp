@@ -688,6 +688,7 @@ struct PyRayTracer
      * can enable the GPU backend.  Ignored after the pipeline is created. */
     bool        _use_gpu_compute = false;
     bool        _force_cpu_t5 = false;
+    int         _bdpt_connection_record_limit = 10000000;
     bool        _gpu_all_stages  = false;
     bool        _gpu_skip_record_readback = false;
     bool        _capture_wave_exit_states = false;
@@ -726,6 +727,7 @@ struct PyRayTracer
             cfg.max_intent_queue    = _max_intent_queue;
             cfg.use_gpu_compute             = _use_gpu_compute;
             cfg.force_cpu_t5                = _force_cpu_t5;
+            cfg.bdpt_max_connections        = _bdpt_connection_record_limit;
             cfg.gpu_all_stages              = _gpu_all_stages;
             cfg.gpu_skip_record_readback    = _gpu_skip_record_readback;
             cfg.capture_wave_exit_states    = _capture_wave_exit_states;
@@ -3567,6 +3569,15 @@ struct PyRayTracer
     void set_force_cpu_t5(bool v) {
         _force_cpu_t5 = v;
         if (_pipeline) ray_pipeline_set_force_cpu_t5(_pipeline, v);
+    }
+
+    void set_bdpt_connection_record_limit(int cap) {
+        if (cap < 0)
+            throw std::invalid_argument("connection record limit must be nonnegative");
+        std::lock_guard<std::mutex> lk(_pipeline_mu);
+        if (_pipeline)
+            throw std::runtime_error("connection record limit must be set before pipeline creation");
+        _bdpt_connection_record_limit = cap;
     }
 
     void stop_pipeline() {
@@ -7946,6 +7957,11 @@ initialization order coupling with field/display setup.)doc")
              py::arg("v"),
 R"doc(When True, skip the GPU T5 full-connect shader and fall back to CPU run_t5_allpairs().
 Use --no-gpu-t5 to pass this at startup for A/B comparison against the GPU path.)doc")
+        .def("set_bdpt_connection_record_limit",
+             &PyRayTracer::set_bdpt_connection_record_limit,
+             py::arg("limit"),
+R"doc(Set the cold T5 diagnostic connection-record cap. Zero omits records
+without omitting visibility tests or image contributions.)doc")
         .def("set_flash_modifier",
              &PyRayTracer::set_flash_modifier,
              py::arg("type_int"),

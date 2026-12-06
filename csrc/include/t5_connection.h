@@ -640,28 +640,30 @@ struct T5ConnContext {
         std::vector<double> glass_t;
         const bool is_visible = visible_with_glass(c, l, glass_t);
 
-        BdptConnectionRecord cr{};
-        cr.camera_subpath_id   = c.subpath_id;
-        cr.light_subpath_id    = l.subpath_id;
-        cr.camera_vertex_index = c.vertex_index;
-        cr.light_vertex_index  = l.vertex_index;
-        cr.strategy_s          = static_cast<uint16_t>(
-            std::min<size_t>(ci + 1, 0xFFFFu));
-        cr.strategy_t          = static_cast<uint16_t>(
-            std::min<size_t>(li + 1, 0xFFFFu));
-        cr.flags               = is_visible ? 0u : (1u << 0);
-        cr.p0[0] = c.pos[0]; cr.p0[1] = c.pos[1]; cr.p0[2] = c.pos[2];
-        cr.p1[0] = l.pos[0]; cr.p1[1] = l.pos[1]; cr.p1[2] = l.pos[2];
-        cr.dist2               = dist2;
-        cr.cos_camera          = cos_c;
-        cr.cos_light           = cos_l;
-        cr.geometry_term       = geom;
-        cr.visibility          = is_visible ? 1.0f : 0.0f;
-        cr.strategy_pdf        = static_cast<float>(
-            std::min(strategy_pdf, (double)std::numeric_limits<float>::max()));
-        cr.mis_weight          = static_cast<float>(mis_weight);
-        acc.conn_batch.push_back(cr);
-        if (acc.conn_batch.size() >= 4096) flush_connections(acc);
+        if (ps->cfg.bdpt_max_connections != 0) {
+            BdptConnectionRecord cr{};
+            cr.camera_subpath_id   = c.subpath_id;
+            cr.light_subpath_id    = l.subpath_id;
+            cr.camera_vertex_index = c.vertex_index;
+            cr.light_vertex_index  = l.vertex_index;
+            cr.strategy_s          = static_cast<uint16_t>(
+                std::min<size_t>(ci + 1, 0xFFFFu));
+            cr.strategy_t          = static_cast<uint16_t>(
+                std::min<size_t>(li + 1, 0xFFFFu));
+            cr.flags               = is_visible ? 0u : (1u << 0);
+            cr.p0[0] = c.pos[0]; cr.p0[1] = c.pos[1]; cr.p0[2] = c.pos[2];
+            cr.p1[0] = l.pos[0]; cr.p1[1] = l.pos[1]; cr.p1[2] = l.pos[2];
+            cr.dist2               = dist2;
+            cr.cos_camera          = cos_c;
+            cr.cos_light           = cos_l;
+            cr.geometry_term       = geom;
+            cr.visibility          = is_visible ? 1.0f : 0.0f;
+            cr.strategy_pdf        = static_cast<float>(
+                std::min(strategy_pdf, (double)std::numeric_limits<float>::max()));
+            cr.mis_weight          = static_cast<float>(mis_weight);
+            acc.conn_batch.push_back(cr);
+            if (acc.conn_batch.size() >= 4096) flush_connections(acc);
+        }
         if (!is_visible) return;
         ++acc.visible_pairs;
 

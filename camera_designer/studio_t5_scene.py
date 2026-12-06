@@ -94,7 +94,8 @@ def native_t5_scene_inputs(scene: tuple, wavelengths_um, spheres=None) -> dict:
 
 def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
                             placed_lenses=(), placed_prisms=(),
-                            camera=None, sensor_resolution=None, aperture_samples=1):
+                            camera=None, sensor_resolution=None, aperture_samples=1,
+                            record_t5_connections=False):
     """Install the verified Studio scene on the existing native T1–T5 tracer.
 
     An optional Studio camera adds a physical pixel-cone sensor in the same
@@ -161,6 +162,8 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
         np.zeros(len(inputs["freq_hz"]), np.float64),
     )
     try:
+        if sensor_ids is not None and not record_t5_connections:
+            tracer.set_bdpt_connection_record_limit(0)
         flags = inputs["tri_flags"]
         edges = np.r_[0, np.flatnonzero(flags[1:] != flags[:-1]) + 1, len(flags)]
         for start, end in zip(edges[:-1], edges[1:]):

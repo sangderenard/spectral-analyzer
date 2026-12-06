@@ -140,6 +140,10 @@ estimate. The radius is estimator bandwidth in metres, not a physical smoke
 particle or laser diameter. This remains a separate estimator until its T5
 history collection, full path attenuation and Studio exposure contract are
 connected and checked against a real photo.
+The 2026-12-06 Python reference measured 7.35 s for 1,000 camera segments
+against 100 light segments at 2 cm bandwidth on this Windows workstation.
+That would exceed the native photo deadline at a full sensor resolution;
+the production bake needs a compiled/batched version before it is enabled.
 
 ## Checks
 

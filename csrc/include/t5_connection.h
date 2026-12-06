@@ -392,6 +392,8 @@ struct T5ConnContext {
     {
         if (v.tri_id < 0) return false;
         if ((v.flags & MAT_FLAG_APERTURE_STOP) != 0) return false;
+        const BdptPdfRecord* pr = pdf_for(v.subpath_id, v.vertex_index);
+        if (!pr || (pr->flags & BDPT_PDF_FLAG_DELTA_SPECULAR) != 0u) return false;
         const auto* oes = optical_for(v);
         if (oes) {
             for (const auto& oe : *oes) {
@@ -406,14 +408,12 @@ struct T5ConnContext {
     }
 
     double endpoint_response(const BdptVertexRecord& v, int band,
-                             const Eigen::Vector3d& out_dir,
-                             bool sensor_endpoint = false) const
+                             const Eigen::Vector3d& out_dir) const
     {
         const BdptPdfRecord* pr = pdf_for(v.subpath_id, v.vertex_index);
         if (!pr) return 0.0;
-        /* The camera endpoint is a measurement response, not a surface BRDF.
-         * Its directional support is represented by the launch PDF/MIS chain. */
-        if (sensor_endpoint) return 1.0;
+        /* Every BDPT vertex is a surface hit.  Camera launch sensitivity is
+         * already in its beta/PDF; even vertex 0 must evaluate this surface. */
         if (v.mat_idx < 0) return 1.0;
         Eigen::Vector3d n(v.normal[0], v.normal[1], v.normal[2]);
         Eigen::Vector3d wi(v.dir_in[0], v.dir_in[1], v.dir_in[2]);
@@ -679,8 +679,7 @@ struct T5ConnContext {
             const double lb = beta_band_val(l, band);
             if (!(cb > 0.0 && lb > 0.0)) continue;
             ++acc.overlapping_bands;
-            const double cf = endpoint_response(c, band, c_to_l,
-                                                 ci == 0 && c.stream == BDPT_SIDE_SENSOR);
+            const double cf = endpoint_response(c, band, c_to_l);
             const double lf = endpoint_response(l, band, l_to_c);
             if (cf > 0.0) ++acc.camera_response_bands;
             if (lf > 0.0) ++acc.light_response_bands;

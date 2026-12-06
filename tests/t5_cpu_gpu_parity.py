@@ -34,7 +34,8 @@ class Result:
     overflow: dict
 
 
-def run(force_cpu_t5: bool, use_glass: bool = False) -> Result:
+def run(force_cpu_t5: bool, use_glass: bool = False, *,
+        camera_glass: bool = False, camera_bounces: int = 2) -> Result:
     # receiver faces camera (-X), emitter faces receiver (+X), sensor faces out (-X)
     parts = [
         # The emitter is outside the camera cone, eliminating direct terminal
@@ -44,7 +45,11 @@ def run(force_cpu_t5: bool, use_glass: bool = False) -> Result:
         quad_x(0.0, 0.0, 0.0, 0.20, 0.20, True),
     ]
     if use_glass:
-        parts.append(quad_x(0.30, 0.0, 0.0, 1.10, 0.65, True))
+        # Connector glass crosses receiver→emitter without changing the
+        # camera's first surface.  The alternate full pane tests a camera
+        # first-hit delta surface with only one camera bounce.
+        parts.append(quad_x(0.30, 0.0, 0.0, 1.10, 0.65, True) if camera_glass
+                     else quad_x(0.75, 0.35, 0.0, 0.08, 0.08, True))
     tris = np.concatenate(parts)
     normals = np.stack([np.cross(t[1]-t[0],t[2]-t[0]) for t in tris])
     normals /= np.linalg.norm(normals, axis=1, keepdims=True)
@@ -94,7 +99,7 @@ def run(force_cpu_t5: bool, use_glass: bool = False) -> Result:
         tr.set_t5_profile(True)
     nf = tr.submit_emissive_triangles(np.array([2,3],np.int32),512,1.0,1.0,2,0.0,2,17,
                                       True,False,"csrc/shaders",1.0,0.0,0.0,0.4)
-    ns = tr.submit_sensor_sweep(max_bounces=2,min_amplitude=0.0,max_rays=0,
+    ns = tr.submit_sensor_sweep(max_bounces=camera_bounces,min_amplitude=0.0,max_rays=0,
                            pix_offset=0,max_children=2,aperture_samples=2,
                            seed=17,exposure_weight=1.0)
     print({"force_cpu_t5":force_cpu_t5,"glass":use_glass,
@@ -109,7 +114,7 @@ def run(force_cpu_t5: bool, use_glass: bool = False) -> Result:
     tr.configure_sensor_image(0.0,0.2,0.2,8,0.002,1.0,0.4,0.0,0.0,0)
     tr.signal_flash_dispatched()
     tr.signal_sensor_dispatched(); tr.join_t5()
-    image = np.asarray(tr.get_sensor_image(),np.float64)
+    image = np.asarray(tr.get_sensor_image_sum_linear(),np.float64)
     conn_rows = np.asarray(tr.drain_bdpt_connections(1_000_000))
     conns = int(conn_rows.shape[0])
     visible = int(np.count_nonzero(
@@ -267,6 +272,18 @@ def main() -> int:
                "cpu_overflow":cpu.overflow})
         failed |= (not np.isfinite(rel_l2) or not np.any(g>0) or
                    not np.any(c>0) or rel_l2 >= 0.15)
+    # A camera subpath's first vertex is its first surface hit, not a sensor
+    # endpoint.  When that surface is delta glass and no later vertex is
+    # traced, T5 has no connectable camera endpoint on either implementation.
+    for force_cpu_t5 in (False, True):
+        first_glass = run(force_cpu_t5, True, camera_glass=True,
+                          camera_bounces=1)
+        print({"camera_first_hit_glass": True, "force_cpu_t5": force_cpu_t5,
+               "linear_sum": float(first_glass.image.sum()),
+               "connections": first_glass.connections})
+        failed |= bool(np.any(first_glass.image != 0.0))
+        if force_cpu_t5:
+            failed |= first_glass.connections != 0
     return 3 if failed else 0
 
 

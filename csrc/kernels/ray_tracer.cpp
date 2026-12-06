@@ -24120,8 +24120,6 @@ void ray_pipeline_run_bdpt_connection(RayPipelineState* ps)
                 {
                     const BdptPdfRecord* pr17 = ctx.pdf_for(c.subpath_id, c.vertex_index);
                     uint32_t pf = pr17 ? pr17->flags : 0u;
-                    if (ci == 0 && c.stream == BDPT_SIDE_SENSOR)
-                        pf |= BDPT_PDF_FLAG_SENSOR;
                     std::memcpy(&p[17], &pf, sizeof(uint32_t));
                 }
                 /* optical_block [18] — set if any blocking optical event (absorb/TIR/clip) */

@@ -119,8 +119,8 @@ void main() {
     }
     uint packed_pos = uint(P - lo);   /* == count of equal-key_hi predecessors */
     uint vinfo = packed_pos | (stream << 16) | (tri_valid ? (1u << 31) : 0u);
-    if (stream == 1u && packed_pos == 0u)
-        pdf_flags |= (1u << 22); /* BDPT_PDF_FLAG_SENSOR */
+    /* packed_pos 0 is the first camera surface hit, not a virtual sensor
+     * endpoint.  Its material response must remain available to T5/VCM. */
 
     /* O(vertices) initialization.  bdpt_scatter_t5 overwrites per-band values
      * from spectral side records after this pack pass. */

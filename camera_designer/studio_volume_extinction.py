@@ -9,10 +9,12 @@ import hashlib
 import json
 import copy
 import numpy as np
+import math
 
 BINDING = 20
 MAX_AXIS = 64
 SCHEMA = "studio.volume-extinction.v1"
+SCATTER_SCHEMA = "studio.participating-medium.v1"
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,48 @@ class ExtinctionGrid:
                           optical_model=profile['optics']['model'], mass_extinction_m2_kg=coefficient,
                           wavelengths_m=list(wavelengths_m), approximation=profile['optics']['approximation'])
         return cls(grid.sigma_t_m_inv, grid.bounds_m, provenance)
+
+
+@dataclass(frozen=True)
+class ParticipatingMedium:
+    """Authored split and phase for an ExtinctionGrid, in world metres.
+
+    The grid remains the extinction authority. Neither humidity nor display
+    brightness supplies an optical coefficient.
+    """
+    extinction: ExtinctionGrid
+    single_scattering_albedo: float
+    asymmetry_g: float
+
+    def __post_init__(self):
+        if not isinstance(self.extinction, ExtinctionGrid):
+            raise TypeError("participating medium needs an ExtinctionGrid")
+        a, g = self.single_scattering_albedo, self.asymmetry_g
+        if (type(a) not in (int, float) or not math.isfinite(a) or not 0 <= a <= 1
+                or type(g) not in (int, float) or not math.isfinite(g) or not -1 < g < 1):
+            raise ValueError("medium albedo must be in [0,1] and phase g in (-1,1)")
+        object.__setattr__(self, 'single_scattering_albedo', float(a))
+        object.__setattr__(self, 'asymmetry_g', float(g))
+
+    @property
+    def sigma_s_m_inv(self):
+        return self.extinction.sigma_t_m_inv * self.single_scattering_albedo
+
+    @property
+    def sigma_a_m_inv(self):
+        return self.extinction.sigma_t_m_inv * (1. - self.single_scattering_albedo)
+
+    def phase(self, cos_theta):
+        if type(cos_theta) not in (int, float) or not math.isfinite(cos_theta) or not -1 <= cos_theta <= 1:
+            raise ValueError('scattering angle cosine must be finite in [-1,1]')
+        from .optical_material import OpticalMaterial
+        return OpticalMaterial(hg_g=self.asymmetry_g).hg_phase(float(cos_theta))
+
+    def metadata(self):
+        return dict(schema=SCATTER_SCHEMA, extinction=self.extinction.metadata(),
+                    single_scattering_albedo=self.single_scattering_albedo,
+                    asymmetry_g=self.asymmetry_g,
+                    semantics='authored extinction split and Henyey-Greenstein phase; no scattering contribution implied without a transport integrator')
 
 
 def from_payload(config, payload):

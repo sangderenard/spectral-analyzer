@@ -1,6 +1,27 @@
 import numpy as np
 import pytest
-from camera_designer.studio_volume_extinction import ExtinctionGrid, SCHEMA, from_payload, transport_shader
+from camera_designer.studio_volume_extinction import ExtinctionGrid, ParticipatingMedium, SCHEMA, from_payload, transport_shader
+
+
+def test_authored_particulate_medium_splits_extinction_and_normalizes_phase():
+    grid = ExtinctionGrid([[[0.2]]], [[0, 0, 0], [1, 1, 1]])
+    medium = ParticipatingMedium(grid, .75, .6)
+    np.testing.assert_allclose(medium.sigma_s_m_inv, .15)
+    np.testing.assert_allclose(medium.sigma_a_m_inv, .05)
+    cosines = np.linspace(-1, 1, 20001)
+    phase = np.asarray([medium.phase(float(c)) for c in cosines])
+    assert 2 * np.pi * np.trapezoid(phase, cosines) == pytest.approx(1., rel=1e-6)
+    assert medium.phase(1.) > medium.phase(-1.)
+    assert ParticipatingMedium(grid, 0, 0).phase(0) == pytest.approx(1/(4*np.pi))
+    assert medium.metadata()['extinction']['sha256'] == grid.metadata()['sha256']
+
+
+@pytest.mark.parametrize('albedo,g', [(float('nan'), 0), (2, 0), (-.1, 0),
+                                     (.5, 1), (.5, -1), (.5, float('inf'))])
+def test_particulate_medium_rejects_undefined_scattering_law(albedo, g):
+    grid = ExtinctionGrid([[[.2]]], [[0, 0, 0], [1, 1, 1]])
+    with pytest.raises(ValueError):
+        ParticipatingMedium(grid, albedo, g)
 
 
 def test_explicit_units_layout_copy_and_provenance():

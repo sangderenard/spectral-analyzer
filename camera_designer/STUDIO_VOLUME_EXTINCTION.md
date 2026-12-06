@@ -110,6 +110,13 @@ The native T1 `MISS` receipt now retains its outgoing ray origin, direction
 and spectral amplitude, so a finite atmosphere boundary can terminate and
 integrate a ray that crossed no surface. This changes the photon-history
 record only; it does not yet add scattering to T5.
+`ParticipatingMedium` now composes the existing `ExtinctionGrid` with an
+explicit single-scattering albedo and Henyey-Greenstein asymmetry. It derives
+scattering and absorption coefficients from that one extinction authority
+and evaluates the existing `OpticalMaterial.hg_phase` law. Its bounds and
+coefficients are not inferred from relative humidity or preview brightness.
+It is a validated optical input, not yet a photo-worker payload or a rendered
+in-scattering contribution.
 
 ## Checks
 

@@ -369,6 +369,25 @@ def test_full_studio_native_bridge_installs_placed_lens_context():
                                             patch_radius_m=60e-6, longitudinal_steps=8)
     edge_roots = roots.copy()
     edge_roots[0, :3] = origin + np.array([-.03, .00195, 0.]) @ axes
+    camera_with_apertures = create_native_t5_tracer(
+        camera_scene, (.633,), placed_lenses=(lens,), aperture_graph=wave_graph,
+        camera=camera, sensor_resolution=4)
+    try:
+        camera_with_apertures.ensure_pipeline(
+            max_children=1, min_amplitude=1e-12, wave_cohort_lanes=1)
+        camera_with_apertures.submit_rays(
+            edge_roots[:, :3].astype(np.float64),
+            edge_roots[:, 4:7].astype(np.float64),
+            np.ones((1, 1), np.complex128), max_bounces=4,
+            min_amplitude=1e-12)
+        deadline = time.monotonic() + 30.
+        while camera_with_apertures.in_flight_count() and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert not camera_with_apertures.in_flight_count()
+        assert any(arena['generation'] > 0
+                   for arena in camera_with_apertures.wave_arena_stats())
+    finally:
+        camera_with_apertures.stop_pipeline()
     wave_diagnostics = {}
     through_both = trace_native_lens_photons(
         scene, (.633,), None, (lens,), edge_roots, max_bounces=4, seed=43,

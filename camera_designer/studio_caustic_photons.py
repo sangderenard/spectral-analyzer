@@ -290,15 +290,9 @@ def trace_native_lens_photons(scene, wavelengths_um, spheres, placed_lenses, roo
     amplitude = np.zeros((len(roots), len(wavelengths)), np.complex128)
     amplitude[np.arange(len(roots)), lane] = np.sqrt(roots[:, 10].astype(np.float64))
     tracer = create_native_t5_tracer(scene, wavelengths, spheres,
-                                     placed_lenses=placed_lenses, placed_prisms=placed_prisms)
+                                     placed_lenses=placed_lenses, placed_prisms=placed_prisms,
+                                     aperture_graph=aperture_graph)
     try:
-        if aperture_graph is not None:
-            from camera_software.optical_transport_graph import install_optical_graph
-            wave_receipt = install_optical_graph(
-                tracer, aperture_graph,
-                exact_t2_registered=bool(placed_lenses or placed_prisms),
-                clear_existing_scale_contexts=False,
-            )
         uv_groups = []
         if uv_pages_out is not None and not isinstance(uv_pages_out, dict):
             raise ValueError('native UV pages need a mutable result dictionary')

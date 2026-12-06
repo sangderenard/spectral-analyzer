@@ -93,13 +93,13 @@ def native_t5_scene_inputs(scene: tuple, wavelengths_um, spheres=None) -> dict:
 
 
 def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
-                            placed_lenses=(), placed_prisms=(),
+                            placed_lenses=(), placed_prisms=(), aperture_graph=None,
                             camera=None, sensor_resolution=None, aperture_samples=1,
                             record_t5_connections=False, film_response=None):
     """Install the verified Studio scene on the existing native T1–T5 tracer.
 
     An optional Studio camera adds a physical pixel-cone sensor in the same
-    world frame as the authored T2 contexts. The caller owns T5 dispatch.
+    world frame as the authored T2 and T4 contexts. The caller owns T5 dispatch.
     """
     import _spectral_kernels as native
     from .studio_optical_elements import scene_with_lens_proxies
@@ -191,6 +191,14 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
             count = len(optic.proxy_triangles_m())
             optic.register_native_context(tracer, range(next_proxy, next_proxy + count))
             next_proxy += count
+        if aperture_graph is not None:
+            from camera_software.optical_transport_graph import install_optical_graph
+
+            install_optical_graph(
+                tracer, aperture_graph,
+                exact_t2_registered=bool(placed_t2),
+                clear_existing_scale_contexts=False,
+            )
         if sensor_ids is not None:
             tracer.register_tri_group(
                 native.TRI_GROUP_ROLE_EMISSIVE, native.TRI_GROUP_SAMPLE_AREA,

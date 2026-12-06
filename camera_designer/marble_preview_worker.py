@@ -1965,6 +1965,16 @@ def run(payload: Path, config_path: Path, output: Path, *,
         renderer._destroy_prebuilt(state)
 
 
+def _add_engine_toy_path() -> None:
+    """Share the same Studio machine catalogue with the photo submitter."""
+    engine_toy = Path(os.environ.get('ENGINE_TOY_ROOT') or
+                      Path(__file__).resolve().parents[2] / 'engine_toy').resolve()
+    if (engine_toy / 'studio_parts.py').is_file():
+        for path in (engine_toy, engine_toy.parent):
+            if str(path) not in sys.path:
+                sys.path.insert(0, str(path))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--payload", required=True, type=Path)
@@ -1980,8 +1990,7 @@ def main() -> None:
         sys.path.append(str(args.native_module_dir.resolve()))
     if args.avi_writer_root:
         sys.path.insert(0, str(args.avi_writer_root.resolve()))
-    if os.environ.get('ENGINE_TOY_ROOT'):
-        sys.path.insert(0, str(Path(os.environ['ENGINE_TOY_ROOT']).resolve().parent))
+    _add_engine_toy_path()
     try:
         run(args.payload, args.config, args.out, seconds=args.seconds,
             snapshot_seconds=args.snapshot_seconds, max_epochs=args.max_epochs,

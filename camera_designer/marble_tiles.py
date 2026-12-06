@@ -23,6 +23,9 @@ def tile_plan(config):
     if "samples_per_output_pixel" in config and (type(sample_target) is not int or not 1 <= sample_target <= 65536):
         raise ValueError("samples_per_output_pixel must be an integer from 1 to 65536")
     custom = "width" in camera or "height" in camera
+    if (config.get("camera_estimator") == "native-t5" and sample_target is None
+            and "tiled" not in config and not custom and oversampling == 1):
+        return None
     if sample_target is None and "tiled" not in config and not custom and oversampling == 1 and resolution in (128,256,512,768,1024,2048,4096):
         return None
     if custom and not ("width" in camera and "height" in camera):

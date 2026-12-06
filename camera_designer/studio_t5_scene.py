@@ -224,3 +224,79 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
         tracer.stop_pipeline()
         raise
     return tracer
+
+
+def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
+                            placed_lenses=(), placed_prisms=(), aperture_graph=None,
+                            camera: dict, sensor_resolution: int,
+                            film_response: dict, max_bounces: int,
+                            exposure_weight: float, seed: int,
+                            timeout_s: float = 420.):
+    """Expose one Studio shutter slice on the exact native T2/T4 T5 camera.
+
+    The caller owns the canonical SourceRec12 population and the shutter
+    timeline. The returned image is linear film-sensor exposure in the same
+    channel order consumed by the ordinary Studio snapshot publisher.
+    """
+    import time
+
+    roots = np.asarray(roots, np.float32)
+    wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
+    if (roots.ndim != 2 or roots.shape[1] != 12 or not np.isfinite(roots).all()
+            or np.any(roots[:, 10] < 0) or len(wavelengths) != 3
+            or type(sensor_resolution) is not int or not 1 <= sensor_resolution <= 4096
+            or type(max_bounces) is not int or not 1 <= max_bounces <= 200
+            or not np.isfinite(exposure_weight) or exposure_weight <= 0
+            or type(seed) is not int or not 0 <= seed <= 2147483647
+            or not np.isfinite(timeout_s) or timeout_s <= 0):
+        raise ValueError('invalid native Studio T5 shutter slice')
+    active = roots[roots[:, 10] > 0]
+    if not len(active):
+        return np.zeros((sensor_resolution, sensor_resolution, 3), np.float32), {
+            'emitter_roots': 0, 'sensor_roots': 0, 't5_fired': 0}
+    frequency = 299792458. / (wavelengths * 1e-6)
+    lane = np.argmin(np.abs(active[:, 8, None] - frequency[None, :]), axis=1)
+    if not np.allclose(active[:, 8], frequency[lane], rtol=2e-6, atol=0.):
+        raise ValueError('native Studio T5 root frequency differs from its optical lane')
+    amplitudes = np.zeros((len(active), len(wavelengths)), np.complex128)
+    amplitudes[np.arange(len(active)), lane] = np.sqrt(active[:, 10].astype(np.float64))
+    tracer = create_native_t5_tracer(
+        scene, wavelengths, spheres, placed_lenses=placed_lenses,
+        placed_prisms=placed_prisms, aperture_graph=aperture_graph,
+        camera=camera, sensor_resolution=sensor_resolution,
+        film_response=film_response)
+    try:
+        # Authored Studio regions currently have no GPU T1/T3 traversal.
+        tracer.set_force_cpu_t5(True)
+        tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
+                               wave_cohort_lanes=len(wavelengths), seed=seed)
+        tracer.submit_rays(active[:, :3].astype(np.float64),
+                           active[:, 4:7].astype(np.float64), amplitudes,
+                           max_bounces=max_bounces, min_amplitude=1e-12,
+                           max_children=2, seed=seed)
+        submitted = tracer.submit_sensor_sweep(
+            max_bounces=max_bounces, min_amplitude=1e-12,
+            max_rays=0, pix_offset=0, max_children=2,
+            aperture_samples=1, seed=seed, exposure_weight=exposure_weight)
+        if submitted != sensor_resolution * sensor_resolution:
+            raise RuntimeError('native Studio T5 camera did not submit every sensor site')
+        deadline = time.monotonic() + timeout_s
+        while tracer.in_flight_count():
+            # These are publication diagnostics; T5 keeps its own path ledger.
+            tracer.drain_records(65536)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('native Studio T5 shutter slice exceeded transport deadline')
+            time.sleep(.001)
+        tracer.signal_flash_dispatched()
+        tracer.signal_sensor_dispatched()
+        tracer.join_t5()
+        latch = dict(tracer.get_bdpt_latch_state())
+        if latch['t5_fired'] < 1:
+            raise RuntimeError('native Studio T5 shutter slice did not connect paths')
+        image = np.asarray(tracer.get_sensor_image_linear(), np.float32)
+        if image.shape != (sensor_resolution, sensor_resolution, 3) or not np.isfinite(image).all():
+            raise RuntimeError('native Studio T5 camera returned an invalid linear image')
+        return image, {'emitter_roots': len(active), 'sensor_roots': submitted,
+                       't5_fired': int(latch['t5_fired'])}
+    finally:
+        tracer.stop_pipeline()

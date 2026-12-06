@@ -595,6 +595,50 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
     return status
 
 
+def _publish_native_uv_pages(output, status, wavelengths, *,
+                             forward_sum=None, count_sum=None,
+                             populations=(), slice_pages=None):
+    """Publish the existing native gobo UV archive beside a Studio photo."""
+    forward_sum = forward_sum or {}
+    count_sum = count_sum or {}
+    slice_pages = slice_pages or {}
+    if not forward_sum and not slice_pages:
+        return status
+    from thick_lens_focus_lab import _wavelength_to_rgb_weights
+    uv_rgb_weights = _wavelength_to_rgb_weights(np.asarray(wavelengths)*1000).astype(np.float32)
+    if forward_sum:
+        parts = sorted(forward_sum)
+        filename = 'uv-footprints.npz'
+        np.savez_compressed(output / filename,
+            parts=np.asarray(parts),
+            forward_mag=np.stack([forward_sum[p]/len(populations) for p in parts]).astype(np.float32),
+            hit_count=np.stack([count_sum[p] for p in parts]).astype(np.float32),
+            wavelengths_nm=np.asarray(wavelengths,np.float32)*1000,
+            rgb_weights=uv_rgb_weights,
+            populations=np.int64(len(populations)),
+            measure=np.asarray('native T3 forward amplitude magnitude; not irradiance'))
+        status={**status,'uv_footprints':dict(file=filename,parts=parts,resolution=256,
+            populations=len(populations),measure='native T3 forward amplitude magnitude')}
+        _atomic_json(output / 'status.json',status)
+    if slice_pages:
+        slices=[]
+        for slice_id,pages in sorted(slice_pages.items()):
+            parts=sorted(pages)
+            filename=f'uv-footprints-slice-{slice_id:03d}.npz'
+            np.savez_compressed(output / filename,
+                parts=np.asarray(parts),
+                forward_mag=np.stack([pages[p]['forward_mag'] for p in parts]).astype(np.float32),
+                hit_count=np.stack([pages[p]['count'] for p in parts]).astype(np.float32),
+                wavelengths_nm=np.asarray(wavelengths,np.float32)*1000,
+                rgb_weights=uv_rgb_weights,
+                exposure_slice=np.int64(slice_id),
+                measure=np.asarray('native T3 forward amplitude magnitude; not irradiance'))
+            slices.append(dict(file=filename,parts=parts,resolution=256,exposure_slice=slice_id))
+        status={**status,'uv_footprint_slices':slices}
+        _atomic_json(output / 'status.json',status)
+    return status
+
+
 # A fixed, repeatedly-overwritten filename let a browser (or this process's
 # own in-page Image cache) treat two different retouches as "the same URL"
 # and skip redrawing -- confirmed: Apply/slider changes landed correctly on
@@ -784,6 +828,9 @@ def run(payload: Path, config_path: Path, output: Path, *,
         raise ValueError("orbit_frames must be 1, 8, 16, or 32")
     total_frames = len(camera_poses) if camera_poses is not None else orbit_frames
     transport = str(config.get("transport", "fixed:1"))
+    camera_estimator = config.get("camera_estimator", "gpu-caustic")
+    if camera_estimator not in ("gpu-caustic", "native-t5"):
+        raise ValueError("camera_estimator must be gpu-caustic or native-t5")
     from camera_designer.studio_forward_field import ForwardFieldPublisher, validate_receive_light_field
     receive_light_field = validate_receive_light_field(config)
     response_requested=config.get("light_field_information")=="evaluated-responses-v1"
@@ -965,7 +1012,9 @@ def run(payload: Path, config_path: Path, output: Path, *,
             raise ValueError('caustic photons need one ordinary fixed:3 native-emitter Studio photograph')
         geometry_stats['caustic_photons']=dict(caustic_options,module=CAUSTIC_VERSION)
         geometry_stats['emissive_sampling']=dict(geometry_stats['emissive_sampling'],
-            camera_estimator='area NEE (L D), caustic photons (L S+ D), camera paths (E S* L and indirect)',voxel_field_in_image=False)
+            camera_estimator=('native T5 exact-context camera/light paths' if camera_estimator == 'native-t5' else
+                              'area NEE (L D), caustic photons (L S+ D), camera paths (E S* L and indirect)'),
+            voxel_field_in_image=False)
     # Vector back (camera_software.sensor_back.VectorBack): every caustic photon arrival on its
     # sensor plane, one independent population per photon pass.
     vector_back=None
@@ -1018,6 +1067,117 @@ def run(payload: Path, config_path: Path, output: Path, *,
         from camera_designer.studio_directional_field import subject_field_region
         recording_region=subject_field_region(vertices,config)
         if config.get('light_field_subject_region') not in (None,recording_region):raise ValueError('subject ROI receipt differs from actual geometry')
+    if camera_estimator == 'native-t5':
+        if (transport != 'fixed:3' or tiles or cooperative or receive_light_field
+                or response_requested or total_frames != 1 or lane_cameras is not None
+                or config.get('live') or bounce_mode != 'manual'
+                or dynamic_scene_receiver is not None or max_epochs is not None):
+            raise ValueError('native T5 photo requires one untiled fixed:3 manual Studio camera')
+        from camera_designer.studio_t5_scene import render_native_t5_sensor
+        from camera_designer.studio_native_emitters import timed_light_buffers
+        from camera_designer.studio_caustic_photons import trace_native_lens_photons
+        native_camera = initial_config['camera']
+        native_resolution = native_camera.get('resolution', 256)
+        if type(native_resolution) is not int:
+            raise ValueError('native T5 camera resolution must be an integer')
+        image = np.zeros((native_resolution, native_resolution, 3), np.float64)
+        native_receipts = []
+        native_photon_slices = []
+        ray_jobs = sensor_sites = 0
+        job_start = time.monotonic()
+        intervals = timed_frames if timed_frames is not None else [
+            {'t0': 0., 't1': seconds, 'sensor_integrating': True}]
+        status = preparation_status
+        for slice_id, interval in enumerate(intervals):
+            dt = float(interval['t1']) - float(interval['t0'])
+            if not np.isfinite(dt) or dt <= 0:
+                raise ValueError('native T5 shutter slice needs positive duration')
+            if timed_frames is not None:
+                fixture = {**initial_config['fixtures'], 'pbr': interval['pbr'],
+                           'emitter_profiles': interval['emitter_profiles']}
+                if 'vertices' in interval:
+                    fixture.update(vertices=interval['vertices'],
+                                   material_ids=interval['material_ids'])
+                current_scene, current_spheres, _, _ = prepare_photo_geometry(
+                    {**initial_config, 'fixtures': fixture},
+                    vertices, material_ids, pbr, prepare_sources=False)
+                adjusted_shade, adjusted_mat, roots = timed_light_buffers(
+                    scene, current_scene)
+                current_scene = (current_scene[0], adjusted_shade, adjusted_mat,
+                                 *current_scene[3:7], roots)
+            else:
+                current_scene, current_spheres, roots = scene, sphere_regions, scene[7]
+            active = np.asarray(roots, np.float32)
+            active = active[active[:, 10] > 0]
+            integrating = bool(interval['sensor_integrating'])
+            if timed_barrier is not None:
+                timed_barrier.record_emission_work_dispatched(
+                    slice_id, len(active) if integrating else 0)
+            if integrating:
+                seed = (int(config.get('emitter_sampling', {}).get('seed', 42))
+                        + slice_id) % 2147483648
+                slice_image, receipt = render_native_t5_sensor(
+                    current_scene, wavelengths, current_spheres, active,
+                    placed_lenses=placed_lenses, placed_prisms=placed_prisms,
+                    aperture_graph=aperture_graph, camera=native_camera,
+                    sensor_resolution=native_resolution, film_response=film_response,
+                    max_bounces=max_bounces, exposure_weight=dt, seed=seed)
+                image += slice_image.astype(np.float64)
+                if not np.isfinite(image).all():
+                    raise RuntimeError('native T5 shutter integration became nonfinite')
+                receipt = {**receipt, 'exposure_slice': slice_id,
+                           'interval_seconds': dt}
+                native_receipts.append(receipt)
+                ray_jobs += receipt['emitter_roots']
+                sensor_sites += receipt['sensor_roots']
+                if native_optics and len(active):
+                    diagnostics, pages = {}, {}
+                    rows = trace_native_lens_photons(
+                        current_scene, wavelengths, current_spheres,
+                        placed_lenses, active, max_bounces=max_bounces, seed=seed,
+                        aperture_graph=aperture_graph, placed_prisms=placed_prisms,
+                        diagnostics_out=diagnostics, uv_surfaces=native_uv_surfaces,
+                        uv_pages_out=pages if native_uv_surfaces else None)
+                    native_photon_slices.append({
+                        'exposure_slice': slice_id, 'rays': len(active),
+                        'photons': len(rows), **diagnostics})
+                    if timed_frames is not None:
+                        if pages:
+                            uv_slice_pages[slice_id] = pages
+                    else:
+                        record_uv_pages(pages, slice_id)
+                if timed_barrier is not None:
+                    timed_barrier.record_sensor_probe_work_dispatched(
+                        slice_id, receipt['sensor_roots'])
+            if timed_barrier is not None:
+                timed_barrier.confirm_transport_products_materialized(slice_id)
+                timed_barrier.confirm_reception_closed(slice_id)
+                if integrating:
+                    timed_barrier.confirm_detector_integration_committed(slice_id)
+            now = time.monotonic()
+            done = slice_id + 1 == len(intervals)
+            status = _snapshot(
+                None, output, digest, slice_id + 1, now-job_start,
+                job_start-preparation_start, ray_jobs, sensor_sites,
+                finished=done, transport='fixed:3', gamma=gamma,
+                film_response=film_response, display_params=display_params,
+                frame_elapsed=now-job_start, native_sensor_image=image,
+                native_camera=native_camera, native_geometry_stats=geometry_stats,
+                native_white_lines=white_lines)
+            status['camera_estimator'] = 'native-t5'
+            status['native_t5_slices'] = list(native_receipts)
+            if timed_frames is not None:
+                status['exposure_state_frames'] = slice_id + 1
+                status['exposure_integrated_seconds'] = float(interval['t1'])
+            if native_photon_slices:
+                status['caustic_photon_slices'] = list(native_photon_slices)
+                status['caustic_photons'] = native_photon_slices[-1]
+            _atomic_json(output / 'status.json', status)
+        status = _publish_native_uv_pages(
+            output, status, wavelengths, forward_sum=uv_forward_sum,
+            count_sum=uv_count_sum, populations=uv_population_seen,
+            slice_pages=uv_slice_pages)
+        return status
     renderer._ensure_worker_gl_context()
     margin = np.asarray([.02, .02, .04], np.float32)
     bounds = (bounds[0] - margin, bounds[1] + margin)
@@ -1746,39 +1906,10 @@ def run(payload: Path, config_path: Path, output: Path, *,
             events=np.concatenate([vector_events[k] for k in sorted(vector_events)]) if vector_events else np.zeros((0,len(VectorBack.EVENT_FIELDS)))
             np.savez(output / "vector_events.npz", events=events, fields=np.array(VectorBack.EVENT_FIELDS),
                      sensor=np.array(json.dumps(vector_back.mapping())), populations=np.int64(len(vector_events)))
-        if uv_forward_sum or uv_slice_pages:
-            from thick_lens_focus_lab import _wavelength_to_rgb_weights
-            uv_rgb_weights=_wavelength_to_rgb_weights(np.asarray(wavelengths)*1000).astype(np.float32)
-        if uv_forward_sum:
-            parts=sorted(uv_forward_sum)
-            filename='uv-footprints.npz'
-            np.savez_compressed(output / filename,
-                parts=np.asarray(parts),
-                forward_mag=np.stack([uv_forward_sum[p]/len(uv_population_seen) for p in parts]).astype(np.float32),
-                hit_count=np.stack([uv_count_sum[p] for p in parts]).astype(np.float32),
-                wavelengths_nm=np.asarray(wavelengths,np.float32)*1000,
-                rgb_weights=uv_rgb_weights,
-                populations=np.int64(len(uv_population_seen)),
-                measure=np.asarray('native T3 forward amplitude magnitude; not irradiance'))
-            status={**status,'uv_footprints':dict(file=filename,parts=parts,resolution=256,
-                populations=len(uv_population_seen),measure='native T3 forward amplitude magnitude')}
-            _atomic_json(output / 'status.json',status)
-        if uv_slice_pages:
-            slices=[]
-            for slice_id,pages in sorted(uv_slice_pages.items()):
-                parts=sorted(pages)
-                filename=f'uv-footprints-slice-{slice_id:03d}.npz'
-                np.savez_compressed(output / filename,
-                    parts=np.asarray(parts),
-                    forward_mag=np.stack([pages[p]['forward_mag'] for p in parts]).astype(np.float32),
-                    hit_count=np.stack([pages[p]['count'] for p in parts]).astype(np.float32),
-                    wavelengths_nm=np.asarray(wavelengths,np.float32)*1000,
-                    rgb_weights=uv_rgb_weights,
-                    exposure_slice=np.int64(slice_id),
-                    measure=np.asarray('native T3 forward amplitude magnitude; not irradiance'))
-                slices.append(dict(file=filename,parts=parts,resolution=256,exposure_slice=slice_id))
-            status={**status,'uv_footprint_slices':slices}
-            _atomic_json(output / 'status.json',status)
+        status = _publish_native_uv_pages(
+            output, status, wavelengths, forward_sum=uv_forward_sum,
+            count_sum=uv_count_sum, populations=uv_population_seen,
+            slice_pages=uv_slice_pages)
         if tiles:
             status = {**status, "state": "assembling", "tiled": tiles}
             _atomic_json(output / "status.json", status)

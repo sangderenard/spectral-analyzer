@@ -343,7 +343,10 @@ def install_timed_light_frame(field, sensor, baseline_scene, current_scene, *,
     base_geom,_,_,base_triangles=baseline_scene[:4]
     adjusted_shade,adjusted_mat,roots=timed_light_buffers(baseline_scene,current_scene)
     if len(roots)!=field['n_sources'] or len(roots)!=sensor._nee_source_count:
-        raise ValueError('timed light frame changed the prepared source population')
+        raise ValueError(
+            f'timed light frame changed the prepared source population: '
+            f'{len(roots)} roots, {field["n_sources"]} field sources, '
+            f'{sensor._nee_source_count} sensor sources')
     installed=installed_scene if installed_scene is not None else baseline_scene
     geometry_changed=(not np.array_equal(current_scene[0][:,:15],installed[0][:,:15]) or
                       not np.array_equal(current_scene[3],installed[3]))

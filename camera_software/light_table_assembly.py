@@ -390,16 +390,6 @@ def _resolve_component_pose(element: MountedOpticalElement) -> OpticalComponent:
         )
 
     if isinstance(component, CompoundLensComponent):
-        if not np.allclose(axis, (1.0, 0.0, 0.0), atol=1.0e-12):
-            raise NotImplementedError(
-                "exact CompoundLens mounting currently supports +X rail "
-                "alignment only"
-            )
-        if not np.allclose(center[1:], (0.0, 0.0), atol=1.0e-12):
-            raise NotImplementedError(
-                "exact CompoundLens mounting currently supports the main "
-                "rail centerline only"
-            )
         lens = copy.deepcopy(component.lens)
         if element.datum is MountDatum.FRONT_FACE:
             datum_x = float(lens.side("front").x_pos)
@@ -420,16 +410,34 @@ def _resolve_component_pose(element: MountedOpticalElement) -> OpticalComponent:
             )
         else:
             raise ValueError("unsupported compound-lens mounting datum")
-        lens.translate_elements(
-            tuple(range(len(lens.elements))),
-            float(center[0])-datum_x,
-        )
-        if lens.hood is not None:
+        if np.allclose(axis, (1., 0., 0.), atol=1.0e-12) and np.allclose(
+            center[1:], (0., 0.), atol=1.0e-12
+        ):
+            # Preserve the original rail prescription and payload for existing
+            # +X assemblies. Other placements use the native rigid frame.
             delta = float(center[0])-datum_x
-            for name in ("x_tip", "x_rim"):
-                if hasattr(lens.hood, name):
-                    setattr(lens.hood, name, float(getattr(lens.hood, name))+delta)
-        return replace(component, lens=lens)
+            lens.translate_elements(tuple(range(len(lens.elements))), delta)
+            if lens.hood is not None:
+                for name in ("x_tip", "x_rim"):
+                    if hasattr(lens.hood, name):
+                        setattr(lens.hood, name, float(getattr(lens.hood, name))+delta)
+            return replace(component, lens=lens, origin_m=None, axes_world=None)
+        up = np.array((0., 1., 0.), np.float64)
+        transverse = up - np.dot(up, axis) * axis
+        if np.linalg.norm(transverse) <= 1.0e-12:
+            up = np.array((0., 0., 1.), np.float64)
+            transverse = up - np.dot(up, axis) * axis
+        transverse /= np.linalg.norm(transverse)
+        normal = np.cross(axis, transverse)
+        origin = center - datum_x * axis
+        return replace(
+            component, lens=lens,
+            origin_m=tuple(float(value) for value in origin),
+            axes_world=tuple(
+                tuple(float(value) for value in row)
+                for row in (axis, transverse, normal)
+            ),
+        )
 
     raise TypeError(
         f"component type {type(component).__name__} has no mechanical pose "

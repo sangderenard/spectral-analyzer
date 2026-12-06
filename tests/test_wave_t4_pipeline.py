@@ -54,6 +54,171 @@ def _add_arena(tracer):
     )
 
 
+def test_t1_free_space_phase_has_the_native_opl_sign():
+    # T2 and T4 advance complex amplitude by +k*OPL. A quarter-wave
+    # geometric T1 segment must arrive with positive imaginary amplitude.
+    wavelength = 0.01
+    tracer = _tracer(np.array([wavelength]))
+    tracer.ensure_pipeline(max_children=1, min_amplitude=1e-12)
+    tracer.submit_rays(
+        np.array([[0.25, 0.25, -wavelength / 4]]),
+        np.array([[0.0, 0.0, 1.0]]),
+        np.array([[1.0 + 0.0j]]),
+        max_bounces=1, min_amplitude=1e-12,
+    )
+    _wait(tracer)
+    records = tracer.drain_records(16)
+    strikes = np.flatnonzero(np.asarray(records["kind"]) == 0)
+    assert len(strikes) == 1
+    index = int(strikes[0])
+    assert float(records["path_len"][index]) == pytest.approx(
+        wavelength / 4, abs=1e-8)
+    assert float(records["amp_re"][index, 0]) == pytest.approx(0.0, abs=1e-6)
+    assert float(records["amp_im"][index, 0]) > 0.9
+
+
+@pytest.mark.parametrize("axes", [
+    np.eye(3),
+    np.array([[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]]),
+    np.array([[2**-.5, 0., 2**-.5], [0., 1., 0.],
+              [-2**-.5, 0., 2**-.5]]),
+])
+def test_exact_t2_conic_in_rotated_frame_matches_local_oracle(axes):
+    from camera_designer.compound_optics import (
+        CompoundLens, ConicSurface, FlatSurface, TerminationReason,
+    )
+    from ray_tracer_bridge import per_tri_spectral_to_mat_buf
+
+    wavelength = 0.01
+    frequency = np.array([299_792_458.0 / wavelength], np.float64)
+    origin = np.array([.1, .2, .3])
+    lens = CompoundLens().add(ConicSurface(.001, .04, 1., 1.5, .01))
+    lens.add(FlatSurface(.004, 1.5, 1., .01))
+    payload = lens.build_native_payload(origin_m=origin, axes_world=axes)
+    oracle = lens.trace([.001, .001, 0.], [1., 0., 0.])
+    assert oracle.reason is TerminationReason.PASSED
+    proxy_local = np.array([
+        [.001, -.05, -.05], [.001, .05, -.05], [.001, 0., .05],
+    ])
+    triangles = np.stack([
+        (origin + proxy_local @ axes).reshape(9),
+        (origin + (proxy_local + [.005, 0., 0.]) @ axes).reshape(9),
+    ])
+    zero = np.zeros((2, 1), np.float64)
+    ids, materials, count = per_tri_spectral_to_mat_buf(zero, zero, zero, frequency)
+    tracer = kernels.RayTracer(
+        2, triangles, np.repeat(axes[0].reshape(1, 3), 2, axis=0),
+        ids, materials,
+        count, frequency, 299_792_458., np.zeros(1, np.float64),
+    )
+    try:
+        tracer.register_tri_group(
+            0, kernels.TRI_GROUP_SAMPLE_AREA, np.array([0], np.int32),
+            parametric_surface={
+                "kind": kernels.TRI_PARAM_SURFACE_PARAMETRIC_LENS,
+                "payload_f32": payload,
+            },
+        )
+        tracer.add_scale_context(
+            origin + np.array([.0025, 0., 0.]) @ axes,
+            .003, 0, 1e-6, 1000, 1., 0.,
+            kernels.SCALE_CONTEXT_KIND_PARAMETRIC_LENS, payload,
+        )
+        tracer.ensure_pipeline(max_children=1, min_amplitude=1e-12)
+        tracer.submit_rays(
+            (origin + np.array([-.01, .001, 0.]) @ axes).reshape(1, 3),
+            axes[0].reshape(1, 3),
+            np.ones((1, 1), np.complex128), max_bounces=2,
+            min_amplitude=1e-12,
+        )
+        _wait(tracer)
+        records = tracer.drain_records(16)
+        screen_hits = np.flatnonzero(
+            (np.asarray(records["kind"]) == 0)
+            & (np.asarray(records["hit_tri"]) == 1))
+        assert len(screen_hits) == 1
+        index = int(screen_hits[0])
+        screen_t = (.006 - oracle.origin[0]) / oracle.direction[0]
+        expected_pos = origin + (oracle.origin + screen_t*oracle.direction) @ axes
+        expected_dir = oracle.direction @ axes
+        np.testing.assert_allclose(records["pos"][index], expected_pos, atol=3e-6)
+        np.testing.assert_allclose(records["dir"][index], expected_dir, atol=3e-5)
+        expected_opl = .011 + oracle.opl + screen_t
+        assert float(records["path_len"][index]) == pytest.approx(
+            expected_opl, abs=3e-6)
+        amplitude = complex(records["amp_re"][index, 0],
+                            records["amp_im"][index, 0])
+        expected_phase = np.exp(2j * np.pi * expected_opl / wavelength)
+        assert amplitude / abs(amplitude) == pytest.approx(
+            expected_phase, abs=3e-3)
+    finally:
+        tracer.stop_pipeline()
+
+
+def test_plus_z_framed_exact_lens_yields_to_interior_t4_stop():
+    from camera_designer.compound_optics import (
+        ApertureStop, CompoundLens, ConicSurface, FlatSurface,
+    )
+    from ray_tracer_bridge import per_tri_spectral_to_mat_buf
+
+    axes = np.array([[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]])
+    origin = np.array([.1, .2, .3])
+    frequency = np.array([299_792_458. / 550e-9])
+    lens = CompoundLens().add(ConicSurface(.001, .04, 1., 1.5, .01))
+    lens.add(ApertureStop(.002, .00005, 1.5))
+    lens.add(FlatSurface(.004, 1.5, 1., .01))
+    payload = lens.build_native_payload(origin_m=origin, axes_world=axes)
+    proxy_local = np.array([
+        [.001, -.05, -.05], [.001, .05, -.05], [.001, 0., .05],
+    ])
+    triangles = np.stack([
+        (origin + proxy_local @ axes).reshape(9),
+        (origin + (proxy_local + [.005, 0., 0.]) @ axes).reshape(9),
+    ])
+    zero = np.zeros((2, 1), np.float64)
+    ids, materials, count = per_tri_spectral_to_mat_buf(zero, zero, zero, frequency)
+    tracer = kernels.RayTracer(
+        2, triangles, np.repeat(axes[0].reshape(1, 3), 2, axis=0),
+        ids, materials, count, frequency, 299_792_458.,
+        np.zeros(1, np.float64),
+    )
+    try:
+        tracer.register_tri_group(
+            0, kernels.TRI_GROUP_SAMPLE_AREA, np.array([0], np.int32),
+            parametric_surface={
+                "kind": kernels.TRI_PARAM_SURFACE_PARAMETRIC_LENS,
+                "payload_f32": payload,
+            },
+        )
+        tracer.add_scale_context(
+            origin + np.array([.0025, 0., 0.]) @ axes,
+            .003, 0, 1e-6, 1000, 1., 0.,
+            kernels.SCALE_CONTEXT_KIND_PARAMETRIC_LENS, payload,
+        )
+        arena_pos = origin + np.array([.002, 0., 0.]) @ axes
+        tracer.add_scale_context(
+            arena_pos, .00006, 1, 1e-6, 4, 1.5, 0., 1, None,
+        )
+        tracer.ensure_pipeline(max_children=1, min_amplitude=1e-12)
+        source = origin + np.array([-.01, 0., 0.]) @ axes
+        tracer.submit_rays(
+            source.reshape(1, 3), axes[0].reshape(1, 3),
+            np.ones((1, 1), np.complex128), max_bounces=4,
+            min_amplitude=1e-12,
+        )
+        _wait(tracer, timeout_s=30.)
+        arena = tracer.wave_arena_stats()[0]
+        assert arena["generation"] > 0
+        assert sum(arena["field_active"]) > 0
+        records = tracer.drain_records(32)
+        screen_hits = np.flatnonzero(
+            (np.asarray(records["kind"]) == 0)
+            & (np.asarray(records["hit_tri"]) == 1))
+        assert len(screen_hits) == 1
+    finally:
+        tracer.stop_pipeline()
+
+
 def test_wave_context_rejects_unsupported_exact_lane_count():
     tracer = _tracer(np.array([450e-9, 550e-9]))
     _add_arena(tracer)

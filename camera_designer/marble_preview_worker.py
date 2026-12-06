@@ -140,7 +140,8 @@ def _require_disjoint_lane_roots(scenes):
 
 
 def _dispatch_timed_sensor_lanes(lanes, interval, slice_id, *, prepare_scene,
-                                 renderer, barrier, sweeps, finish, geometry_revision=0):
+                                 renderer, barrier, sweeps, finish, geometry_revision=0,
+                                 native_photon_pass=None):
     """Pack one captured slice into every independent field and sensor owner."""
     from camera_designer.studio_native_emitters import install_timed_light_frame
     admitted = []
@@ -186,11 +187,16 @@ def _dispatch_timed_sensor_lanes(lanes, interval, slice_id, *, prepare_scene,
         seed = lane['state']['_pump_seed']
         renderer._clear_prebuilt(lane['state'])
         lane['state']['_pump_seed'] = seed
-        admitted.append((lane, len(roots) if interval['sensor_integrating'] else 0))
-    ray_count = sum(count for _, count in admitted)
+        count = (int(np.count_nonzero(np.asarray(roots)[:, 10] > 0))
+                 if native_photon_pass is not None else len(roots))
+        admitted.append((lane, current_scene, current_spheres, roots,
+                         count if interval['sensor_integrating'] else 0))
+    ray_count = sum(count for _, _, _, _, count in admitted)
     barrier.record_emission_work_dispatched(slice_id, ray_count)
-    for lane, count in admitted:
-        if count:
+    for lane, current_scene, current_spheres, roots, count in admitted:
+        if native_photon_pass is not None and interval['sensor_integrating']:
+            native_photon_pass(lane, current_scene, current_spheres, roots, slice_id)
+        elif count:
             renderer._gpu_pump_prebuilt(lane['state'], n_rays=count)
     finish()
     barrier.confirm_transport_products_materialized(slice_id)
@@ -866,16 +872,71 @@ def run(payload: Path, config_path: Path, output: Path, *,
             config.get('camera_trigger_graph'),config.get('camera_trigger_timing'),config.get('camera_trigger_generators'))
     material_lineage = [] if receive_light_field else None
     response_lineage={} if response_requested else None
-    scene, sphere_regions, geometry_stats, checker_pos = prepare_photo_geometry(initial_config, vertices, material_ids, pbr, **({"material_lineage_out": material_lineage} if material_lineage is not None else {}), **({"response_lineage_out":response_lineage} if response_requested else {}))
+    fixture_index_map = [] if (config.get('fixtures') or {}).get('uv_surfaces') else None
+    scene, sphere_regions, geometry_stats, checker_pos = prepare_photo_geometry(initial_config, vertices, material_ids, pbr, **({"material_lineage_out": material_lineage} if material_lineage is not None else {}), **({"response_lineage_out":response_lineage} if response_requested else {}), fixture_index_map_out=fixture_index_map)
     geom, shade, mat_buf, triangles, contexts, _, bounds, sources = scene
+    optical_elements = (config.get('fixtures') or {}).get('optical_elements') or ()
+    uv_surfaces = (config.get('fixtures') or {}).get('uv_surfaces') or ()
+    if uv_surfaces:
+        fixture = config['fixtures']
+        offset = geometry_stats['fixture_triangle_offset']
+        fixture_triangles = np.asarray(fixture['vertices'],np.float32).reshape(-1,3,3)
+        retained = np.asarray(fixture_index_map, np.int64)
+        original_to_native = np.full(len(fixture_triangles), -1, np.int64)
+        original_to_native[retained] = offset + np.arange(len(retained), dtype=np.int64)
+        native_uv_surfaces = []
+        for surface in uv_surfaces:
+            indices = np.asarray(surface['triangle_indices'],np.int64)
+            if (indices.ndim != 1 or not len(indices) or np.any(indices < 0)
+                    or np.any(indices >= len(fixture_triangles))
+                    or np.any(original_to_native[indices] < 0)
+                    or not np.allclose(scene[3][original_to_native[indices]],fixture_triangles[indices],
+                                       rtol=0,atol=1e-7)):
+                raise ValueError('Studio UV page no longer indexes its actual fixture triangles')
+            native_uv_surfaces.append({**surface,'triangle_indices':original_to_native[indices].tolist()})
+    else:
+        native_uv_surfaces = ()
+    placed_lenses = ()
+    placed_prisms = ()
+    placed_apertures = ()
+    placed_sensor = None
+    aperture_graph = None
+    if optical_elements:
+        from camera_designer.studio_optical_elements import (
+            placed_plano_convex_lenses, placed_equilateral_prisms,
+            placed_circular_apertures, placed_vector_back,
+            compile_aperture_rim_graph)
+        placed_lenses = placed_plano_convex_lenses(optical_elements, wavelengths)
+        placed_prisms = placed_equilateral_prisms(optical_elements, wavelengths)
+        if any(item['kind'] in ('apertures', 'sensor') for item in optical_elements):
+            from engine_toy.studio_parts import studio_part_catalog
+            catalogue = {part['key']: part for part in studio_part_catalog()['parts']}
+            if any(item['kind'] == 'apertures' for item in optical_elements):
+                placed_apertures = placed_circular_apertures(optical_elements, catalogue)
+                aperture_graph = compile_aperture_rim_graph(
+                    placed_apertures, lane_count=len(wavelengths),
+                    patch_radius_m=60e-6, longitudinal_steps=8)
+            placed_sensor = placed_vector_back(optical_elements, catalogue)
+        geometry_stats['placed_optics'] = {
+            'lenses': len(placed_lenses), 'prisms': len(placed_prisms),
+            'apertures': len(placed_apertures),
+            'wave_patches': len(aperture_graph.t4_descriptors) if aperture_graph else 0}
     white_lines = scene_white_lines(config.get('fixtures')) if transport in ('fixed:3', 'fixed:4') else None  # authored gains, not the timed-exposure probe gains
     if surface_transport is not None:geometry_stats['surface_transport']=surface_transport
     # Caustic photons replace the frozen forward-voxel read (studio_caustic_photons).
     from camera_designer.studio_caustic_photons import settings as caustic_settings, VERSION as CAUSTIC_VERSION
+    native_optics = bool(placed_lenses or placed_prisms or placed_apertures)
     caustic_eligible=(surface_transport is not None and transport=='fixed:3'
         and bool(geometry_stats.get('emissive_sampling')) and not config.get('live') and not cooperative
-        and lane_cameras is None and timed_frames is None and not receive_light_field and not response_requested)
+        and lane_cameras is None and (timed_frames is None or native_optics)
+        and not receive_light_field and not response_requested)
     caustic_options=caustic_settings(config,default_on=caustic_eligible)
+    if native_optics and (not caustic_eligible or caustic_options is None):
+        raise ValueError('placed Studio optics require one fixed:3 caustic photon photograph')
+    if native_optics and caustic_options['spectrum'] != 'band-lines':
+        raise ValueError('placed native optics require roots at the fixed transport band centres')
+    native_transport_label = ('native T1/T2/T4' if (placed_lenses or placed_prisms) and placed_apertures else
+                              'native T1/T2' if placed_lenses or placed_prisms else 'native T1/T4')
     if caustic_options is not None:
         if not caustic_eligible:
             raise ValueError('caustic photons need one ordinary fixed:3 native-emitter Studio photograph')
@@ -885,13 +946,44 @@ def run(payload: Path, config_path: Path, output: Path, *,
     # Vector back (camera_software.sensor_back.VectorBack): every caustic photon arrival on its
     # sensor plane, one independent population per photon pass.
     vector_back=None
-    if config.get('vector_back') is not None:
+    if placed_sensor is not None:
+        if config.get('vector_back') is not None:
+            raise ValueError('a placed sensor card and an explicit vector back cannot share one photograph')
+        if caustic_options is None:
+            raise ValueError('a placed sensor card needs a caustic photon photograph')
+        _, vector_back = placed_sensor
+    elif config.get('vector_back') is not None:
         from camera_software.sensor_back import VectorBack
         if caustic_options is None or not tiles or tiles.get('target_samples_per_pixel') is None:
             raise ValueError('a vector back records the caustic photon arrivals of a sample-target Studio photograph')
         vector_back=VectorBack.from_mapping(config['vector_back'])
+    if vector_back is not None:
+        from camera_software.sensor_back import VectorBack
         geometry_stats['vector_back']=vector_back.mapping()
+        if placed_sensor is not None:
+            geometry_stats['vector_back_part']=placed_sensor[0]
     vector_events={}
+    # The native T3 UV pages are measurements of each independent root
+    # population. Keep their spectral amplitude magnitude and hit counts
+    # separate from the photon-map irradiance estimator.
+    uv_forward_sum={}
+    uv_count_sum={}
+    uv_population_seen=set()
+    uv_slice_pages={}
+    def record_uv_pages(pages, population):
+        if not pages or population in uv_population_seen:
+            return
+        uv_population_seen.add(population)
+        for part,page in pages.items():
+            forward=np.asarray(page['forward_mag'],np.float64)
+            count=np.asarray(page['count'],np.float64)
+            if forward.shape!=(len(wavelengths),256,256) or count.shape!=(256,256):
+                raise ValueError('native UV page dimensions differ from the fixed:3 Studio transport')
+            if part not in uv_forward_sum:
+                uv_forward_sum[part]=np.zeros_like(forward)
+                uv_count_sum[part]=np.zeros_like(count)
+            uv_forward_sum[part]+=forward
+            uv_count_sum[part]+=count
     preparation_status["geometry_stats"] = geometry_stats
     effective_config["geometry_stats"] = geometry_stats
     effective_config["camera_geometry_version"] = CAMERA_GEOMETRY_VERSION
@@ -999,16 +1091,57 @@ def run(payload: Path, config_path: Path, output: Path, *,
         if photon_map.options['spectrum']=='continuous':
             from camera_designer.studio_native_emitters import continuous_root_frequencies
             roots=continuous_root_frequencies(roots,scene,wavelengths,seed=photon_seed)
-        def pump(n):
-            renderer._clear_prebuilt(state)
-            state['_pump_seed']=(7919*index+101)&0x7FFFFFFF
-            renderer._gpu_pump_prebuilt(state,n_rays=n)
-        with photon_map.emit_from(state,roots) as n_roots:
-            photon_pass=photon_map.rebake(state,pump,n_sources=n_roots)
+        if native_optics:
+            from camera_designer.studio_caustic_photons import trace_native_lens_photons
+            native_diagnostics = {}
+            uv_pages = {}
+            rows = trace_native_lens_photons(
+                scene, wavelengths, sphere_regions, placed_lenses, roots,
+                max_bounces=max_bounces, seed=photon_seed,
+                aperture_graph=aperture_graph, placed_prisms=placed_prisms,
+                diagnostics_out=native_diagnostics, uv_surfaces=native_uv_surfaces,
+                uv_pages_out=uv_pages if native_uv_surfaces else None)
+            record_uv_pages(uv_pages,index)
+            photon_pass = photon_map.load_native_rows(rows, rays=len(roots))
+            photon_pass.update(transport=native_transport_label, **native_diagnostics)
+        else:
+            def pump(n):
+                renderer._clear_prebuilt(state)
+                state['_pump_seed']=(7919*index+101)&0x7FFFFFFF
+                renderer._gpu_pump_prebuilt(state,n_rays=n)
+            with photon_map.emit_from(state,roots) as n_roots:
+                photon_pass=photon_map.rebake(state,pump,n_sources=n_roots)
         # Tiles retrace the same populations (passes restart per tile): record each once.
         if vector_back is not None and index not in vector_events:
             vector_events[index]=vector_back.accept(photon_map.photons(),index)
         return photon_pass
+    timed_photon_history = []
+    def timed_native_photon_pass(lane, current_scene, current_spheres, roots, slice_id):
+        from camera_designer.studio_native_emitters import timed_light_buffers
+        from camera_designer.studio_caustic_photons import trace_native_lens_photons
+        adjusted_shade, adjusted_mat, _ = timed_light_buffers(lane['scene'], current_scene)
+        native_scene = (current_scene[0], adjusted_shade, adjusted_mat,
+                        *current_scene[3:7], roots)
+        active = np.asarray(roots)[np.asarray(roots)[:, 10] > 0]
+        diagnostics = {}
+        uv_pages = {}
+        if len(active):
+            rows = trace_native_lens_photons(
+                native_scene, wavelengths, current_spheres, placed_lenses, active,
+                max_bounces=max_bounces,
+                seed=(photon_root_settings['seed'] + slice_id + 0x40000000) % 2147483648,
+                aperture_graph=aperture_graph, placed_prisms=placed_prisms,
+                diagnostics_out=diagnostics, uv_surfaces=native_uv_surfaces,
+                uv_pages_out=uv_pages if native_uv_surfaces else None)
+        else:
+            rows = np.zeros((0, 12), np.float32)
+        if uv_pages:
+            uv_slice_pages[slice_id]=uv_pages
+        photon_map.passes = 0  # each captured light state owns its own photon radius
+        photon_map.load_native_rows(rows, rays=len(active))
+        photon_map.last.update(
+            transport=native_transport_label, exposure_slice=slice_id, **diagnostics)
+        timed_photon_history.append(dict(photon_map.last))
     if response_requested:
         state["response_lineage"]=response_lineage
         response_holder['state']=state
@@ -1086,11 +1219,18 @@ def run(payload: Path, config_path: Path, output: Path, *,
         next_key = camera_geometry_key(next_camera, checker_pos)
         if next_key == active_camera_key:
             return
-        next_config = {**config, "camera": next_camera}
+        next_config = {**(initial_config if timed_frames is not None else config),
+                       "camera": next_camera}
         next_lineage = [] if receive_light_field else None
         next_response_lineage={} if response_requested else None
         next_scene, next_spheres, next_stats, _ = prepare_photo_geometry(
             next_config, vertices, material_ids, pbr, **({"material_lineage_out": next_lineage} if next_lineage is not None else {}), **({"response_lineage_out":next_response_lineage} if response_requested else {}))
+        if optical_elements:
+            next_stats['placed_optics'] = geometry_stats['placed_optics']
+        if caustic_options is not None and next_stats.get('emissive_sampling'):
+            next_stats['caustic_photons'] = geometry_stats['caustic_photons']
+            next_stats['emissive_sampling']['camera_estimator'] = geometry_stats['emissive_sampling']['camera_estimator']
+            next_stats['emissive_sampling']['voxel_field_in_image'] = False
         next_geom, next_shade, next_mat, next_tris, next_ctx, _, next_bounds, _ = next_scene
         next_bounds = (next_bounds[0] - margin, next_bounds[1] + margin)
         next_nodes, next_ids = renderer._build_gpu_bvh(next_tris)
@@ -1372,7 +1512,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
                         lane_records, interval, interval_index,
                         prepare_scene=prepare_lane_scene, renderer=renderer,
                         barrier=timed_barrier, sweeps=sweeps, finish=glFinish,
-                        geometry_revision=geometry_revision)
+                        geometry_revision=geometry_revision,
+                        native_photon_pass=(timed_native_photon_pass if native_optics else None))
                     if any(lane.get('installed_geometry_revision')==geometry_revision and
                            lane.get('unsupported_geometry_revision')!=geometry_revision for lane in lane_records):
                         for lane in lane_records:
@@ -1421,6 +1562,9 @@ def run(payload: Path, config_path: Path, output: Path, *,
                                 hdr=status['frames'][-1]['hdr'] if done else None), *lane_statuses]
                             status['sensor_lanes'][0]['calibration_regions'] = status.get('calibration_regions')
                         status['exposure_state_frames'] = interval_index + 1
+                        if photon_map is not None:
+                            status['caustic_photons'] = dict(photon_map.last)
+                            status['caustic_photon_slices'] = list(timed_photon_history)
                         status['stale_geometry_slices'] = sum(lane.get('stale_geometry_slices',0) for lane in lane_records)
                         status['exposure_integrated_seconds'] = float(interval['t1'])
                         if config.get('calibration_regions'):
@@ -1513,7 +1657,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     status = {**preparation_status, "state": "exposing", "tiled": tiles,
                               "epoch": epoch, "elapsed_seconds": round(now-job_start,3),
                               "frame_elapsed_seconds": round(now-frame_start,3),
-                              "forward_ray_jobs": 8192, "sensor_sites": tiled_sensor_sites,
+                              "forward_ray_jobs": field_ray_jobs if photon_map is not None else 8192,
+                              "sensor_sites": tiled_sensor_sites,
                               "tile_completed_passes": accumulator._pass,
                               "tile_row": accumulator._row_off}
                     _atomic_json(output / "status.json", status)
@@ -1522,7 +1667,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 if done or (not tiles and now - last_snapshot >= snapshot_seconds):
                     status = _snapshot(accumulator, work_output, digest, epoch,
                                        now - job_start, preparation,
-                                       (8192 if tiles else epoch * 8192), (cooperative_pump.profile["committed_rays"] if cooperative_pump is not None else tiled_sensor_sites if tiles else frame_epochs * 4 * 16 * resolution),
+                                       (field_ray_jobs if photon_map is not None else
+                                        8192 if tiles else epoch * 8192), (cooperative_pump.profile["committed_rays"] if cooperative_pump is not None else tiled_sensor_sites if tiles else frame_epochs * 4 * 16 * resolution),
                                        finished=done, transport=transport,
                                        frame_index=frame_index, total_frames=total_frames,
                                        frame_elapsed=now - frame_start,
@@ -1577,6 +1723,39 @@ def run(payload: Path, config_path: Path, output: Path, *,
             events=np.concatenate([vector_events[k] for k in sorted(vector_events)]) if vector_events else np.zeros((0,len(VectorBack.EVENT_FIELDS)))
             np.savez(output / "vector_events.npz", events=events, fields=np.array(VectorBack.EVENT_FIELDS),
                      sensor=np.array(json.dumps(vector_back.mapping())), populations=np.int64(len(vector_events)))
+        if uv_forward_sum or uv_slice_pages:
+            from thick_lens_focus_lab import _wavelength_to_rgb_weights
+            uv_rgb_weights=_wavelength_to_rgb_weights(np.asarray(wavelengths)*1000).astype(np.float32)
+        if uv_forward_sum:
+            parts=sorted(uv_forward_sum)
+            filename='uv-footprints.npz'
+            np.savez_compressed(output / filename,
+                parts=np.asarray(parts),
+                forward_mag=np.stack([uv_forward_sum[p]/len(uv_population_seen) for p in parts]).astype(np.float32),
+                hit_count=np.stack([uv_count_sum[p] for p in parts]).astype(np.float32),
+                wavelengths_nm=np.asarray(wavelengths,np.float32)*1000,
+                rgb_weights=uv_rgb_weights,
+                populations=np.int64(len(uv_population_seen)),
+                measure=np.asarray('native T3 forward amplitude magnitude; not irradiance'))
+            status={**status,'uv_footprints':dict(file=filename,parts=parts,resolution=256,
+                populations=len(uv_population_seen),measure='native T3 forward amplitude magnitude')}
+            _atomic_json(output / 'status.json',status)
+        if uv_slice_pages:
+            slices=[]
+            for slice_id,pages in sorted(uv_slice_pages.items()):
+                parts=sorted(pages)
+                filename=f'uv-footprints-slice-{slice_id:03d}.npz'
+                np.savez_compressed(output / filename,
+                    parts=np.asarray(parts),
+                    forward_mag=np.stack([pages[p]['forward_mag'] for p in parts]).astype(np.float32),
+                    hit_count=np.stack([pages[p]['count'] for p in parts]).astype(np.float32),
+                    wavelengths_nm=np.asarray(wavelengths,np.float32)*1000,
+                    rgb_weights=uv_rgb_weights,
+                    exposure_slice=np.int64(slice_id),
+                    measure=np.asarray('native T3 forward amplitude magnitude; not irradiance'))
+                slices.append(dict(file=filename,parts=parts,resolution=256,exposure_slice=slice_id))
+            status={**status,'uv_footprint_slices':slices}
+            _atomic_json(output / 'status.json',status)
         if tiles:
             status = {**status, "state": "assembling", "tiled": tiles}
             _atomic_json(output / "status.json", status)

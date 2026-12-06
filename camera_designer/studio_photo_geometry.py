@@ -24,7 +24,8 @@ def camera_geometry_key(camera, target_default):
 
 
 def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_lineage_out=None,
-                           response_lineage_out=None, prepare_sources=True):
+                           response_lineage_out=None, prepare_sources=True,
+                           fixture_index_map_out=None):
     if response_lineage_out is not None and config.get('light_field_information') != 'evaluated-responses-v1':
         raise ValueError('response lineage copies require evaluated-responses-v1 opt-in')
     transport = config.get("transport", "fixed:1")
@@ -115,9 +116,10 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     # metre coordinates client-side, so scale/center here are the identity.
     if fixtures is not None:
         fx_verts = np.asarray(fixtures["vertices"], np.float32).reshape(-1, 3, 3)
+        fixture_triangle_offset = len(scene[0])
         from .studio_scene_engines import project_scene_engines, advanced_surface_triangles, ADVANCED_CONDUCTOR_RUNTIME_ENABLED
         fx_ids, fx_pbr, fx_boundary, fx_optics = project_scene_engines(fixtures)
-        scene = append_saved_studio_mesh_to_gpu_scene(
+        fixture_append = append_saved_studio_mesh_to_gpu_scene(
             scene, fx_verts, fx_ids, fx_pbr,
             scale_m=1.0, center_m=[0.0, 0.0, 0.0],
             material_authoring=fixtures.get("material_authoring"),
@@ -131,13 +133,22 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
             lineage_source=(fixtures["material_ids"], np.asarray(fixtures["pbr"],np.float32).reshape(-1,16)),
             response_lineage_out=response_lineage,
             response_source=(2, 'fixtures'),
+            return_index_map=fixture_index_map_out is not None,
         )
+        if fixture_index_map_out is not None:
+            scene, retained_fixture_indices = fixture_append
+            fixture_index_map_out.extend(retained_fixture_indices.tolist())
+        else:
+            scene = fixture_append
     input_count = len(scene[0])
     spheres = np.zeros((0, 8), np.float32)
     if regions is not None:
+        pre_sphere_count = len(scene[0])
         scene, spheres = pack_sphere_regions(scene, original_indices, object_offset, regions,
             scale_m=float(config.get("scale_m", .025)), center_m=config.get("object_center_m", [0,0,.18]),
             response_lineage_out=response_lineage)
+        if fixtures is not None:
+            fixture_triangle_offset -= pre_sphere_count - len(scene[0])
     if fixtures is not None and prepare_sources:
         from .studio_native_emitters import native_emissive_sources, sampling_settings
         sampling=sampling_settings(config)
@@ -148,6 +159,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         sphere_count=len(spheres), policy=policy, budget=budget)
     stats['optical_outside_policy']=optical_outside_policy
     if fixtures is not None:
+        stats['fixture_triangle_offset'] = fixture_triangle_offset
         from .studio_native_emitters import VERSION
         stats['emissive_sampling'] = {'version': VERSION, 'root_samples': len(scene[7]),
             'geometry': 'authored emissive triangles', 'independent_lights': False,

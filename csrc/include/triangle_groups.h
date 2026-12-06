@@ -109,6 +109,7 @@ extern "C" {
  * Physical parameters live exclusively in the payload; mesh geometry is
  * only used by T1 for intersection detection. */
 #define TRI_PARAM_SURFACE_PARAMETRIC_LENS   5
+#define TRI_PARAM_SURFACE_PARAMETRIC_PRISM  6  /* exact planar T2 prism from declared vertices */
 
 /* Camera operating modes for CameraSensorDesc.camera_mode.
  *

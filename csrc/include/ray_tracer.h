@@ -176,6 +176,8 @@ SK_API int ray_tracer_trace_callback(
 #define SCALE_CONTEXT_KIND_SPLINE_SURFACE      4
 #define SCALE_CONTEXT_KIND_NEURAL_SURFACE      5
 #define SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC   6
+#define SCALE_CONTEXT_KIND_PARAMETRIC_LENS     7  /* exact T2 conic in a context sphere */
+#define SCALE_CONTEXT_KIND_PARAMETRIC_PRISM    8  /* exact planar T2 prism in a context sphere */
 
 /**
  * Scale context descriptor.

@@ -176,6 +176,227 @@ def flux_scale(n_sources, n_rays):
     return math.pi * n_sources / n_rays
 
 
+def native_lens_photon_rows(records, geom, shade, root_frequencies_hz, transport_frequencies_hz,
+                            *, context_kind=None):
+    """Convert first post-optic native receiver strikes to Studio PhotonRec12.
+
+    Submit each Studio SourceRec12 root once with amplitude sqrt(root beta),
+    preserving its source index as src_id. Native complex power at a strike is
+    then |amp|²; the existing Studio photon pass applies pi for one trace per
+    cosine-sampled root. The native T1/T2 attenuation already lives in amp.
+    """
+    import _spectral_kernels as native
+    from mat_flags import MAT_FLAG_SPECTRAL_REFLECTOR
+
+    geom = np.asarray(geom, np.float32)
+    shade = np.asarray(shade, np.float32)
+    frequencies = np.asarray(root_frequencies_hz, np.float64).reshape(-1)
+    transport = np.asarray(transport_frequencies_hz, np.float64).reshape(-1)
+    if (geom.ndim != 2 or geom.shape[1] != 16 or shade.shape != geom.shape
+            or not len(frequencies) or not np.isfinite(frequencies).all()
+            or np.any(frequencies <= 0) or not len(transport)
+            or not np.isfinite(transport).all() or np.any(transport <= 0)):
+        raise ValueError('native lens photons need packed Studio geometry and source frequencies')
+    root_lane = np.argmin(np.abs(frequencies[:, None] - transport[None, :]), axis=1)
+    if not np.allclose(frequencies, transport[root_lane], rtol=2e-6, atol=0.):
+        raise ValueError('native lens root frequency differs from its refracting T2 lane')
+    required = ('kind', 'hit_tri', 'src_id', 'interaction_flags', 'amp_re',
+                'amp_im', 'pos', 'normal', 'dir')
+    if any(key not in records for key in required):
+        raise ValueError('native lens photon records are incomplete')
+    hits = np.asarray(records['hit_tri'], np.int64)
+    sources = np.asarray(records['src_id'], np.int64)
+    if np.any((sources < 0) | (sources >= len(frequencies))):
+        raise ValueError('native lens photon source identity is outside the population')
+    flags = np.asarray(records['interaction_flags'], np.uint32)
+    if context_kind is None:
+        context_kind = native.SCALE_CONTEXT_KIND_PARAMETRIC_LENS
+    kinds = (context_kind if isinstance(context_kind, (tuple, list))
+             else (context_kind,))
+    supported = (native.SCALE_CONTEXT_KIND_PARAMETRIC_LENS,
+                 native.SCALE_CONTEXT_KIND_PARAMETRIC_PRISM,
+                 native.SCALE_CONTEXT_KIND_WAVE_HELMHOLTZ)
+    if not kinds or any(kind not in supported for kind in kinds):
+        raise ValueError('native photon receiver needs a T2 or T4 path boundary')
+    context_bit = np.uint32(sum(1 << kind for kind in set(kinds)))
+    non_delta = np.uint32(native.RAY_INTERACTION_NON_DELTA)
+    eligible = ((np.asarray(records['kind']) == 0) & (hits >= 0)
+                & (hits < len(geom)) & ((flags & context_bit) != 0)
+                & ((flags & non_delta) == 0))
+    indices = np.flatnonzero(eligible)
+    if not len(indices):
+        return np.zeros((0, RECORD_FLOATS), np.float32)
+    tri = hits[indices]
+    tri_flags = np.ascontiguousarray(geom[tri, 15]).view(np.uint32)
+    receive = ((tri_flags & np.uint32(MAT_FLAG_SPECTRAL_REFLECTOR)) == 0
+               ) & (shade[tri, 7] > .001) & (shade[tri, 1] > 0.)
+    indices, tri = indices[receive], tri[receive]
+    if not len(indices):
+        return np.zeros((0, RECORD_FLOATS), np.float32)
+    amplitudes = (np.asarray(records['amp_re'])[indices]
+                  + 1j * np.asarray(records['amp_im'])[indices])
+    if (amplitudes.ndim != 2 or amplitudes.shape[1] != len(transport)
+            or not np.isfinite(amplitudes).all()):
+        raise ValueError('native lens photon amplitudes must match finite transport bands')
+    active = np.abs(amplitudes) > 1e-12
+    if (np.any(np.count_nonzero(active, axis=1) > 1)
+            or np.any(np.any(active, axis=1)
+                      & ~active[np.arange(len(indices)), root_lane[sources[indices]]])):
+        raise ValueError('one native photon root must carry its resolved spectral lane')
+    power = np.sum(np.abs(amplitudes) ** 2, axis=1) * math.pi
+    good = np.isfinite(power) & (power > 0.)
+    indices, tri, power = indices[good], tri[good], power[good]
+    rows = np.zeros((len(indices), RECORD_FLOATS), np.float32)
+    rows[:, :3] = np.asarray(records['pos'], np.float32)[indices]
+    rows[:, 3:6] = np.asarray(records['normal'], np.float32)[indices]
+    rows[:, 6:9] = -np.asarray(records['dir'], np.float32)[indices]
+    rows[:, 9] = frequencies[sources[indices]]
+    rows[:, 10] = power
+    material = np.ascontiguousarray(shade[tri, 14]).view(np.uint32)
+    rows[:, 11] = material.view(np.float32)
+    if not np.isfinite(rows[:, :11]).all():
+        raise ValueError('native lens photon rows must be finite')
+    return rows
+
+
+def trace_native_lens_photons(scene, wavelengths_um, spheres, placed_lenses, roots,
+                              *, max_bounces, seed, aperture_graph=None,
+                              placed_prisms=(), timeout_s=420., diagnostics_out=None,
+                              uv_surfaces=(), uv_pages_out=None):
+    """Trace one Studio source population through installed native T2/T4.
+
+    The caller owns root sampling and the progressive radius. Each SourceRec12
+    row is submitted once, with complex amplitude squared equal to its beta.
+    Drain while the pipeline runs so native record storage stays bounded.
+    """
+    import time
+    from .studio_t5_scene import create_native_t5_tracer
+    import _spectral_kernels as native
+
+    roots = np.asarray(roots, np.float32)
+    wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
+    if (roots.ndim != 2 or roots.shape[1] != 12 or not len(roots)
+            or not np.isfinite(roots).all() or np.any(roots[:, 10] < 0)
+            or (not placed_lenses and not placed_prisms and aperture_graph is None)
+            or not len(wavelengths)
+            or type(max_bounces) is not int or max_bounces < 1
+            or not np.isfinite(timeout_s) or timeout_s <= 0):
+        raise ValueError('invalid native lens photon population')
+    transport = 299792458. / (wavelengths * 1e-6)
+    frequency = roots[:, 8].astype(np.float64)
+    lane = np.argmin(np.abs(frequency[:, None] - transport[None, :]), axis=1)
+    if not np.allclose(frequency, transport[lane], rtol=2e-6, atol=0.):
+        raise ValueError('native lens root frequency differs from its refracting T2 lane')
+    amplitude = np.zeros((len(roots), len(wavelengths)), np.complex128)
+    amplitude[np.arange(len(roots)), lane] = np.sqrt(roots[:, 10].astype(np.float64))
+    tracer = create_native_t5_tracer(scene, wavelengths, spheres,
+                                     placed_lenses=placed_lenses, placed_prisms=placed_prisms)
+    try:
+        if aperture_graph is not None:
+            from camera_software.optical_transport_graph import install_optical_graph
+            wave_receipt = install_optical_graph(
+                tracer, aperture_graph,
+                exact_t2_registered=bool(placed_lenses or placed_prisms),
+                clear_existing_scale_contexts=False,
+            )
+        uv_groups = []
+        if uv_pages_out is not None and not isinstance(uv_pages_out, dict):
+            raise ValueError('native UV pages need a mutable result dictionary')
+        for surface in uv_surfaces:
+            if not isinstance(surface, dict) or set(surface) != {
+                    'part', 'catalogue', 'triangle_indices', 'uv_coords'}:
+                raise ValueError('invalid native UV surface')
+            indices = np.asarray(surface['triangle_indices'], np.int32)
+            coords = np.asarray(surface['uv_coords'], np.float32)
+            if (indices.ndim != 1 or not 1 <= len(indices) <= 4096
+                    or np.any(indices < 0) or np.any(indices >= len(scene[3]))
+                    or coords.shape != (len(indices) * 6,)
+                    or not np.isfinite(coords).all() or np.any(coords < 0)
+                    or np.any(coords > 1)):
+                raise ValueError('native UV surface differs from the Studio triangles')
+            gid = tracer.register_tri_group(
+                0, tri_indices=np.ascontiguousarray(indices),
+                uv_image={'res': 256, 'uv_coords': np.ascontiguousarray(
+                    coords.reshape(len(indices), 3, 2))})
+            uv_groups.append((surface['part'], gid))
+        tracer.ensure_pipeline(max_children=2, seed=int(seed),
+                               min_amplitude=1e-12,
+                               wave_cohort_lanes=len(wavelengths))
+        tracer.submit_rays(roots[:, :3].astype(np.float64),
+                           roots[:, 4:7].astype(np.float64), amplitude,
+                           src_ids=np.arange(len(roots), dtype=np.int32),
+                           max_bounces=max_bounces, min_amplitude=1e-12,
+                           max_children=2, seed=int(seed))
+        deadline = time.monotonic() + timeout_s
+        chunks = []
+        field_records = 0
+        screen_paths = {surface['part']: {name: np.zeros(len(wavelengths), np.int64)
+                         for name in ('hits', 'prism', 'lens', 'wave',
+                                      'prism_lens', 'prism_lens_wave')}
+                        for surface in uv_surfaces} if diagnostics_out is not None else {}
+        screen_triangles = {surface['part']: np.asarray(surface['triangle_indices'], np.int32)
+                            for surface in uv_surfaces} if screen_paths else {}
+        while True:
+            records = tracer.drain_records(65536)
+            if len(records['kind']):
+                field_records += int(np.count_nonzero(records['kind'] == 3))
+                if screen_paths:
+                    hit = np.asarray(records['hit_tri'], np.int32)
+                    source = np.asarray(records['src_id'], np.int32)
+                    flags = np.asarray(records['interaction_flags'], np.uint32)
+                    receiver = np.asarray(records['kind']) == 0
+                    prism = (flags & np.uint32(1 << native.SCALE_CONTEXT_KIND_PARAMETRIC_PRISM)) != 0
+                    lens = (flags & np.uint32(1 << native.SCALE_CONTEXT_KIND_PARAMETRIC_LENS)) != 0
+                    wave = (flags & np.uint32(1 << native.SCALE_CONTEXT_KIND_WAVE_HELMHOLTZ)) != 0
+                    for part, triangles in screen_triangles.items():
+                        at_screen = receiver & np.isin(hit, triangles)
+                        for name, path in (('hits', at_screen),
+                                           ('prism', at_screen & prism),
+                                           ('lens', at_screen & lens),
+                                           ('wave', at_screen & wave),
+                                           ('prism_lens', at_screen & prism & lens),
+                                           ('prism_lens_wave', at_screen & prism & lens & wave)):
+                            screen_paths[part][name] += np.bincount(
+                                lane[source[path]], minlength=len(wavelengths))
+                rows = native_lens_photon_rows(
+                    records, scene[0], scene[1], frequency, transport,
+                    context_kind=tuple(
+                        kind for present, kind in (
+                            (placed_lenses, native.SCALE_CONTEXT_KIND_PARAMETRIC_LENS),
+                            (placed_prisms, native.SCALE_CONTEXT_KIND_PARAMETRIC_PRISM),
+                            (aperture_graph if not (placed_lenses or placed_prisms) else None,
+                             native.SCALE_CONTEXT_KIND_WAVE_HELMHOLTZ))
+                        if present))
+                if len(rows):
+                    chunks.append(rows)
+            if not tracer.in_flight_count() and not len(records['kind']):
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError('native lens photon population exceeded its transport deadline')
+            if not len(records['kind']):
+                time.sleep(.001)
+        if uv_pages_out is not None:
+            for part, gid in uv_groups:
+                if part in uv_pages_out:
+                    raise ValueError('native UV screen part appears twice')
+                uv_pages_out[part] = tracer.get_group_uv_image(gid)
+        if diagnostics_out is not None:
+            arenas = tracer.wave_arena_stats() if aperture_graph is not None else ()
+            diagnostics_out.update(
+                field_records=field_records,
+                active_wave_arenas=sum(int(arena['generation'] > 0) for arena in arenas),
+                wave_state_bytes=sum(int(arena['state_float_count'])*4 for arena in arenas),
+            )
+            if screen_paths:
+                diagnostics_out['screen_paths'] = {
+                    part: {name: counts.tolist() for name, counts in paths.items()}
+                    for part, paths in screen_paths.items()}
+        return (np.concatenate(chunks) if chunks
+                else np.zeros((0, RECORD_FLOATS), np.float32))
+    finally:
+        tracer.stop_pipeline()
+
+
 class CausticPhotonMap:
     """GPU photon store, hash and per-pass radius for one forward field state."""
 
@@ -252,10 +473,49 @@ class CausticPhotonMap:
                              GL_RED_INTEGER, GL_UNSIGNED_INT, np.full(1, 0xFFFFFFFF, np.uint32))
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
 
+    def _build_hash(self):
+        from OpenGL.GL import (glUseProgram, glGetUniformLocation, glUniform1f,
+                               glBindBufferBase, glDispatchCompute, glMemoryBarrier,
+                               GL_SHADER_STORAGE_BUFFER, GL_SHADER_STORAGE_BARRIER_BIT)
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING, self.buffer)
+        glUseProgram(self.build_prog)
+        self._uniforms(self.build_prog)
+        glUniform1f(glGetUniformLocation(self.build_prog, b'uCausticRadius'), self.radius)
+        glDispatchCompute(max(1, (self.capacity + 127) // 128), 1, 1)
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT)
+        glUseProgram(0)
+
+    def load_native_rows(self, rows, *, rays):
+        """Publish native T2 receiver photons into the existing Studio hash."""
+        from OpenGL.GL import (glBindBuffer, glBufferSubData,
+                               GL_SHADER_STORAGE_BUFFER)
+        rows = np.ascontiguousarray(rows, np.float32)
+        if (rows.ndim != 2 or rows.shape[1] != RECORD_FLOATS
+                or not np.isfinite(rows[:, :11]).all() or len(rows) > self.capacity
+                or type(rays) is not int or rays < 0 or (rays == 0 and len(rows) > 0)):
+            raise ValueError('invalid native caustic photon population')
+        # One launched root may deposit at more than one diffuse hit after T2/T4
+        # interactions. Capacity bounds rows; rays counts independent launches.
+        self.radius = radius_schedule(self.r0, self.alpha, self.passes + 1)[-1]
+        self._clear()
+        offset = (HEADER_WORDS + self.hash_size + self.capacity) * 4
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, self.buffer)
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 8,
+                        np.asarray([len(rows), 0], np.uint32))
+        if len(rows):
+            glBufferSubData(GL_SHADER_STORAGE_BUFFER, offset, rows.nbytes, rows)
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
+        self._build_hash()
+        self.passes += 1
+        self.last = dict(version=VERSION, pass_index=self.passes, rays=rays,
+                         photons=len(rows), dropped=0, radius_m=self.radius,
+                         r0_m=self.r0, alpha=self.alpha)
+        return self.last
+
     def rebake(self, state, pump, *, n_sources):
         """Expire the map, trace one new photon population, rebuild the hash."""
         from OpenGL.GL import (glUseProgram, glGetUniformLocation, glUniform1i, glUniform1f,
-                               glBindBufferBase, glDispatchCompute, glMemoryBarrier,
+                               glBindBufferBase, glMemoryBarrier,
                                GL_SHADER_STORAGE_BUFFER, GL_SHADER_STORAGE_BARRIER_BIT,
                                glBindBuffer, glGetBufferSubData)
         rays = int(self.options['rays'])
@@ -277,13 +537,7 @@ class CausticPhotonMap:
             glUniform1i(glGetUniformLocation(prog, b'uCausticCapture'), 0)
             glUseProgram(0)
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT)
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING, self.buffer)
-        glUseProgram(self.build_prog)
-        self._uniforms(self.build_prog)
-        glUniform1f(glGetUniformLocation(self.build_prog, b'uCausticRadius'), self.radius)
-        glDispatchCompute(max(1, (self.capacity + 127) // 128), 1, 1)
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT)
-        glUseProgram(0)
+        self._build_hash()
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, self.buffer)
         header = np.frombuffer(glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 8), np.uint32)
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)

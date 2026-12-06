@@ -2200,6 +2200,7 @@ struct PyRayTracer
      *   normal       float32 (N,3)  surface normal (STRIKE)
      *   path_len     float32
      *   path_at_seg  float32
+     *   interaction_flags uint32 (completed CPU context transfers)
      *   hit_tri      int32
      *   mat_idx      int32
      *   arena_id     int32   (FIELD)
@@ -2233,6 +2234,7 @@ struct PyRayTracer
         py::array_t<float>    normal_arr   ({(py::ssize_t)N, (py::ssize_t)3});
         py::array_t<float>    path_len_arr(N);
         py::array_t<float>    path_seg_arr(N);
+        py::array_t<uint32_t> interaction_flags_arr(N);
         py::array_t<float>    launch_time_arr(N);
         py::array_t<int32_t>  hit_tri_arr(N);
         py::array_t<int32_t>  mat_idx_arr(N);
@@ -2258,6 +2260,7 @@ struct PyRayTracer
             auto* no  = normal_arr    .mutable_data();
             auto* pl  = path_len_arr  .mutable_data();
             auto* ps_ = path_seg_arr  .mutable_data();
+            auto* ifl = interaction_flags_arr.mutable_data();
             auto* lt  = launch_time_arr.mutable_data();
             auto* ht  = hit_tri_arr   .mutable_data();
             auto* mi  = mat_idx_arr   .mutable_data();
@@ -2284,6 +2287,7 @@ struct PyRayTracer
                 no[i*3+0] = r.normal[0];    no[i*3+1] = r.normal[1];    no[i*3+2] = r.normal[2];
                 pl[i]  = r.path_len;
                 ps_[i] = r.path_at_seg_start;
+                ifl[i] = r.interaction_flags;
                 lt[i]  = r.launch_time;
                 ht[i]  = r.hit_tri;
                 mi[i]  = r.mat_idx;
@@ -2318,6 +2322,7 @@ struct PyRayTracer
         out["normal"]     = normal_arr;
         out["path_len"]   = path_len_arr;
         out["path_at_seg"] = path_seg_arr;
+        out["interaction_flags"] = interaction_flags_arr;
         out["launch_time"] = launch_time_arr;
         out["hit_tri"]    = hit_tri_arr;
         out["mat_idx"]    = mat_idx_arr;
@@ -7975,8 +7980,9 @@ n_real       : real part of medium refractive index inside sphere
 n_imag       : imaginary part (extinction coefficient; >0 = absorbing)
 context_kind : SCALE_CONTEXT_KIND_* — 0=RAY (default), 1=WAVE_HELMHOLTZ,
                2=THIN_LENS_TRANSFORM, 3=THICK_LENS_WAVE, 4=SPLINE_SURFACE,
-               5=NEURAL_SURFACE, 6=NEURAL_VOLUMETRIC.  Selects the
-               dispatch path the integrator takes inside the region.
+               5=NEURAL_SURFACE, 6=NEURAL_VOLUMETRIC,
+               7=PARAMETRIC_LENS (CPU exact-conic group in a sphere).
+               Selects the dispatch path the integrator takes inside the region.
                Stub-passthrough for kinds 3..6 right now.
 payload      : optional bytes/array carrying kind-specific parameters.
                Must be kept alive for the lifetime of the tracer.
@@ -9491,6 +9497,9 @@ Uses staggered trilinear interpolation — phase-exact, no approximation.
     m.attr("SCALE_CONTEXT_KIND_SPLINE_SURFACE")      = (int)SCALE_CONTEXT_KIND_SPLINE_SURFACE;
     m.attr("SCALE_CONTEXT_KIND_NEURAL_SURFACE")      = (int)SCALE_CONTEXT_KIND_NEURAL_SURFACE;
     m.attr("SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC")   = (int)SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC;
+    m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_LENS")     = (int)SCALE_CONTEXT_KIND_PARAMETRIC_LENS;
+    m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_PRISM")    = (int)SCALE_CONTEXT_KIND_PARAMETRIC_PRISM;
+    m.attr("RAY_INTERACTION_NON_DELTA") = RAY_INTERACTION_NON_DELTA;
     /* Triangle-group registry constants (used with register_tri_group). */
     m.attr("TRI_GROUP_ROLE_EMISSIVE")     = (int)TRI_GROUP_ROLE_EMISSIVE;
     m.attr("TRI_GROUP_ROLE_SENSOR")       = (int)TRI_GROUP_ROLE_SENSOR;
@@ -9506,6 +9515,7 @@ Uses staggered trilinear interpolation — phase-exact, no approximation.
     m.attr("TRI_PARAM_SURFACE_SDF_SPHERE")       = (int)TRI_PARAM_SURFACE_SDF_SPHERE;
     m.attr("TRI_PARAM_SURFACE_NEURAL_ASSEMBLY")  = (int)TRI_PARAM_SURFACE_NEURAL_ASSEMBLY;
     m.attr("TRI_PARAM_SURFACE_PARAMETRIC_LENS")  = (int)TRI_PARAM_SURFACE_PARAMETRIC_LENS;
+    m.attr("TRI_PARAM_SURFACE_PARAMETRIC_PRISM") = (int)TRI_PARAM_SURFACE_PARAMETRIC_PRISM;
 
     /* ── Surface spline fitter ──────────────────────────────────────────────── */
     m.def("surface_spline_fit",

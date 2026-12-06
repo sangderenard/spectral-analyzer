@@ -83,9 +83,38 @@ def _named_ray_bundle(key,wavelengths):
     return surface_default_contract(key,wavelengths)
 
 
+def _phong_angular_preview(record):
+    """Energy-preserving cone projection of a named Gaussian beam's polar law."""
+    if record['definition'].get('directional', {}).get('model') != 'gaussian_beam':
+        return None
+    wavelength_um = float(np.average(record['wavelengths_nm'],
+                                     weights=record['spectral_power'])) / 1000.
+    law = named_ray_bundle(record['key'], (wavelength_um,)).angular
+    if law.lambertian:
+        return None
+    quantiles = np.linspace(0., 1., law.theta.shape[1])
+    inner, outer = (float(np.interp(q, quantiles, law.theta[0]))
+                    for q in (.5, .999))
+    cos_inner, cos_outer = math.cos(inner), math.cos(outer)
+    angles = np.linspace(0., outer, 4097)
+    t = np.clip((np.cos(angles) - cos_outer) / (cos_inner - cos_outer), 0., 1.)
+    cone = t * t * (3. - 2. * t)
+    solid_angle = float(2. * math.pi * np.trapezoid(cone * np.sin(angles), angles))
+    if not (0. < solid_angle < math.pi):
+        raise ValueError('named angular law cannot project to a Phong cone')
+    return dict(cos_inner=cos_inner, cos_outer=cos_outer,
+                radiance_gain=math.pi / solid_angle,
+                source='named RayBundleContract angular quantiles 0.5/0.999')
+
+
 def export_named_emitters():
+    records = []
+    for key in KEYS:
+        record = named_emitter(key)[0]
+        record['preview_phong_angular'] = _phong_angular_preview(record)
+        records.append(record)
     return {'version':1,'authority':'existing Spectral LightSpec/EmitterProfile definitions',
-            'records':[named_emitter(key)[0] for key in KEYS]}
+            'records':records}
 
 
 def transport_band_edges(wavelengths_um):

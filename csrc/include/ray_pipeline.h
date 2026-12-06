@@ -48,6 +48,9 @@ struct RayTracerState;
  * sensor/BDPT-backward path.  Bit 0 remains sensor ownership; bit 6 selects
  * only the lens traversal direction. */
 static constexpr uint8_t RT_COLOR_FLAG_REVERSE_OPTICS = 1u << 6;
+/* Path-history ownership for the first non-delta Studio photon receiver.
+ * Context kinds occupy low interaction bits; this high bit survives children. */
+static constexpr uint32_t RAY_INTERACTION_NON_DELTA = 1u << 31;
 
 struct RayIntent {
     Eigen::Vector3d  pos, dir;
@@ -103,6 +106,8 @@ struct RayIntent {
      * surface index is the first surface after the wave region. */
     int              lens_resume_hit_tri = -1;
     int              lens_resume_si = -1;
+    /* Stable context id of the embedded exact T2 lens sphere currently crossed. */
+    int              active_lens_context_id = -1;
 
     /* Scalar amplitude fast-path: when amp_n_bands > 0 the amp Eigen vector
      * is NOT allocated.  All bands carry (amp_scalar, 0i).  Only valid for
@@ -313,6 +318,7 @@ struct RayRecord {
     float         normal[3]         = {};  /* surface normal at hit (STRIKE)    */
     float         path_len          = 0.f; /* cumulative path length at hit     */
     float         path_at_seg_start = 0.f;
+    uint32_t      interaction_flags = 0u;  /* completed native context transfers */
     /* Root ray's launch time (seconds). Local time at this record =
      * launch_time + path_len / speed_m_s. 0 for GPU-compute-path records
      * (the GPU hit buffer does not carry launch_time through its SSBO

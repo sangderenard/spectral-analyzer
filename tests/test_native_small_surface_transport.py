@@ -68,6 +68,51 @@ def _cube(center, half_width):
     return np.asarray(triangles), np.asarray(normals)
 
 
+def test_native_t1_records_index_weighted_optical_path_inside_authored_region():
+    wavelength = 0.01
+    frequency = np.array([299_792_458.0 / wavelength], np.float64)
+    triangles, normals = _cube((0, 0, 0), .002)
+    zero = np.zeros((len(triangles), 1), np.float64)
+    ids, materials, count = per_tri_spectral_to_mat_buf(
+        zero, zero, zero, frequency,
+        transmittance_bands=np.ones_like(zero),
+        ior_real_bands=np.full_like(zero, 1.5),
+    )
+    tracer = kernels.RayTracer(
+        len(triangles), triangles.reshape(-1, 9), normals, ids,
+        materials, count, frequency, 299_792_458.0,
+        np.zeros(1, np.float64),
+    )
+    try:
+        tracer.set_studio_regions(
+            np.array([[0, ids[0]]], np.int32),
+            np.zeros(len(triangles), np.int32),
+        )
+        tracer.submit_rays(
+            np.array([[0., 0., 0.]], np.float64),
+            np.array([[0., 0., 1.]], np.float64),
+            np.ones((1, 1), np.complex128),
+            max_bounces=1, max_children=1, min_amplitude=0.,
+        )
+        deadline = time.monotonic() + 5
+        while tracer.in_flight_count() and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert tracer.in_flight_count() == 0
+        records = tracer.drain_records(16)
+        strikes = np.flatnonzero(np.asarray(records["kind"]) == 0)
+        assert len(strikes) == 1
+        index = int(strikes[0])
+        assert float(records["path_len"][index]) == pytest.approx(
+            1.5 * .002, abs=1e-8)
+        amplitude = complex(
+            float(records["amp_re"][index, 0]),
+            float(records["amp_im"][index, 0]))
+        assert np.angle(amplitude) == pytest.approx(
+            2 * np.pi * 1.5 * .002 / wavelength, abs=1e-5)
+    finally:
+        tracer.stop_pipeline()
+
+
 def test_native_t3_resolves_host_dye_and_bubble_from_authored_surfaces():
     frequency = np.array([299_792_458.0 / 550e-9], np.float64)
     host, host_normals = _cube((0, 0, 0), .002)
@@ -275,5 +320,44 @@ def test_native_exact_sphere_competes_with_host_mesh_and_resolves_bubble():
         assert records['pos'][strikes[0], 0] == pytest.approx(.0003, abs=1e-8)
         assert 12 in np.asarray(records['hit_tri'])[strikes]
         assert np.any(np.isclose(records['pos'][strikes, 0], .002, atol=1e-8))
+    finally:
+        tracer.stop_pipeline()
+
+
+def test_native_record_marks_first_non_delta_descendant():
+    frequency = np.array([299_792_458.0 / 633e-9], np.float64)
+    triangles = np.array([
+        [[0., -1., -1.], [0., 1., -1.], [0., 0., 1.]],
+        [[-.5, -100., -100.], [-.5, 100., -100.], [-.5, 0., 100.]],
+    ], np.float64)
+    reflectance = np.array([[1.], [0.]], np.float64)
+    zero = np.zeros((2, 1), np.float64)
+    ids, materials, material_count = per_tri_spectral_to_mat_buf(
+        reflectance, zero, np.array([[1.], [0.]]), frequency,
+    )
+    tracer = kernels.RayTracer(
+        2, triangles.reshape(2, 9), np.array([[1., 0., 0.]] * 2),
+        ids, materials, material_count, frequency, 299_792_458.,
+        np.zeros(1, np.float64),
+    )
+    try:
+        origins = np.repeat(np.array([[-.25, 0., 0.]]), 16, axis=0)
+        directions = np.repeat(np.array([[1., 0., 0.]]), 16, axis=0)
+        tracer.submit_rays(
+            origins, directions, np.ones((16, 1), np.complex128),
+            max_bounces=2, max_children=1, min_amplitude=1e-12, seed=17,
+        )
+        deadline = time.monotonic() + 10.
+        while tracer.in_flight_count() and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert not tracer.in_flight_count()
+        records = tracer.drain_records(128)
+        first = (np.asarray(records['kind']) == 0) & (records['hit_tri'] == 0)
+        second = (np.asarray(records['kind']) == 0) & (records['hit_tri'] == 1)
+        assert np.count_nonzero(first) == 16
+        assert np.count_nonzero(second) > 0
+        bit = kernels.RAY_INTERACTION_NON_DELTA
+        assert not np.any(records['interaction_flags'][first] & bit)
+        assert np.all(records['interaction_flags'][second] & bit)
     finally:
         tracer.stop_pipeline()

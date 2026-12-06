@@ -551,6 +551,8 @@ class PhysicalApertureComponent:
 class CompoundLensComponent:
     lens: CompoundLens
     key: str = "lens.default-camera"
+    origin_m: tuple[float, float, float] | None = None
+    axes_world: tuple[tuple[float, float, float], ...] | None = None
 
     def compile(
         self,
@@ -561,9 +563,20 @@ class CompoundLensComponent:
             self.key, engine, (OpticalEngine.PARAMETRIC,),
             OpticalEngine.PARAMETRIC,
         )
-        graph = compile_compound_lens_graph(self.lens, lane_count=lane_count)
+        graph = compile_compound_lens_graph(
+            self.lens, lane_count=lane_count,
+            origin_m=self.origin_m, axes_world=self.axes_world,
+        )
         front = self.lens.side("front")
         back = self.lens.side("back")
+        if self.origin_m is None:
+            origin = np.zeros(3, np.float64)
+            axis = np.array((1., 0., 0.), np.float64)
+        else:
+            origin = np.asarray(self.origin_m, np.float64)
+            axis = np.asarray(self.axes_world[0], np.float64)
+        front_center = origin + front.x_pos * axis
+        back_center = origin + back.x_pos * axis
         component = CompiledOpticalComponent(
             key=self.key,
             component_kind="exact-compound-lens",
@@ -573,12 +586,12 @@ class CompoundLensComponent:
                 _port(
                     f"{self.key}.front", OpticalPortDirection.BIDIRECTIONAL,
                     OpticalRepresentation.COMPLEX_RAY,
-                    (front.x_pos, 0.0, 0.0), (front.axis_sign, 0.0, 0.0),
+                    front_center, front.axis_sign * axis,
                 ),
                 _port(
                     f"{self.key}.back", OpticalPortDirection.BIDIRECTIONAL,
                     OpticalRepresentation.COMPLEX_RAY,
-                    (back.x_pos, 0.0, 0.0), (back.axis_sign, 0.0, 0.0),
+                    back_center, back.axis_sign * axis,
                 ),
             ),
             controls=(

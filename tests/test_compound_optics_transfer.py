@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from camera_designer.camera_preset import simple_doublet_preset
 from camera_designer.compound_optics import (
@@ -80,6 +81,26 @@ def test_parametric_payload_carries_per_wavelength_refractive_indices():
     spectral = payload[int(payload[6]):]
     assert np.allclose(spectral[:3], [1.0, 1.0, 1.0])
     assert np.allclose(spectral[3:], [1.530, 1.520, 1.515])
+
+
+def test_native_exact_lens_payload_requires_a_proper_world_frame():
+    from camera_designer.compound_optics import PLENS_FRAME_MAGIC
+
+    lens = CompoundLens().add(ConicSurface(.001, .04, 1., 1.5, .01))
+    original = lens.build_gpu_payload()
+    axes = np.array([[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]])
+    framed = lens.build_native_payload(
+        origin_m=[.1, .2, .3], axes_world=axes)
+    np.testing.assert_array_equal(framed[:len(original)], original)
+    assert framed[len(original)] == PLENS_FRAME_MAGIC
+    np.testing.assert_allclose(framed[-12:-9], [.1, .2, .3], atol=1e-8)
+    np.testing.assert_allclose(framed[-9:].reshape(3, 3), axes)
+    with pytest.raises(ValueError, match="proper orthonormal"):
+        lens.build_native_payload(
+            origin_m=[0., 0., 0.], axes_world=np.diag([1., 1., -1.]))
+    with pytest.raises(ValueError, match="finite"):
+        lens.build_native_payload(
+            origin_m=[np.nan, 0., 0.], axes_world=np.eye(3))
 
 
 def test_thick_lens_parametric_payload_uses_named_glass_dispersion():

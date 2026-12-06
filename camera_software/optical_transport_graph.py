@@ -1535,6 +1535,8 @@ def compile_compound_lens_graph(
     boundary: WaveBoundaryStyle = WaveBoundaryStyle.PADDED_ABSORBING,
     transport_direction: str = "forward",
     source_contract: Mapping[str, Any] | None = None,
+    origin_m: Sequence[float] | None = None,
+    axes_world: Sequence[Sequence[float]] | None = None,
 ) -> CompiledOpticalTransportGraph:
     """Compile the existing exact lens payload as the first fused T2 module.
 
@@ -1543,7 +1545,13 @@ def compile_compound_lens_graph(
     reciprocal exact lens payload.
     """
 
-    payload = np.ascontiguousarray(lens.build_gpu_payload(), np.float32)
+    if (origin_m is None) != (axes_world is None):
+        raise ValueError("exact lens frame requires both origin_m and axes_world")
+    payload = np.ascontiguousarray(
+        lens.build_gpu_payload() if origin_m is None else
+        lens.build_native_payload(origin_m=origin_m, axes_world=axes_world),
+        np.float32,
+    )
     if int(payload[5]) != int(lane_count):
         raise ValueError("compound lens spectral payload does not match lane_count")
     if transport_direction not in {"forward", "backward"}:

@@ -110,6 +110,21 @@ def test_exact_compound_payload_is_the_fused_t2_graph_artifact(lane_count):
                for item in elements)
 
 
+def test_exact_compound_graph_preserves_placed_native_frame():
+    lens = _lens(1)
+    origin = (.1, .2, .3)
+    axes = ((0., 0., 1.), (0., 1., 0.), (-1., 0., 0.))
+    compiled = compile_compound_lens_graph(
+        lens, lane_count=1, origin_m=origin, axes_world=axes,
+    )
+    assert np.array_equal(
+        compiled.t2_payloads["camera.exact-compound-lens"],
+        lens.build_native_payload(origin_m=origin, axes_world=axes),
+    )
+    with pytest.raises(ValueError, match="both origin_m and axes_world"):
+        compile_compound_lens_graph(lens, lane_count=1, origin_m=origin)
+
+
 def test_projector_back_uses_reciprocal_exact_lens_graph():
     compiled = compile_projector_back_graph(_lens(4), lane_count=4)
     contract = compiled.contract()

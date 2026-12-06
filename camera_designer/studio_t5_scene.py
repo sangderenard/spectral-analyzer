@@ -92,7 +92,8 @@ def native_t5_scene_inputs(scene: tuple, wavelengths_um, spheres=None) -> dict:
     }
 
 
-def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None):
+def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
+                            placed_lenses=(), placed_prisms=()):
     """Install the verified Studio scene on the existing native T1–T5 tracer.
 
     This is the CPU transport path while native GPU T1/T3 lacks the authored
@@ -100,8 +101,12 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None):
     schedule on the returned tracer before submitting work.
     """
     import _spectral_kernels as native
+    from .studio_optical_elements import scene_with_lens_proxies
 
-    inputs = native_t5_scene_inputs(scene, wavelengths_um, spheres)
+    placed_t2 = (*placed_lenses, *placed_prisms)
+    proxy_start = len(scene[3])
+    native_scene = scene_with_lens_proxies(scene, placed_t2)
+    inputs = native_t5_scene_inputs(native_scene, wavelengths_um, spheres)
     tracer = native.RayTracer(
         len(inputs["verts"]), inputs["verts"], inputs["normals"],
         inputs["mat_idx"], inputs["mat_buf"], inputs["mat_n_mats"],
@@ -117,6 +122,11 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None):
             tracer.set_studio_regions(inputs["native_region_media"], inputs["tri_region_ids"])
         if len(inputs["exact_spheres"]):
             tracer.set_studio_spheres(inputs["exact_spheres"])
+        next_proxy = proxy_start
+        for optic in placed_t2:
+            count = len(optic.proxy_triangles_m())
+            optic.register_native_context(tracer, range(next_proxy, next_proxy + count))
+            next_proxy += count
     except Exception:
         tracer.stop_pipeline()
         raise

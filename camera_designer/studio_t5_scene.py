@@ -166,7 +166,7 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
             from .marble_color_profile import response_matrix
             from .spectral_sensor_basis import FIXED3_WAVELENGTHS_NM
             nm = np.asarray(FIXED3_WAVELENGTHS_NM, np.float64)
-            if not np.array_equal(np.asarray(wavelengths_um, np.float64) * 1000, nm):
+            if not np.array_equal(np.sort(np.asarray(wavelengths_um, np.float64) * 1000), np.sort(nm)):
                 raise ValueError("native T5 film response requires Studio fixed:3 transport")
             weights = response_matrix(film_response).T
             order = np.argsort(nm)

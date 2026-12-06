@@ -88,6 +88,40 @@ class ExtinctionGrid:
             metadata['material_provenance'] = copy.deepcopy(self.material_provenance)
         return metadata
 
+    def optical_depth(self, start_m, end_m):
+        """Exact CPU integral of this piecewise-constant grid on a segment.
+
+        Used by the native T5 atmosphere lane; the GPU field uses its own
+        equivalent cell traversal in ``studio_volume_path``.
+        """
+        a, b = np.asarray(start_m, np.float64), np.asarray(end_m, np.float64)
+        if a.shape != (3,) or b.shape != (3,) or not np.isfinite(a).all() or not np.isfinite(b).all():
+            raise ValueError('volume path needs two finite world xyz points')
+        delta = b - a
+        length = float(np.linalg.norm(delta))
+        if length == 0:
+            return 0.
+        lo, hi = np.asarray(self.bounds_m, np.float64)
+        dimensions = np.asarray(self.sigma_t_m_inv.shape[::-1], np.int64)
+        fractions = [0., 1.]
+        for axis in range(3):
+            if delta[axis] == 0:
+                continue
+            planes = np.linspace(lo[axis], hi[axis], int(dimensions[axis]) + 1)
+            fractions.extend(float(t) for t in (planes - a[axis]) / delta[axis] if 0. < t < 1.)
+        cuts = np.unique(np.asarray(fractions, np.float64))
+        mids = a + ((cuts[:-1] + cuts[1:]) * .5)[:, None] * delta
+        inside = np.all((mids >= lo) & (mids < hi), axis=1)
+        if not np.any(inside):
+            return 0.
+        cell = np.floor((mids[inside] - lo) / (hi - lo) * dimensions).astype(np.int64)
+        indices = cell[:, [2, 1, 0]]
+        sigma = self.sigma_t_m_inv[indices[:, 0], indices[:, 1], indices[:, 2]].astype(np.float64)
+        return float(np.dot(sigma, np.diff(cuts)[inside]) * length)
+
+    def transmittance(self, start_m, end_m):
+        return math.exp(-self.optical_depth(start_m, end_m))
+
     @classmethod
     def from_material_density_sampler(cls, database, material_name, sample_at, bounds_m,
                                       dimensions_xyz, *, wavelengths_m, allow_approximation=False):

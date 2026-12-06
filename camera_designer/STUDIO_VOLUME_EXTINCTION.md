@@ -117,6 +117,10 @@ and evaluates the existing `OpticalMaterial.hg_phase` law. Its bounds and
 coefficients are not inferred from relative humidity or preview brightness.
 It is a validated optical input, not yet a photo-worker payload or a rendered
 in-scattering contribution.
+`ExtinctionGrid.optical_depth` is the CPU counterpart of the existing GPU
+piecewise-constant path integral. It clips a finite world-space segment to
+the grid cells and integrates their authored inverse-metre coefficients;
+native light and camera history can now use the same attenuation law.
 
 ## Checks
 

@@ -16,6 +16,17 @@ def test_authored_particulate_medium_splits_extinction_and_normalizes_phase():
     assert medium.metadata()['extinction']['sha256'] == grid.metadata()['sha256']
 
 
+def test_native_cpu_grid_path_integrates_cells_and_vacuum_exactly():
+    grid = ExtinctionGrid([[[.2, .8]]], [[0, 0, 0], [2, 2, 2]])
+    assert grid.optical_depth([-1, 1, 1], [3, 1, 1]) == pytest.approx(1.)
+    assert grid.optical_depth([3, 1, 1], [-1, 1, 1]) == pytest.approx(1.)
+    assert grid.optical_depth([0, 0, 1], [2, 2, 1]) == pytest.approx(2**.5)
+    assert grid.optical_depth([-1, 3, 1], [3, 3, 1]) == 0
+    assert grid.transmittance([-1, 1, 1], [3, 1, 1]) == pytest.approx(np.exp(-1))
+    with pytest.raises(ValueError):
+        grid.optical_depth([0, float('nan'), 0], [1, 1, 1])
+
+
 @pytest.mark.parametrize('albedo,g', [(float('nan'), 0), (2, 0), (-.1, 0),
                                      (.5, 1), (.5, -1), (.5, float('inf'))])
 def test_particulate_medium_rejects_undefined_scattering_law(albedo, g):

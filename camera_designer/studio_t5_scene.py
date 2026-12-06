@@ -298,9 +298,9 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         image = np.asarray(tracer.get_sensor_image_linear(), np.float32)
         if image.shape != (sensor_resolution, sensor_resolution, 3) or not np.isfinite(image).all():
             raise RuntimeError('native Studio T5 camera returned an invalid linear image')
-        # Native film axes are (right, up); Studio photos are (down, right).
-        # Match the established native parity adapter's orientation.
-        image = image.transpose(1, 0, 2)[:, ::-1].copy()
+        # Native readback has already reversed its film-right axis.  Its
+        # remaining axes are (right, up); Studio photos are (down, right).
+        image = image.transpose(1, 0, 2).copy()
         return image, {'emitter_roots': len(active), 'sensor_roots': submitted,
                        't5_fired': int(latch['t5_fired'])}
     finally:

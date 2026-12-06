@@ -1,0 +1,105 @@
+"""Bounded native T5 beam history for Marble Studio's current Phong scene.
+
+The caller supplies the same admitted photo mesh/config arrays; no browser-side
+surface law or decorative collision is substituted for native transport.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+import numpy as np
+
+from camera_designer.studio_photo_geometry import prepare_photo_geometry
+from camera_designer.studio_t5_scene import trace_native_studio_beams
+
+
+def render(payload: Path, config_path: Path) -> dict:
+    config = json.loads(config_path.read_text(encoding='utf-8'))
+    fixture = config.get('fixtures')
+    candidates = (fixture or {}).get('optics_receiver_candidates', [])
+    if not isinstance(candidates, list):
+        raise ValueError('native beam preview needs identified laser emitters')
+    laser_materials = {int(item['material']): str(item['receiver'])[6:]
+                       for item in candidates if isinstance(item, dict)
+                       and str(item.get('receiver', '')).startswith('laser:')}
+    if not laser_materials:
+        return {'segments': [], 'roots': 0, 'records': 0,
+                'selection': 'native T5 amplitude top-k per bounce'}
+    with np.load(payload, allow_pickle=False) as saved:
+        vertices = np.asarray(saved['vertices'], np.float32)
+        material_ids = np.asarray(saved['material_ids'], np.int32)
+        pbr = np.asarray(saved['pbr'], np.float32)
+    retained = []
+    scene, spheres, stats, _ = prepare_photo_geometry(
+        config, vertices, material_ids, pbr, prepare_sources=False,
+        fixture_index_map_out=retained)
+    original_ids = np.asarray(fixture['material_ids'], np.int32)
+    native_to_laser = {stats['fixture_triangle_offset'] + i:
+                       laser_materials[int(original_ids[original])]
+                       for i, original in enumerate(retained)
+                       if int(original_ids[original]) in laser_materials}
+    native_ids = np.asarray(list(native_to_laser), np.int32)
+    if not len(native_ids):
+        return {'segments': [], 'roots': 0, 'records': 0,
+                'selection': 'native T5 amplitude top-k per bounce'}
+    from camera_designer.studio_native_emitters import native_emissive_sources
+    wavelengths = (.45, .55, .65)
+    sampling = config.get('emitter_sampling') or {}
+    launch_scene = (scene[0][native_ids], scene[1][native_ids],
+                    scene[2], scene[3][native_ids])
+    roots = native_emissive_sources(
+        launch_scene, wavelengths,
+        ray_budget=int(sampling.get('ray_budget', 2048)),
+        seed=int(sampling.get('seed', 42)))
+    if len(roots):
+        roots[:, 7] = native_ids[roots[:, 7].astype(np.int32) - 1] + 1
+    elements = fixture.get('optical_elements') or ()
+    lenses = prisms = ()
+    aperture_graph = None
+    if elements:
+        from camera_designer.marble_preview_worker import _add_engine_toy_path
+        _add_engine_toy_path()
+        from camera_designer.studio_optical_elements import (
+            placed_plano_convex_lenses, placed_equilateral_prisms,
+            placed_circular_apertures, compile_aperture_rim_graph)
+        lenses = placed_plano_convex_lenses(elements, wavelengths)
+        prisms = placed_equilateral_prisms(elements, wavelengths)
+        if any(item['kind'] == 'apertures' for item in elements):
+            from engine_toy.studio_parts import studio_part_catalog
+            catalogue = {part['key']: part for part in studio_part_catalog()['parts']}
+            apertures = placed_circular_apertures(elements, catalogue)
+            aperture_graph = compile_aperture_rim_graph(
+                apertures, lane_count=len(wavelengths),
+                patch_radius_m=60e-6, longitudinal_steps=8)
+    from camera_designer.studio_volume_extinction import studio_t5_medium_from_config
+    medium, _ = studio_t5_medium_from_config(config)
+    low, high = scene[6]
+    result = trace_native_studio_beams(
+        scene, wavelengths, spheres, roots,
+        bounds_m=[np.asarray(low).tolist(), np.asarray(high).tolist()],
+        placed_lenses=lenses, placed_prisms=prisms,
+        aperture_graph=aperture_graph, participating_medium=medium,
+        max_bounces=int(config.get('max_bounces', 8)),
+        top_k_per_bounce=32,
+        seed=int((config.get('emitter_sampling') or {}).get('seed', 42)))
+    for segment in result['segments']:
+        segment['laser_id'] = native_to_laser[segment['source_triangle']]
+    result['scene_triangles'] = len(scene[3])
+    result['laser_triangles'] = len(native_ids)
+    return result
+
+
+def main() -> int:
+    payload, config, output = map(Path, sys.argv[1:4])
+    try:
+        result = render(payload, config)
+        output.write_text(json.dumps({'ok': True, **result}), encoding='utf-8')
+        return 0
+    except Exception as error:
+        output.write_text(json.dumps({'ok': False, 'error': str(error)}), encoding='utf-8')
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

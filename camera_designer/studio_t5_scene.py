@@ -226,6 +226,136 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
     return tracer
 
 
+
+def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
+                              bounds_m, placed_lenses=(), placed_prisms=(),
+                              aperture_graph=None, participating_medium=None,
+                              max_bounces=8, top_k_per_bounce=32,
+                              seed=42, timeout_s=20.):
+    """Select visible paths from actual native Studio T5 emitter transport.
+
+    The caller supplies roots from native_emissive_sources, filtered to its
+    placed laser triangles. The native tracer owns hits, branching, media,
+    amplitudes and path lengths. This readout only clips completed segments
+    to the authored display bounds and keeps the strongest at each bounce.
+    """
+    import heapq
+    import time
+    from .studio_native_emitters import native_replay_origins
+    from .studio_scattering_segments import _clip
+
+    roots = np.asarray(roots, np.float32)
+    wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
+    bounds = np.asarray(bounds_m, np.float64)
+    if (roots.ndim != 2 or roots.shape[1] != 12 or not np.isfinite(roots).all()
+            or wavelengths.ndim != 1 or len(wavelengths) not in (1, 3, 4, 8)
+            or not np.isfinite(wavelengths).all() or np.any(wavelengths <= 0)
+            or bounds.shape != (2, 3) or not np.isfinite(bounds).all()
+            or np.any(bounds[1] <= bounds[0])
+            or type(max_bounces) is not int or not 1 <= max_bounces <= 16
+            or type(top_k_per_bounce) is not int or not 1 <= top_k_per_bounce <= 256
+            or type(seed) is not int or not 0 <= seed <= 2147483647
+            or not np.isfinite(timeout_s) or not 0 < timeout_s <= 60):
+        raise ValueError('invalid native Studio beam preview request')
+    active = roots[roots[:, 10] > 0]
+    if len(active) > 8192:
+        raise ValueError('native Studio beam preview is limited to 8192 emitter roots')
+    if not len(active):
+        return {'segments': [], 'roots': 0, 'records': 0,
+                'selection': 'native T5 amplitude top-k per bounce'}
+    frequency = 299792458. / (wavelengths * 1e-6)
+    lane = np.argmin(np.abs(active[:, 8, None] - frequency[None, :]), axis=1)
+    if not np.allclose(active[:, 8], frequency[lane], rtol=2e-6, atol=0.):
+        raise ValueError('native Studio beam root frequency differs from its optical lane')
+    amplitudes = np.zeros((len(active), len(wavelengths)), np.complex128)
+    amplitudes[np.arange(len(active)), lane] = active[:, 10].astype(np.float64)
+    tracer = create_native_t5_tracer(
+        scene, wavelengths, spheres, placed_lenses=placed_lenses,
+        placed_prisms=placed_prisms, aperture_graph=aperture_graph)
+    heaps = {}
+    records_seen = 0
+    sequence = 0
+    try:
+        tracer.set_force_cpu_t5(True)
+        if participating_medium is not None:
+            from .studio_volume_extinction import ParticipatingMedium
+            if not isinstance(participating_medium, ParticipatingMedium):
+                raise ValueError('native Studio beam medium is not an authored participating medium')
+            tracer.set_studio_air_extinction(
+                participating_medium.extinction.sigma_t_m_inv,
+                participating_medium.extinction.bounds_m)
+        tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
+                               wave_cohort_lanes=len(wavelengths), seed=seed)
+        tracer.submit_rays(native_replay_origins(active),
+                           active[:, 4:7].astype(np.float64), amplitudes,
+                           max_bounces=max_bounces, min_amplitude=1e-12,
+                           max_children=2, seed=seed)
+        deadline = time.monotonic() + timeout_s
+        while True:
+            records = tracer.drain_records(65536)
+            count = len(records['kind'])
+            records_seen += count
+            for i in range(count):
+                kind = int(records['kind'][i])
+                if kind not in (0, 2) or bool(records['is_sensor'][i]):
+                    continue
+                start = np.asarray(records['seg_start'][i], np.float64)
+                if kind == 0:
+                    ray = np.asarray(records['pos'][i], np.float64) - start
+                    limit = 1.
+                else:
+                    ray = np.asarray(records['dir'][i], np.float64)
+                    limit = np.inf
+                if not np.isfinite(ray).all() or np.linalg.norm(ray) <= 1e-12:
+                    continue
+                clipped = _clip(start, ray, bounds[0], bounds[1], limit)
+                if clipped is None or clipped[1] <= clipped[0]:
+                    continue
+                real = np.asarray(records['amp_re'][i], np.float64)
+                imag = np.asarray(records['amp_im'][i], np.float64)
+                bands = np.hypot(real, imag)
+                if not np.isfinite(bands).all():
+                    raise RuntimeError('native Studio beam amplitude is nonfinite')
+                strength = float(np.linalg.norm(bands))
+                if strength <= 0:
+                    continue
+                bounce = int(records['bounce'][i])
+                if not 0 <= bounce < max_bounces:
+                    continue
+                first, last = clipped
+                source_id = int(records['src_id'][i])
+                if not 0 <= source_id < len(active):
+                    raise RuntimeError('native Studio beam source identity is invalid')
+                segment = {'start_m': (start + first * ray).tolist(),
+                           'end_m': (start + last * ray).tolist(),
+                           'bands': bands.tolist(), 'strength': strength,
+                           'bounce': bounce, 'ray_tag': int(records['tag'][i]),
+                           'source_id': source_id,
+                           'source_triangle': int(active[source_id, 7]) - 1,
+                           'source_beta': float(active[source_id, 10]),
+                           'hit_triangle': int(records['hit_tri'][i]) if kind == 0 else None,
+                           'kind': 'strike' if kind == 0 else 'miss',
+                           'path_at_seg_m': float(records['path_at_seg'][i])}
+                heap = heaps.setdefault(bounce, [])
+                item = (strength, sequence, segment)
+                sequence += 1
+                if len(heap) < top_k_per_bounce:
+                    heapq.heappush(heap, item)
+                elif strength > heap[0][0]:
+                    heapq.heapreplace(heap, item)
+            if not tracer.in_flight_count() and not count:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError('native Studio beam preview exceeded transport deadline')
+            if not count:
+                time.sleep(.001)
+        chosen = [item[2] for bounce in sorted(heaps)
+                  for item in sorted(heaps[bounce], key=lambda item: (-item[0], item[1]))]
+        return {'segments': chosen, 'roots': len(active), 'records': records_seen,
+                'selection': 'native T5 amplitude top-k per bounce'}
+    finally:
+        tracer.stop_pipeline()
+
 def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
                             placed_lenses=(), placed_prisms=(), aperture_graph=None,
                             camera: dict, sensor_resolution: int,

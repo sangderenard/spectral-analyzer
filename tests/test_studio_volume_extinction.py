@@ -1,6 +1,22 @@
 import numpy as np
 import pytest
-from camera_designer.studio_volume_extinction import ExtinctionGrid, ParticipatingMedium, SCHEMA, from_payload, transport_shader
+from camera_designer.studio_volume_extinction import ExtinctionGrid, ParticipatingMedium, SCHEMA, from_payload, transport_shader, studio_t5_medium_from_config
+
+
+def test_native_t5_studio_medium_declaration_is_explicit_and_bounded():
+    declaration = {'schema': 'studio.participating-medium.v1',
+                   'sigma_t_m_inv': .5,
+                   'bounds_m': [[0, 0, 0], [1, 1, 1]],
+                   'single_scattering_albedo': .8,
+                   'asymmetry_g': .2, 'kernel_radius_m': .04}
+    medium, radius = studio_t5_medium_from_config({'participating_medium': declaration})
+    assert radius == .04
+    assert medium.extinction.coefficient_at([.5, .5, .5]) == pytest.approx(.5)
+    assert medium.sigma_s_m_inv[0, 0, 0] == pytest.approx(.4)
+    assert studio_t5_medium_from_config({}) == (None, None)
+    with pytest.raises(ValueError):
+        studio_t5_medium_from_config(
+            {'participating_medium': {**declaration, 'asymmetry_g': 1.}})
 
 
 def test_authored_particulate_medium_splits_extinction_and_normalizes_phase():

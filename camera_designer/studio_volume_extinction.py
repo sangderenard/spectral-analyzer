@@ -215,6 +215,30 @@ def from_payload(config, payload):
     return ExtinctionGrid(payload["volume_extinction_sigma_t_m_inv"], payload["volume_extinction_bounds_m"])
 
 
+def studio_t5_medium_from_config(config):
+    """One authored, uniform Studio-air volume for an optical shutter slice."""
+    declaration = config.get("participating_medium")
+    if declaration is None:
+        return None, None
+    if (not isinstance(declaration, dict)
+            or set(declaration) != {"schema", "sigma_t_m_inv", "bounds_m",
+                                    "single_scattering_albedo", "asymmetry_g",
+                                    "kernel_radius_m"}
+            or declaration["schema"] != SCATTER_SCHEMA):
+        raise ValueError("invalid Studio T5 participating-medium declaration")
+    sigma = declaration["sigma_t_m_inv"]
+    radius = declaration["kernel_radius_m"]
+    if (type(sigma) not in (int, float) or not math.isfinite(sigma)
+            or not 0 <= sigma <= 20
+            or type(radius) not in (int, float) or not math.isfinite(radius)
+            or not 1e-4 <= radius <= 1):
+        raise ValueError("invalid Studio T5 atmosphere coefficient or kernel radius")
+    grid = ExtinctionGrid(np.array([[[sigma]]], np.float32), declaration["bounds_m"])
+    medium = ParticipatingMedium(grid, declaration["single_scattering_albedo"],
+                                 declaration["asymmetry_g"])
+    return medium, float(radius)
+
+
 GLSL = r'''
 layout(std430,binding=20) readonly buffer StudioVolumeExtinction { float studio_sigma_t[]; };
 uniform vec3 uVolumeExtinctionMin;

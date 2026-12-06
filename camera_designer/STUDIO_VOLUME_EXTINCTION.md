@@ -147,6 +147,16 @@ The compiled spatial-hash estimator matched its numeric image, taking 0.024 s
 for that case and 0.979 s for 20,000 camera and 1,000 light segments. A real
 8x8 native T5 fixture scene emitted 40 light and 192 camera segments; the
 opted-in medium added 1.64 linear sensor units to a 71.19-unit base image.
+Studio now submits a `participating_medium` declaration for native T5 photos:
+`studio.participating-medium.v1`, uniform `sigma_t_m_inv`, room `bounds_m`,
+`single_scattering_albedo`, `asymmetry_g`, and estimator
+`kernel_radius_m`. The worker validates and constructs the existing
+`ParticipatingMedium` for each shutter slice. Timed electrical changes still
+rebuild emissive source rows and roots on each slice. Room atmosphere is held
+constant over one exposure; a changing field is not inferred from the cable
+or fluid simulation. Phong preview uses the same extinction and albedo with a
+separate display gain. Its ribbons remain decorative and do not enter native
+photo geometry.
 
 ## Checks
 

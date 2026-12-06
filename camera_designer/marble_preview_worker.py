@@ -903,6 +903,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
         raise ValueError('internal directional recording with ExtinctionGrid requires joint attenuation integration')
     if volume_extinction is not None:
         effective_config['volume_extinction_field'] = volume_extinction.metadata()
+    if config.get('participating_medium') is not None and camera_estimator != 'native-t5':
+        raise ValueError('participating medium requires native T5 Studio camera')
 
     preparation_start = time.monotonic()
     from camera_designer.studio_photo_geometry import (
@@ -1074,9 +1076,14 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 or dynamic_scene_receiver is not None or max_epochs is not None):
             raise ValueError('native T5 photo requires one untiled fixed:3 manual Studio camera')
         from camera_designer.studio_t5_scene import render_native_t5_sensor
+        from camera_designer.studio_volume_extinction import studio_t5_medium_from_config
         from camera_designer.studio_native_emitters import timed_light_buffers
         from camera_designer.studio_caustic_photons import trace_native_lens_photons
         native_camera = initial_config['camera']
+        participating_medium, scatter_kernel_radius_m = studio_t5_medium_from_config(config)
+        if participating_medium is not None:
+            effective_config['participating_medium_field'] = participating_medium.metadata()
+            _atomic_json(output / "effective_config.json", effective_config)
         native_resolution = native_camera.get('resolution', 256)
         if type(native_resolution) is not int:
             raise ValueError('native T5 camera resolution must be an integer')
@@ -1121,7 +1128,9 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     placed_lenses=placed_lenses, placed_prisms=placed_prisms,
                     aperture_graph=aperture_graph, camera=native_camera,
                     sensor_resolution=native_resolution, film_response=film_response,
-                    max_bounces=max_bounces, exposure_weight=dt, seed=seed)
+                    max_bounces=max_bounces, exposure_weight=dt, seed=seed,
+                    participating_medium=participating_medium,
+                    scatter_kernel_radius_m=scatter_kernel_radius_m)
                 image += slice_image.astype(np.float64)
                 if not np.isfinite(image).all():
                     raise RuntimeError('native T5 shutter integration became nonfinite')

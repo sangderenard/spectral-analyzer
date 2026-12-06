@@ -2205,6 +2205,7 @@ struct PyRayTracer
      *   interaction_flags uint32 (completed CPU context transfers)
      *   hit_tri      int32
      *   mat_idx      int32
+     *   segment_medium_mat_idx int32 (-1 exterior, -2 unresolved)
      *   arena_id     int32   (FIELD)
      *   is_sensor    bool
      *   sensor_gid   int32
@@ -2240,6 +2241,7 @@ struct PyRayTracer
         py::array_t<float>    launch_time_arr(N);
         py::array_t<int32_t>  hit_tri_arr(N);
         py::array_t<int32_t>  mat_idx_arr(N);
+        py::array_t<int32_t>  segment_medium_arr(N);
         py::array_t<int32_t>  arena_id_arr(N);
         py::array_t<bool>     is_sensor_arr(N);
         py::array_t<int32_t>  sensor_gid_arr(N);
@@ -2266,6 +2268,7 @@ struct PyRayTracer
             auto* lt  = launch_time_arr.mutable_data();
             auto* ht  = hit_tri_arr   .mutable_data();
             auto* mi  = mat_idx_arr   .mutable_data();
+            auto* sm  = segment_medium_arr.mutable_data();
             auto* ai  = arena_id_arr  .mutable_data();
             auto* isn = is_sensor_arr .mutable_data();
             auto* sg  = sensor_gid_arr.mutable_data();
@@ -2293,6 +2296,7 @@ struct PyRayTracer
                 lt[i]  = r.launch_time;
                 ht[i]  = r.hit_tri;
                 mi[i]  = r.mat_idx;
+                sm[i]  = r.segment_medium_mat_idx;
                 ai[i]  = r.arena_id;
                 isn[i] = r.is_sensor;
                 sg[i]  = r.sensor_group_id;
@@ -2328,6 +2332,7 @@ struct PyRayTracer
         out["launch_time"] = launch_time_arr;
         out["hit_tri"]    = hit_tri_arr;
         out["mat_idx"]    = mat_idx_arr;
+        out["segment_medium_mat_idx"] = segment_medium_arr;
         out["arena_id"]   = arena_id_arr;
         out["is_sensor"]  = is_sensor_arr;
         out["sensor_gid"] = sensor_gid_arr;
@@ -2345,6 +2350,7 @@ struct PyRayTracer
      * Allocates ~5× less memory than drain_records() per call.
      * Keys: kind (uint8), tag (uint64), src_id (int32), bounce (int32), seg_start (N,3 f32),
      *       pos (N,3 f32), color_flag (uint8), hit_tri (int32), mat_idx (int32),
+     *       segment_medium_mat_idx (int32),
      *       sensor_origin_y/z (float32), amp_re (N,n_bands f32), amp_im. */
     py::dict drain_records_slim(int max_n = 50000)
     {
@@ -2367,6 +2373,7 @@ struct PyRayTracer
         py::array_t<int32_t> hit_tri_arr(N);
         py::array_t<int32_t> hit_group_id_arr(N);
         py::array_t<int32_t> mat_idx_arr(N);
+        py::array_t<int32_t> segment_medium_arr(N);
         py::array_t<float>   sensor_origin_y_arr(N);
         py::array_t<float>   sensor_origin_z_arr(N);
         py::array_t<float>   amp_re_arr({(py::ssize_t)N, (py::ssize_t)nb});
@@ -2383,6 +2390,7 @@ struct PyRayTracer
             auto* ht = hit_tri_arr    .mutable_data();
             auto* hg = hit_group_id_arr.mutable_data();
             auto* mi = mat_idx_arr    .mutable_data();
+            auto* sm = segment_medium_arr.mutable_data();
             auto* soy = sensor_origin_y_arr.mutable_data();
             auto* soz = sensor_origin_z_arr.mutable_data();
             auto* re = amp_re_arr     .mutable_data();
@@ -2399,6 +2407,7 @@ struct PyRayTracer
                 ht[i] = r.hit_tri;
                 hg[i] = r.hit_group_id;
                 mi[i] = r.mat_idx;
+                sm[i] = r.segment_medium_mat_idx;
                 soy[i] = r.sensor_origin_y;
                 soz[i] = r.sensor_origin_z;
                 const int cap = std::min((int)r.n_bands, nb);
@@ -2419,6 +2428,7 @@ struct PyRayTracer
         out["hit_tri"]     = hit_tri_arr;
         out["hit_group_id"]= hit_group_id_arr;
         out["mat_idx"]     = mat_idx_arr;
+        out["segment_medium_mat_idx"] = segment_medium_arr;
         out["sensor_origin_y"] = sensor_origin_y_arr;
         out["sensor_origin_z"] = sensor_origin_z_arr;
         out["amp_re"]      = amp_re_arr;

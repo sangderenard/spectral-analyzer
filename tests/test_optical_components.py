@@ -174,6 +174,7 @@ def test_mirror_component_runs_through_native_t1_t3_pipeline() -> None:
     np.testing.assert_allclose(directions[-1], (-1.0, 0.0, 0.0), atol=1e-7)
     np.testing.assert_allclose(records["seg_start"][-1], records["pos"][-1], atol=1e-7)
     assert abs(complex(records["amp_re"][-1, 0], records["amp_im"][-1, 0])) > 0
+    assert int(records["segment_medium_mat_idx"][-1]) == -1
     tracer.stop_pipeline()
 
 

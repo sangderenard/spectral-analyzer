@@ -330,6 +330,7 @@ struct RayRecord {
     int32_t       hit_tri           = -1;
     int32_t       hit_group_id      = -1;  /* tri_param_group_of_tri[hit_tri], or -1 */
     int32_t       mat_idx           = -1;
+    int32_t       segment_medium_mat_idx = -2; /* resolved medium during the incoming segment; -1 exterior, -2 unknown */
     float         bary_u            = 0.f; /* Möller–Trumbore u at hit (STRIKE) */
     float         bary_v            = 0.f; /* Möller–Trumbore v at hit (STRIKE) */
     int32_t       arena_id          = -1;  /* FIELD: which wave arena           */

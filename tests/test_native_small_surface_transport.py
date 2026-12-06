@@ -102,6 +102,7 @@ def test_native_t1_records_index_weighted_optical_path_inside_authored_region():
         strikes = np.flatnonzero(np.asarray(records["kind"]) == 0)
         assert len(strikes) == 1
         index = int(strikes[0])
+        assert int(records["segment_medium_mat_idx"][index]) == int(ids[0])
         assert float(records["path_len"][index]) == pytest.approx(
             1.5 * .002, abs=1e-8)
         amplitude = complex(

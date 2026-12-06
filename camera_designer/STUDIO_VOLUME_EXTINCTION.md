@@ -121,6 +121,10 @@ in-scattering contribution.
 piecewise-constant path integral. It clips a finite world-space segment to
 the grid cells and integrates their authored inverse-metre coefficients;
 native light and camera history can now use the same attenuation law.
+T1 `STRIKE` and `MISS` records now expose `segment_medium_mat_idx` in both
+record drains. `-1` means exterior air; nonnegative values retain the resolved
+material, and `-2` means unresolved. The atmosphere estimator can therefore
+exclude lens and prism interiors from its air-scattering segments.
 
 ## Checks
 

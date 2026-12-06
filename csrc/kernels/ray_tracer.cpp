@@ -20526,6 +20526,11 @@ static void pipeline_intersector(RayPipelineState& ps)
                 rec.interaction_flags = intent.interaction_flags;
                 rec.sensor_origin_y = intent.sensor_origin_y;
                 rec.sensor_origin_z = intent.sensor_origin_z;
+                if (st.studio_regions.empty()) rec.segment_medium_mat_idx = intent.medium_mat_idx;
+                else {
+                    const RtResolvedStudioMedium resolved = studio_region_medium_at(st, pos0, dir);
+                    rec.segment_medium_mat_idx = resolved.valid ? resolved.base_material : -2;
+                }
                 rec.n_bands = std::min((int)intent.amp.size(), st.n_bands);
                 for (int b = 0; b < rec.n_bands; ++b) {
                     rec.amp_re[b] = static_cast<float>(intent.amp[b].real());
@@ -20694,6 +20699,7 @@ static void pipeline_intersector(RayPipelineState& ps)
                 rec.hit_group_id      = (hit_tri >= 0 && (size_t)hit_tri < st.tri_param_group_of_tri.size())
                                         ? st.tri_param_group_of_tri[(size_t)hit_tri] : -1;
                 rec.mat_idx           = tri.mat_idx;
+                rec.segment_medium_mat_idx = segment_base;
                 rec.bary_u            = bu;
                 rec.bary_v            = bv;
                 rec.color_flag        = intent.color_flag;

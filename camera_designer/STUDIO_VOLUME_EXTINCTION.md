@@ -81,6 +81,32 @@ requires the real mesh/SPH contact coupling, a physically owned free-surface
 boundary and the existing material interface law. This seam does not replace
 those with visual liquid blobs or a second simulator.
 
+## Light-table T5 scattering boundary (2026-12-06)
+
+Marble Studio's `native-t5` photo uses `studio_t5_scene.render_native_t5_sensor`
+and the native T1–T5 CPU path, not the GPU ray-field prebuilt interface above.
+Its current world-air term is `RayTracerState::atmo_abs`, applied during T1
+segment propagation in `csrc/kernels/ray_tracer.cpp`. It is absorption only.
+The existing `OpticalMaterial.scatter_albedo` and `hg_g` describe a candidate
+scatter/phase law, and `material_medium.py` preserves explicitly unknown
+coefficients in the central material catalog; neither currently produces a
+native T5 volume event. The coarse-dust material profiles resolve extinction
+only, with no authored scattering/absorption split or angular phase.
+
+T5 presently assumes every connectable `BdptVertexRecord` is a surface hit:
+`t5_connection.h` rejects negative triangle IDs and evaluates surface normals,
+surface material response and area-measure PDFs. Giving a beam a visible
+surface triangle or interpreting an `ExtinctionGrid` cell as emitted light
+would change the transport rather than add atmospheric in-scattering. A real
+T5 trail needs an authored participating-medium coefficient and phase law,
+volume events on actual light or camera paths (including T2/T4-transformed
+segments), and corresponding distance/direction PDFs, geometry, visibility,
+spectral throughput and film response in the T5 connection estimator. The
+scene and worker contracts must carry those medium parameters per shutter
+slice so electrical laser gain and atmosphere stay dynamic. Zero scattering
+must retain the current T5 image. The Phong ribbon can read the same authored
+medium settings as a preview, but it does not substitute for the native bake.
+
 ## Checks
 
 - `python -m pytest tests/test_studio_volume_extinction.py -q`

@@ -760,7 +760,11 @@ struct T5ConnContext {
          * cosine-sampled diffuse edge its reflectance is BRDF*cos/PDF.
          * The strategy density supplies the balance-heuristic weight only.
          * Dividing by it again amplifies long paths as area PDFs shrink. */
-        const double scale = (double)geom * mis_weight;
+        const Eigen::Vector3d camera_point(c.pos[0], c.pos[1], c.pos[2]);
+        const Eigen::Vector3d light_point(l.pos[0], l.pos[1], l.pos[2]);
+        const double air_transmittance = std::exp(
+            -studio_air_depth(*ps->st, camera_point, light_point));
+        const double scale = (double)geom * mis_weight * air_transmittance;
         for (int band = 0; band < n_bands; ++band) {
             const double cb = beta_band_val(c, band);
             const double lb = beta_band_val(l, band);

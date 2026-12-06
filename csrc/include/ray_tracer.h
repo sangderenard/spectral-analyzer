@@ -1104,6 +1104,12 @@ SK_API int ray_tracer_set_studio_spheres(
     const RtStudioSphereRecord* spheres
 );
 
+/* Optional bounded exterior-air extinction, z/y/x float32 cell order. The
+ * caller installs this before starting T1/T5 work. Zero outside the bounds. */
+SK_API int ray_tracer_set_studio_air_extinction(
+    RayTracerState* st, int nx, int ny, int nz,
+    const float* sigma_t_m_inv, const float* bounds_m);
+
 /* Resolve the authored medium at an arbitrary ray-side point. This is the
  * cold/public T3 -> T4 handoff: the caller supplies transport frequencies and
  * receives real/imaginary indices from the exact MatBuf authority, including

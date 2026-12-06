@@ -278,6 +278,10 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
     try:
         # Authored Studio regions currently have no GPU T1/T3 traversal.
         tracer.set_force_cpu_t5(True)
+        if participating_medium is not None:
+            tracer.set_studio_air_extinction(
+                participating_medium.extinction.sigma_t_m_inv,
+                participating_medium.extinction.bounds_m)
         tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
                                wave_cohort_lanes=len(wavelengths), seed=seed)
         from .studio_native_emitters import native_replay_origins
@@ -302,8 +306,9 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
             records = tracer.drain_records(65536)
             if participating_medium is not None and len(records['kind']):
                 from .studio_scattering_segments import pack_exterior_history
-                scatter_chunks.append(pack_exterior_history(records, participating_medium,
-                                                            len(wavelengths)))
+                scatter_chunks.append(pack_exterior_history(
+                    records, participating_medium, len(wavelengths),
+                    native_field_applied=True))
             active_count = tracer.in_flight_count()
             if not active_count and not len(records['kind']):
                 break

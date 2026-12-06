@@ -54,6 +54,7 @@
 #include "thread_pool.h"
 #include "optical_handlers.h"
 #include "bdpt_record.h"
+#include "studio_beam_scatter.h"
 /* t5_hash_grid.h removed — full brute-force GPU path; no hash needed */
 
 #include <mutex>
@@ -680,6 +681,9 @@ struct RayTracerState {
     int                         n_bands = 0;
     Eigen::VectorXd             k_real;      /* 2π f_n / c  (wavenumber, ambient) */
     Eigen::VectorXd             atmo_abs;    /* Np/m per band */
+    std::vector<float>          studio_air_sigma_t; /* optional z/y/x m^-1 */
+    std::array<float, 6>        studio_air_bounds{};
+    int                         studio_air_nx = 0, studio_air_ny = 0, studio_air_nz = 0;
     /* ── Unified material buffer (Phase 2 cutover) ────────────────────────
      * Flat (N_mat * MAX_SPECTRAL_BANDS, 12) float32, identical bytes to the
      * GLSL MatBuf SSBO (binding 10).  Each Triangle::mat_idx selects a
@@ -859,6 +863,18 @@ struct RayTracerState {
         double mean_focus_error = 0.0;
     } camera_event_telemetry;
 };
+
+static double studio_air_depth(const RayTracerState& st,
+                               const Eigen::Vector3d& a,
+                               const Eigen::Vector3d& b)
+{
+    if (st.studio_air_sigma_t.empty()) return 0.0;
+    const double start[3] = {a.x(), a.y(), a.z()};
+    const double end[3] = {b.x(), b.y(), b.z()};
+    return studio_volume_optical_depth(
+        st.studio_air_sigma_t.data(), st.studio_air_bounds.data(),
+        st.studio_air_nx, st.studio_air_ny, st.studio_air_nz, start, end);
+}
 
 static inline uint64_t rt_steady_now_ns()
 {
@@ -4322,6 +4338,7 @@ static inline void propagate_ms(
     const int    scale_t = (ctx && ctx->scale_type == RT_SCALE_WAVE)
                              ? RT_SCALE_WAVE : RT_SCALE_GEOMETRIC;
     const double c       = st.speed_m_s;
+    const double studio_tau = medium_mat_idx < 0 ? studio_air_depth(st, p0, p1) : 0.0;
 
     for (int b = 0; b < n_bands; ++b) {
         double f_hz = st.freq_hz_vec[b];
@@ -4344,7 +4361,7 @@ static inline void propagate_ms(
         double alpha = TWO_PI * f_hz * n_im / c + st.atmo_abs[b];
 
         double kt     = k_ctx * dist;
-        double decay  = std::exp(-alpha * dist);
+        double decay  = std::exp(-alpha * dist - studio_tau);
         double spread;
         if (scale_t == RT_SCALE_WAVE) {
             double r_tot = path_len_start + dist;
@@ -5042,6 +5059,27 @@ int ray_tracer_set_studio_spheres(
         resolved.push_back({center, source.radius, source.owner_triangle});
     }
     st->studio_spheres = std::move(resolved);
+    return SK_OK;
+}
+
+int ray_tracer_set_studio_air_extinction(
+    RayTracerState* st, int nx, int ny, int nz,
+    const float* sigma_t_m_inv, const float* bounds_m)
+{
+    if (!st || !sigma_t_m_inv || !bounds_m) return SK_ERR_NULL_STATE;
+    if (nx < 1 || ny < 1 || nz < 1 || nx > 64 || ny > 64 || nz > 64)
+        return SK_ERR_DIM_MISMATCH;
+    const size_t count = static_cast<size_t>(nx) * ny * nz;
+    for (size_t i = 0; i < count; ++i)
+        if (!std::isfinite(sigma_t_m_inv[i]) || sigma_t_m_inv[i] < 0.f)
+            return SK_ERR_DIM_MISMATCH;
+    for (int k = 0; k < 3; ++k)
+        if (!std::isfinite(bounds_m[k]) || !std::isfinite(bounds_m[k+3])
+            || !(bounds_m[k+3] > bounds_m[k]))
+            return SK_ERR_DIM_MISMATCH;
+    st->studio_air_sigma_t.assign(sigma_t_m_inv, sigma_t_m_inv + count);
+    std::copy(bounds_m, bounds_m + 6, st->studio_air_bounds.begin());
+    st->studio_air_nx = nx; st->studio_air_ny = ny; st->studio_air_nz = nz;
     return SK_OK;
 }
 
@@ -7027,6 +7065,8 @@ static BounceStepResult ray_bounce_step_bdpt(
     double total_path = path_len + t_hit;
     
     /* ─ Phase + atmospheric attenuation along segment ─ */
+    const double studio_tau = current_medium_mat_idx < 0
+        ? studio_air_depth(st, pos, res.hit_pos) : 0.0;
     for (int b = 0; b < n_bands; ++b) {
         double n_re = 1.0, n_im = 0.0;
         if (current_medium_mat_idx >= 0) {
@@ -7039,7 +7079,7 @@ static BounceStepResult ray_bounce_step_bdpt(
         if (current_medium_mat_idx >= 0) {
             alpha += TWO_PI * st.freq_hz_vec[b] * n_im / st.speed_m_s;
         }
-        double atten = std::exp(-alpha * t_hit);
+        double atten = std::exp(-alpha * t_hit - studio_tau);
         double spread = is_backward ? 1.0 : 1.0 / (1.0 + total_path);
         amp[b] *= std::polar(atten * spread, k_medium * t_hit);
     }
@@ -20567,6 +20607,8 @@ static void pipeline_intersector(RayPipelineState& ps)
                 ? std::max(1.0, mat_n_real_for_ray(st, segment_base, path_lane, intent))
                 : 1.0;
             const double tot_len = intent.path_len + path_n * t_event;
+            const double studio_tau = segment_base < 0
+                ? studio_air_depth(st, pos0, event_pos) : 0.0;
 
             for (int b = 0; b < nb; ++b) {
                 double n_re = 1.0, n_im = 0.0;
@@ -20582,7 +20624,7 @@ static void pipeline_intersector(RayPipelineState& ps)
                 double alpha  = st.atmo_abs[b];
                 if (segment_base >= 0)
                     alpha += TWO_PI * frequency_hz * n_im / st.speed_m_s;
-                double atten  = std::exp(-alpha * t_event);
+                double atten  = std::exp(-alpha * t_event - studio_tau);
                 /* Backward (sensor-cast) rays are importance-sampling paths, not
                  * physical power carriers — skip 1/r² spherical spread so they
                  * are not culled by the amplitude threshold before reaching the

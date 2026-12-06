@@ -16,3 +16,9 @@ struct StudioBeamScatterInput {
 
 // Returns Studio photo orientation (down,right,RGB), linear float32.
 std::vector<float> studio_beam_scatter_image(const StudioBeamScatterInput& input);
+
+// The same exact piecewise-constant optical-depth integral used by the
+// scattering estimator, exposed to T1 path propagation and T5 connections.
+double studio_volume_optical_depth(const float* sigma_t, const float* bounds,
+                                   int nx, int ny, int nz,
+                                   const double* start_m, const double* end_m);

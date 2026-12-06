@@ -182,3 +182,10 @@ std::vector<float> studio_beam_scatter_image(const StudioBeamScatterInput& in){
     }
     return image;
 }
+
+double studio_volume_optical_depth(const float* sigma_t, const float* bounds,
+                                   int nx, int ny, int nz,
+                                   const double* start_m, const double* end_m) {
+    const Grid grid{sigma_t, point(bounds), point(bounds+3), nx, ny, nz};
+    return grid.depth(point(start_m), point(end_m));
+}

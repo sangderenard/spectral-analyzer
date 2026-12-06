@@ -68,7 +68,8 @@ def _clip(origin, direction, low, high, limit):
     return near, far
 
 
-def exterior_history_segments(records, medium: ParticipatingMedium):
+def exterior_history_segments(records, medium: ParticipatingMedium, *,
+                              native_field_applied=False):
     """Clip actual STRIKE and MISS records to the medium's world AABB.
 
     Returns one row per nonzero exterior piece. ``amplitude`` is the complex
@@ -119,11 +120,18 @@ def exterior_history_segments(records, medium: ParticipatingMedium):
         if clipped is None:
             continue
         first, last = clipped
+        amplitude = real[i] + 1j * imag[i]
+        if kind[i] == 0 and native_field_applied:
+            # A STRIKE's native beta is at the hit, after this segment's
+            # authored Beer attenuation. Recover its segment-entry beta so
+            # the scattering estimator can attenuate to each sample once.
+            amplitude = amplitude * math.exp(
+                medium.extinction.optical_depth(origin, end[i]))
         pieces.append(dict(record_index=i, kind=int(kind[i]),
                            start_m=(origin + first * ray).tolist(),
                            end_m=(origin + last * ray).tolist(),
                            direction=(ray / np.linalg.norm(ray)).tolist(),
-                           amplitude=(real[i] + 1j * imag[i]).tolist(),
+                           amplitude=amplitude.tolist(),
                            amplitude_at='hit' if kind[i] == 0 else 'exit_origin',
                            side=int(side[i] & 1),
                            sensor_origin_y=float(sy[i]), sensor_origin_z=float(sz[i])))
@@ -296,9 +304,10 @@ def native_single_scatter_sensor_image(camera_segments, light_segments, medium,
         kernel_radius_m=kernel_radius_m)
 
 
-def pack_exterior_history(records, medium, bands):
+def pack_exterior_history(records, medium, bands, *, native_field_applied=False):
     """Bound one native drain chunk, then keep only compact numeric columns."""
-    pieces = exterior_history_segments(records, medium)
+    pieces = exterior_history_segments(
+        records, medium, native_field_applied=native_field_applied)
     def pack(side):
         rows = [row for row in pieces if row['side'] == side]
         geom = np.asarray([[*row['start_m'], *row['end_m']] for row in rows],

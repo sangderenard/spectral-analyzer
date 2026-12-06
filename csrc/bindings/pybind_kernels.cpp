@@ -3643,6 +3643,25 @@ struct PyRayTracer
         if (_pipeline) ray_pipeline_set_force_cpu_t5(_pipeline, v);
     }
 
+    void set_studio_air_extinction(py::array_t<float> sigma,
+                                   py::array_t<float> bounds) {
+        if (!handle) throw std::runtime_error("RayTracer not initialised");
+        if (_pipeline)
+            throw std::runtime_error("Studio air field must be installed before pipeline creation");
+        auto s = sigma.request(), b = bounds.request();
+        if (s.ndim != 3 || b.ndim != 2 || b.shape[0] != 2 || b.shape[1] != 3
+            || s.shape[0] < 1 || s.shape[1] < 1 || s.shape[2] < 1
+            || s.shape[0] > 64 || s.shape[1] > 64 || s.shape[2] > 64
+            || !(sigma.flags() & py::array::c_style)
+            || !(bounds.flags() & py::array::c_style))
+            throw std::invalid_argument("Studio air field requires contiguous z/y/x coefficients and 2x3 bounds");
+        int rc = ray_tracer_set_studio_air_extinction(
+            handle, (int)s.shape[2], (int)s.shape[1], (int)s.shape[0],
+            static_cast<const float*>(s.ptr), static_cast<const float*>(b.ptr));
+        if (rc != SK_OK)
+            throw std::invalid_argument("invalid Studio air extinction field");
+    }
+
     void set_bdpt_connection_record_limit(int cap) {
         if (cap < 0)
             throw std::invalid_argument("connection record limit must be nonnegative");
@@ -8038,6 +8057,10 @@ initialization order coupling with field/display setup.)doc")
              py::arg("v"),
 R"doc(When True, skip the GPU T5 full-connect shader and fall back to CPU run_t5_allpairs().
 Use --no-gpu-t5 to pass this at startup for A/B comparison against the GPU path.)doc")
+        .def("set_studio_air_extinction",
+             &PyRayTracer::set_studio_air_extinction,
+             py::arg("sigma_t_m_inv"), py::arg("bounds_m"),
+R"doc(Install an authored bounded exterior-air extinction field for native T1/T5 transport.)doc")
         .def("set_bdpt_connection_record_limit",
              &PyRayTracer::set_bdpt_connection_record_limit,
              py::arg("limit"),

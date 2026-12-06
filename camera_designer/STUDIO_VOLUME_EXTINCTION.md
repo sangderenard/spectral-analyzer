@@ -138,15 +138,22 @@ response. `BeamIndex` only prunes candidates; exact segment chords decide the
 estimate. The radius is estimator bandwidth in metres, not a physical smoke
 particle or laser diameter. This separate estimator is now attached to an
 opted-in T5 shutter slice: it drains actual T1 histories and adds scattering
-to the linear film image. The unchanged T5 surface-connection image is not
-yet attenuated by this field, so the result is not a complete participating-
-medium path solution or calibrated energy audit.
+to the linear film image. The same bounded field attenuates exterior T1
+segments and visible T5 straight connections. A surface-strike receipt is
+recovered to segment-entry beta before the trail estimator applies its local
+Beer factors, so it does not attenuate that segment twice. This is a
+single-scattering approximation, not a multiple-scattering path solution.
 The 2026-12-06 Python reference measured 7.35 s for 1,000 camera segments
 against 100 light segments at 2 cm bandwidth on this Windows workstation.
 The compiled spatial-hash estimator matched its numeric image, taking 0.024 s
 for that case and 0.979 s for 20,000 camera and 1,000 light segments. A real
 8x8 native T5 fixture scene emitted 40 light and 192 camera segments; the
-opted-in medium added 1.64 linear sensor units to a 71.19-unit base image.
+first trail-only check added 1.64 linear sensor units to a 71.19-unit base
+image. That check predates the native path attenuation described above.
+With the bounded field installed in native T1/T5, the same 8x8 scene measures
+71.19 without the field, 57.49 with 0.2 m^-1 extinction and zero scattering,
+and 59.13 when its scattering fraction is 0.9. A zero-coefficient field is
+pixel-identical to the no-field image in the focused scene test.
 Studio now submits a `participating_medium` declaration for native T5 photos:
 `studio.participating-medium.v1`, uniform `sigma_t_m_inv`, room `bounds_m`,
 `single_scattering_albedo`, `asymmetry_g`, and estimator

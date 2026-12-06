@@ -27,6 +27,12 @@ def test_real_native_t5_slice_adds_only_authored_scattering():
     grid = ExtinctionGrid(np.array([[[.2]]], np.float32),
                           [[0, 0, 0], [2, 3, 3]])
     plain, _ = render_native_t5_sensor(scene, wavelengths, None, roots, **kwargs)
+    zero, _ = render_native_t5_sensor(
+        scene, wavelengths, None, roots,
+        participating_medium=ParticipatingMedium(
+            ExtinctionGrid(np.zeros((1, 1, 1), np.float32),
+                           [[0, 0, 0], [2, 3, 3]]), .9, 0.),
+        scatter_kernel_radius_m=.05, **kwargs)
     dark_scatter, _ = render_native_t5_sensor(
         scene, wavelengths, None, roots,
         participating_medium=ParticipatingMedium(grid, 0., 0.),
@@ -35,8 +41,10 @@ def test_real_native_t5_slice_adds_only_authored_scattering():
         scene, wavelengths, None, roots,
         participating_medium=ParticipatingMedium(grid, .9, 0.),
         scatter_kernel_radius_m=.05, **kwargs)
-    np.testing.assert_array_equal(dark_scatter, plain)
-    assert np.max(scattered - plain) > 0
+    np.testing.assert_array_equal(zero, plain)
+    assert np.max(plain - dark_scatter) > 0
+    assert np.all(dark_scatter <= plain + 1e-7)
+    assert np.max(scattered - dark_scatter) > 0
     assert receipt['single_scatter']['light_segments'] > 0
     assert receipt['single_scatter']['camera_segments'] > 0
 

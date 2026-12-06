@@ -131,6 +131,15 @@ ends at its hit; a miss extends from the recorded escape origin to the box
 exit. The returned amplitude keeps its native record reference point and is
 not silently treated as calibrated radiance. This extraction is the input to
 the still-pending in-scattering estimator.
+The first single-scatter estimator now integrates the traced light segments'
+overlap with a normalized spherical kernel at points along traced camera
+segments. It applies the authored scattering coefficient, HG phase and local
+medium transmittance, then splats through T5's sensor tent and fixed-band film
+response. `BeamIndex` only prunes candidates; exact segment chords decide the
+estimate. The radius is estimator bandwidth in metres, not a physical smoke
+particle or laser diameter. This remains a separate estimator until its T5
+history collection, full path attenuation and Studio exposure contract are
+connected and checked against a real photo.
 
 ## Checks
 

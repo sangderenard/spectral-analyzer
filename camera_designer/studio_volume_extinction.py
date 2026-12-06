@@ -122,6 +122,16 @@ class ExtinctionGrid:
     def transmittance(self, start_m, end_m):
         return math.exp(-self.optical_depth(start_m, end_m))
 
+    def coefficient_at(self, position_m):
+        point = np.asarray(position_m, np.float64)
+        if point.shape != (3,) or not np.isfinite(point).all():
+            raise ValueError('volume coefficient lookup needs a finite world xyz point')
+        low, high = np.asarray(self.bounds_m, np.float64)
+        if np.any(point < low) or np.any(point >= high):
+            return 0.
+        cell = np.floor((point - low) / (high - low) * self.sigma_t_m_inv.shape[::-1]).astype(int)
+        return float(self.sigma_t_m_inv[cell[2], cell[1], cell[0]])
+
     @classmethod
     def from_material_density_sampler(cls, database, material_name, sample_at, bounds_m,
                                       dimensions_xyz, *, wavelengths_m, allow_approximation=False):

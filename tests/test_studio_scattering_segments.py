@@ -1,7 +1,9 @@
 import numpy as np
 import pytest
 
-from camera_designer.studio_scattering_segments import exterior_history_segments
+from camera_designer.studio_scattering_segments import (exterior_history_segments,
+    BeamIndex, single_scatter_at, single_scatter_along_camera_segment,
+    single_scatter_sensor_image)
 from camera_designer.studio_volume_extinction import ExtinctionGrid, ParticipatingMedium
 
 
@@ -29,3 +31,75 @@ def test_native_history_clips_surface_miss_and_excludes_glass():
     records['dir'][1] = [0, 2, 0]
     with pytest.raises(ValueError, match='unit ray'):
         exterior_history_segments(records, medium)
+
+
+def test_single_scatter_uses_traced_beam_energy_optical_depth_and_phase():
+    grid = ExtinctionGrid([[[.2]]], [[-1, -1, -1], [1, 1, 1]])
+    medium = ParticipatingMedium(grid, .75, 0.)
+    beam = dict(start_m=[-.5, 0, 0], end_m=[.5, 0, 0],
+                amplitude=[2+0j, 0j, 0j], side=0)
+    radius = .1
+    actual = single_scatter_at([0, 0, 0], [0, 1, 0], [beam], medium,
+                               kernel_radius_m=radius)
+    expected = (2 * (2*radius) * 3/(4*np.pi*radius**3)
+                * np.exp(-.2*.5) * .2*.75 / (4*np.pi))
+    assert actual == pytest.approx([expected, 0, 0], rel=1e-6)
+    assert single_scatter_at([0, .2, 0], [0, 1, 0], [beam], medium,
+                             kernel_radius_m=radius).sum() == 0
+    assert single_scatter_at([0, 0, 0], [0, 1, 0], [beam],
+                             ParticipatingMedium(grid, 0, 0), kernel_radius_m=radius).sum() == 0
+    beam['amplitude'][0] *= 3
+    assert single_scatter_at([0, 0, 0], [0, 1, 0], [beam], medium,
+                             kernel_radius_m=radius)[0] == pytest.approx(3*expected)
+    indexed = BeamIndex([beam], radius)
+    for point in ([0, 0, 0], [.48, .05, 0], [.2, .2, 0]):
+        np.testing.assert_allclose(single_scatter_at(point, [0, 1, 0], indexed,
+            medium, kernel_radius_m=radius), single_scatter_at(point, [0, 1, 0],
+            [beam], medium, kernel_radius_m=radius))
+    forward = ParticipatingMedium(grid, .75, .6)
+    assert single_scatter_at([0, 0, 0], [1, 0, 0], [beam], forward,
+                             kernel_radius_m=radius)[0] > single_scatter_at(
+                                 [0, 0, 0], [-1, 0, 0], [beam], forward,
+                                 kernel_radius_m=radius)[0]
+
+
+def test_traced_camera_path_integrates_only_its_visible_air_segment():
+    grid = ExtinctionGrid([[[.2]]], [[-1, -1, -1], [1, 1, 1]])
+    medium = ParticipatingMedium(grid, .75, 0)
+    beam = dict(start_m=[-.5, 0, 0], end_m=[.5, 0, 0],
+                amplitude=[2+0j, 0j, 0j], side=0)
+    camera = dict(start_m=[0, -.5, 0], end_m=[0, .5, 0],
+                  amplitude=[1+0j, 0j, 0j], side=1)
+    value = single_scatter_along_camera_segment(camera, [beam], medium,
+                                                kernel_radius_m=.1)
+    assert value[0] > 0 and value[1:].sum() == 0
+    camera['amplitude'][0] *= 2
+    np.testing.assert_allclose(single_scatter_along_camera_segment(
+        camera, [beam], medium, kernel_radius_m=.1), value*2)
+    camera['start_m'][2] = camera['end_m'][2] = .2
+    assert single_scatter_along_camera_segment(camera, [beam], medium,
+                                               kernel_radius_m=.1).sum() == 0
+    with pytest.raises(ValueError, match='positive metres'):
+        single_scatter_along_camera_segment(camera, [beam], medium,
+                                            kernel_radius_m=0)
+
+
+def test_single_scatter_sensor_uses_t5_pixel_tent_and_film_response():
+    medium = ParticipatingMedium(ExtinctionGrid([[[.2]]],
+        [[-1, -1, -1], [1, 1, 1]]), .75, 0)
+    beam = dict(start_m=[-.5, 0, 0], end_m=[.5, 0, 0],
+                amplitude=[2+0j, 0j, 0j], side=0)
+    camera = dict(start_m=[0, -.5, 0], end_m=[0, .5, 0],
+                  amplitude=[1+0j, 0j, 0j], side=1,
+                  sensor_origin_y=0., sensor_origin_z=0.)
+    weights = [[.25, .5, .75], [0, 1, 0], [0, 0, 1]]
+    image = single_scatter_sensor_image([camera], [beam], medium, weights,
+        resolution=5, sensor_half_width_m=.5, sensor_half_height_m=.5,
+        kernel_radius_m=.1)
+    assert image.shape == (5, 5, 3)
+    assert np.count_nonzero(image) == 3
+    np.testing.assert_allclose(image[2, 2]/image[2, 2, 0], [1, 2, 3])
+    assert single_scatter_sensor_image([camera], [beam],
+        ParticipatingMedium(medium.extinction, 0, 0), weights,
+        resolution=5, sensor_half_width_m=.5, sensor_half_height_m=.5,
+        kernel_radius_m=.1).sum() == 0

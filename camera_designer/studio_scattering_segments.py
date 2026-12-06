@@ -12,6 +12,45 @@ import numpy as np
 from .studio_volume_extinction import ParticipatingMedium
 
 
+class BeamIndex:
+    """Spatial candidate index; exact segment chords remain the estimator."""
+
+    def __init__(self, segments, kernel_radius_m):
+        from scipy.spatial import cKDTree
+        radius = float(kernel_radius_m)
+        if not math.isfinite(radius) or radius <= 0:
+            raise ValueError('beam index needs positive estimator bandwidth')
+        self.segments = list(segments)
+        self.kernel_radius_m = radius
+        self.bands = len(self.segments[0]['amplitude']) if self.segments else 0
+        centers, owners = [], []
+        for index, segment in enumerate(self.segments):
+            start = np.asarray(segment['start_m'], np.float64)
+            end = np.asarray(segment['end_m'], np.float64)
+            if start.shape != (3,) or end.shape != (3,) or not np.isfinite([*start, *end]).all():
+                raise ValueError('beam index needs finite world segments')
+            length = float(np.linalg.norm(end-start))
+            if length == 0:
+                continue
+            count = max(1, math.ceil(length/(2*radius)))
+            if len(centers) + count > 2_000_000:
+                raise ValueError('beam index exceeds two million segment samples')
+            centers.extend(start + ((i+.5)/count)*(end-start) for i in range(count))
+            owners.extend([index]*count)
+        self._owners = np.asarray(owners, np.int32)
+        self._tree = cKDTree(np.asarray(centers).reshape(-1, 3)) if centers else None
+        self._query_radius = 2*radius
+
+    def __len__(self):
+        return len(self.segments)
+
+    def candidates(self, point):
+        if self._tree is None:
+            return []
+        indices = self._tree.query_ball_point(point, self._query_radius)
+        return [self.segments[int(i)] for i in np.unique(self._owners[indices])]
+
+
 def _clip(origin, direction, low, high, limit):
     near, far = 0., float(limit)
     for axis in range(3):
@@ -89,3 +128,141 @@ def exterior_history_segments(records, medium: ParticipatingMedium):
                            side=int(side[i] & 1),
                            sensor_origin_y=float(sy[i]), sensor_origin_z=float(sz[i])))
     return pieces
+
+
+def single_scatter_at(point_m, direction_to_camera, light_segments, medium,
+                      *, kernel_radius_m):
+    """Native light-beam density estimate of single-scattered spectral light.
+
+    A normalized spherical kernel integrates each *traced* light segment's
+    overlap with a ball around the camera path point. The kernel radius is
+    estimator bandwidth in metres, not aerosol particle size or beam diameter.
+    The caller integrates this value along a traced camera segment.
+    """
+    if not isinstance(medium, ParticipatingMedium):
+        raise TypeError('single scattering needs an authored medium')
+    radius = float(kernel_radius_m)
+    if not math.isfinite(radius) or radius <= 0:
+        raise ValueError('single-scatter kernel radius must be positive metres')
+    point = np.asarray(point_m, np.float64)
+    view = np.asarray(direction_to_camera, np.float64)
+    if (point.shape != (3,) or view.shape != (3,) or not np.isfinite(point).all()
+            or not np.isfinite(view).all() or not math.isclose(float(np.linalg.norm(view)), 1., rel_tol=1e-5)):
+        raise ValueError('single-scatter point and view direction are invalid')
+    if not light_segments:
+        return np.zeros(0, np.float64)
+    if (isinstance(light_segments, BeamIndex)
+            and light_segments.kernel_radius_m != radius):
+        raise ValueError('beam index and scattering kernel radii differ')
+    bands = light_segments.bands if isinstance(light_segments, BeamIndex) else len(light_segments[0]['amplitude'])
+    result = np.zeros(bands, np.float64)
+    sigma_s = medium.extinction.coefficient_at(point) * medium.single_scattering_albedo
+    if sigma_s == 0:
+        return result
+    kernel = 3. / (4. * math.pi * radius**3)
+    candidates = (light_segments.candidates(point) if isinstance(light_segments, BeamIndex)
+                  else light_segments)
+    for segment in candidates:
+        if segment['side'] != 0:
+            raise ValueError('single-scatter light input contains a camera path')
+        p0 = np.asarray(segment['start_m'], np.float64)
+        p1 = np.asarray(segment['end_m'], np.float64)
+        delta = p1 - p0
+        length = float(np.linalg.norm(delta))
+        if length <= 0:
+            continue
+        direction = delta / length
+        along = float(np.dot(point - p0, direction))
+        perp2 = float(np.dot(point - p0, point - p0) - along**2)
+        if perp2 >= radius**2:
+            continue
+        half = math.sqrt(max(0., radius**2 - max(0., perp2)))
+        begin = max(0., along - half)
+        end = min(length, along + half)
+        if end <= begin:
+            continue
+        amplitude = np.asarray(segment['amplitude'], np.complex128)
+        if amplitude.shape != (bands,) or not np.isfinite(amplitude).all():
+            raise ValueError('light segment amplitude is not finite fixed-band transport')
+        middle = p0 + .5 * (begin + end) * direction
+        attenuation = medium.extinction.transmittance(p0, middle)
+        result += (np.abs(amplitude) * (end - begin) * kernel * attenuation
+                   * sigma_s * medium.phase(float(np.clip(np.dot(direction, view), -1., 1.))))
+    return result
+
+
+def single_scatter_along_camera_segment(camera_segment, light_segments, medium,
+                                        *, kernel_radius_m):
+    """Integrate one T1 camera path piece through the authored medium."""
+    if not math.isfinite(kernel_radius_m) or kernel_radius_m <= 0:
+        raise ValueError('single-scatter kernel radius must be positive metres')
+    if camera_segment['side'] != 1:
+        raise ValueError('single-scatter camera input is not a camera path')
+    start = np.asarray(camera_segment['start_m'], np.float64)
+    end = np.asarray(camera_segment['end_m'], np.float64)
+    delta = end - start
+    length = float(np.linalg.norm(delta))
+    bands = len(camera_segment['amplitude'])
+    result = np.zeros(bands, np.float64)
+    if length == 0 or not light_segments or medium.single_scattering_albedo == 0:
+        return result
+    direction = delta / length
+    steps = max(1, math.ceil(length / (kernel_radius_m * .5)))
+    step = length / steps
+    beta = np.abs(np.asarray(camera_segment['amplitude'], np.complex128))
+    if beta.shape != (bands,) or not np.isfinite(beta).all():
+        raise ValueError('camera segment amplitude is not finite fixed-band transport')
+    for i in range(steps):
+        point = start + (i + .5) * step * direction
+        light = single_scatter_at(point, -direction, light_segments, medium,
+                                  kernel_radius_m=kernel_radius_m)
+        if light.shape != result.shape:
+            raise ValueError('light and camera paths have different spectral lanes')
+        result += beta * light * medium.extinction.transmittance(start, point) * step
+    return result
+
+
+def single_scatter_sensor_image(camera_segments, light_segments, medium,
+                                film_weights, *, resolution, sensor_half_width_m,
+                                sensor_half_height_m, kernel_radius_m):
+    """Splat one-scatter transport with T5's normalized 2x2 sensor tent.
+
+    ``film_weights`` is the installed observer's fixed-band RGB response.
+    The returned orientation is the Studio photo's (down, right, RGB).
+    """
+    weights = np.asarray(film_weights, np.float64)
+    if (type(resolution) is not int or not 1 <= resolution <= 4096
+            or not math.isfinite(sensor_half_width_m) or sensor_half_width_m <= 0
+            or not math.isfinite(sensor_half_height_m) or sensor_half_height_m <= 0
+            or weights.ndim != 2 or weights.shape[1] != 3 or not np.isfinite(weights).all()
+            or np.any(weights < 0)):
+        raise ValueError('single-scatter sensor needs finite fixed-band film geometry')
+    image = np.zeros((resolution, resolution, 3), np.float64)
+    indexed = (light_segments if isinstance(light_segments, BeamIndex)
+               else BeamIndex(light_segments, kernel_radius_m))
+    for camera in camera_segments:
+        spectrum = single_scatter_along_camera_segment(camera, indexed, medium,
+                                                       kernel_radius_m=kernel_radius_m)
+        if spectrum.shape != (len(weights),):
+            raise ValueError('single-scatter film and path bands differ')
+        rgb = spectrum @ weights
+        if not np.any(rgb > 0):
+            continue
+        fy = ((camera['sensor_origin_y'] + sensor_half_width_m)
+              * resolution / (2 * sensor_half_width_m) - .5)
+        fz = ((camera['sensor_origin_z'] + sensor_half_height_m)
+              * resolution / (2 * sensor_half_height_m) - .5)
+        y0, z0 = math.floor(fy), math.floor(fz)
+        targets = []
+        for dy in (0, 1):
+            for dz in (0, 1):
+                y, z = y0 + dy, z0 + dz
+                if 0 <= y < resolution and 0 <= z < resolution:
+                    weight = max(0., 1. - abs(y-fy)) * max(0., 1. - abs(z-fz))
+                    if weight > 0:
+                        targets.append((y, z, weight))
+        total = sum(weight for _, _, weight in targets)
+        if total > 0:
+            for y, z, weight in targets:
+                image[y, z] += rgb * weight / total
+    return image.transpose(1, 0, 2).astype(np.float32)

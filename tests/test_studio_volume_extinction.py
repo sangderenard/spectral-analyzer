@@ -27,6 +27,14 @@ def test_native_cpu_grid_path_integrates_cells_and_vacuum_exactly():
         grid.optical_depth([0, float('nan'), 0], [1, 1, 1])
 
 
+def test_upper_inside_float_stays_in_last_cell():
+    grid = ExtinctionGrid([[[.2, .8]]], [[-1, -1, -1], [1, 1, 1]])
+    inside = np.nextafter(1., -np.inf)
+    assert grid.coefficient_at([inside, 0, 0]) == pytest.approx(.8)
+    assert grid.coefficient_at([1., 0, 0]) == 0.
+    assert grid.optical_depth([0., 0, 0], [inside, 0, 0]) == pytest.approx(.8 * inside)
+
+
 @pytest.mark.parametrize('albedo,g', [(float('nan'), 0), (2, 0), (-.1, 0),
                                      (.5, 1), (.5, -1), (.5, float('inf'))])
 def test_particulate_medium_rejects_undefined_scattering_law(albedo, g):

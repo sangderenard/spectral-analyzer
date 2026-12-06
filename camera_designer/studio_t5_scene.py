@@ -231,6 +231,7 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
                             camera: dict, sensor_resolution: int,
                             film_response: dict, max_bounces: int,
                             exposure_weight: float, seed: int,
+                            participating_medium=None, scatter_kernel_radius_m=None,
                             timeout_s: float = 420.):
     """Expose one Studio shutter slice on the exact native T2/T4 T5 camera.
 
@@ -250,6 +251,12 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
             or type(seed) is not int or not 0 <= seed <= 2147483647
             or not np.isfinite(timeout_s) or timeout_s <= 0):
         raise ValueError('invalid native Studio T5 shutter slice')
+    if participating_medium is not None:
+        from .studio_volume_extinction import ParticipatingMedium
+        if (not isinstance(participating_medium, ParticipatingMedium)
+                or scatter_kernel_radius_m is None or not np.isfinite(scatter_kernel_radius_m)
+                or not 1e-4 <= scatter_kernel_radius_m <= 1.):
+            raise ValueError('native T5 scattering needs a participating medium and bounded kernel radius')
     active = roots[roots[:, 10] > 0]
     if not len(active):
         return np.zeros((sensor_resolution, sensor_resolution, 3), np.float32), {
@@ -287,12 +294,23 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         if submitted != sensor_resolution * sensor_resolution * len(wavelengths):
             raise RuntimeError('native Studio T5 camera did not submit every spectral sensor site')
         deadline = time.monotonic() + timeout_s
-        while tracer.in_flight_count():
-            # These are publication diagnostics; T5 keeps its own path ledger.
-            tracer.drain_records(65536)
+        scatter_chunks = []
+        while True:
+            active_count = tracer.in_flight_count()
+            if not active_count and participating_medium is None:
+                break
+            records = tracer.drain_records(65536)
+            if participating_medium is not None and len(records['kind']):
+                from .studio_scattering_segments import pack_exterior_history
+                scatter_chunks.append(pack_exterior_history(records, participating_medium,
+                                                            len(wavelengths)))
+            active_count = tracer.in_flight_count()
+            if not active_count and not len(records['kind']):
+                break
             if time.monotonic() >= deadline:
                 raise TimeoutError('native Studio T5 shutter slice exceeded transport deadline')
-            time.sleep(.001)
+            if active_count:
+                time.sleep(.001)
         tracer.signal_flash_dispatched()
         tracer.signal_sensor_dispatched()
         tracer.join_t5()
@@ -305,7 +323,35 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         # Native readback has already reversed its film-right axis.  Its
         # remaining axes are (right, up); Studio photos are (down, right).
         image = image.transpose(1, 0, 2).copy()
-        return image, {'emitter_roots': len(active), 'sensor_roots': submitted,
-                       't5_fired': int(latch['t5_fired'])}
+        receipt = {'emitter_roots': len(active), 'sensor_roots': submitted,
+                   't5_fired': int(latch['t5_fired'])}
+        if participating_medium is not None and participating_medium.single_scattering_albedo > 0:
+            from .marble_color_profile import response_matrix
+            from .spectral_sensor_basis import FIXED3_WAVELENGTHS_NM
+            from .studio_scattering_segments import native_single_scatter_packed
+            nm = np.asarray(FIXED3_WAVELENGTHS_NM, np.float64)
+            order = [int(np.flatnonzero(np.isclose(nm, w*1000, rtol=0, atol=1e-6))[0])
+                     for w in wavelengths]
+            weights = np.asarray(response_matrix(film_response).T, np.float64)[order]
+            if scatter_chunks:
+                packed = tuple(np.concatenate([chunk[k] for chunk in scatter_chunks], axis=0)
+                               for k in range(5))
+            else:
+                packed = (np.empty((0, 6), np.float64), np.empty((0, len(wavelengths)), np.float64),
+                          np.empty((0, 6), np.float64), np.empty((0, len(wavelengths)), np.float64),
+                          np.empty((0, 2), np.float64))
+            half = float(camera.get('focal_length_m', .05)) * np.tan(
+                np.deg2rad(float(camera['fov_degrees']))*.5)
+            scatter = native_single_scatter_packed(packed, participating_medium, weights,
+                resolution=sensor_resolution, sensor_half_width_m=half,
+                sensor_half_height_m=half, kernel_radius_m=scatter_kernel_radius_m)
+            image += scatter
+            if not np.isfinite(image).all():
+                raise RuntimeError('native T5 scattering produced nonfinite film exposure')
+            receipt['single_scatter'] = {
+                'light_segments': len(packed[0]), 'camera_segments': len(packed[2]),
+                'kernel_radius_m': float(scatter_kernel_radius_m),
+                'medium': participating_medium.metadata()}
+        return image, receipt
     finally:
         tracer.stop_pipeline()

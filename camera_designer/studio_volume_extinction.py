@@ -115,6 +115,7 @@ class ExtinctionGrid:
         if not np.any(inside):
             return 0.
         cell = np.floor((mids[inside] - lo) / (hi - lo) * dimensions).astype(np.int64)
+        cell = np.minimum(cell, dimensions - 1)
         indices = cell[:, [2, 1, 0]]
         sigma = self.sigma_t_m_inv[indices[:, 0], indices[:, 1], indices[:, 2]].astype(np.float64)
         return float(np.dot(sigma, np.diff(cuts)[inside]) * length)
@@ -129,7 +130,9 @@ class ExtinctionGrid:
         low, high = np.asarray(self.bounds_m, np.float64)
         if np.any(point < low) or np.any(point >= high):
             return 0.
-        cell = np.floor((point - low) / (high - low) * self.sigma_t_m_inv.shape[::-1]).astype(int)
+        dimensions = np.asarray(self.sigma_t_m_inv.shape[::-1], dtype=int)
+        cell = np.floor((point - low) / (high - low) * dimensions).astype(int)
+        cell = np.minimum(cell, dimensions - 1)
         return float(self.sigma_t_m_inv[cell[2], cell[1], cell[0]])
 
     @classmethod
@@ -193,7 +196,7 @@ class ParticipatingMedium:
         return dict(schema=SCATTER_SCHEMA, extinction=self.extinction.metadata(),
                     single_scattering_albedo=self.single_scattering_albedo,
                     asymmetry_g=self.asymmetry_g,
-                    semantics='authored extinction split and Henyey-Greenstein phase; no scattering contribution implied without a transport integrator')
+                    semantics='authored extinction split and Henyey-Greenstein phase; transport contribution depends on the selected integrator')
 
 
 def from_payload(config, payload):

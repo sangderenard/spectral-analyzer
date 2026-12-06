@@ -129,21 +129,24 @@ exclude lens and prism interiors from its air-scattering segments.
 light and camera records to the authored atmosphere bounds. A surface strike
 ends at its hit; a miss extends from the recorded escape origin to the box
 exit. The returned amplitude keeps its native record reference point and is
-not silently treated as calibrated radiance. This extraction is the input to
-the still-pending in-scattering estimator.
+not silently treated as calibrated radiance.
 The first single-scatter estimator now integrates the traced light segments'
 overlap with a normalized spherical kernel at points along traced camera
 segments. It applies the authored scattering coefficient, HG phase and local
 medium transmittance, then splats through T5's sensor tent and fixed-band film
 response. `BeamIndex` only prunes candidates; exact segment chords decide the
 estimate. The radius is estimator bandwidth in metres, not a physical smoke
-particle or laser diameter. This remains a separate estimator until its T5
-history collection, full path attenuation and Studio exposure contract are
-connected and checked against a real photo.
+particle or laser diameter. This separate estimator is now attached to an
+opted-in T5 shutter slice: it drains actual T1 histories and adds scattering
+to the linear film image. The unchanged T5 surface-connection image is not
+yet attenuated by this field, so the result is not a complete participating-
+medium path solution or calibrated energy audit.
 The 2026-12-06 Python reference measured 7.35 s for 1,000 camera segments
 against 100 light segments at 2 cm bandwidth on this Windows workstation.
-That would exceed the native photo deadline at a full sensor resolution;
-the production bake needs a compiled/batched version before it is enabled.
+The compiled spatial-hash estimator matched its numeric image, taking 0.024 s
+for that case and 0.979 s for 20,000 camera and 1,000 light segments. A real
+8x8 native T5 fixture scene emitted 40 light and 192 camera segments; the
+opted-in medium added 1.64 linear sensor units to a 71.19-unit base image.
 
 ## Checks
 

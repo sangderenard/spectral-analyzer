@@ -3,8 +3,42 @@ import pytest
 
 from camera_designer.studio_scattering_segments import (exterior_history_segments,
     BeamIndex, single_scatter_at, single_scatter_along_camera_segment,
-    single_scatter_sensor_image)
+    single_scatter_sensor_image, native_single_scatter_sensor_image,
+    pack_exterior_history)
 from camera_designer.studio_volume_extinction import ExtinctionGrid, ParticipatingMedium
+
+
+def test_real_native_t5_slice_adds_only_authored_scattering():
+    pytest.importorskip('_spectral_kernels')
+    from tests.test_studio_native_emitters import fixture
+    from camera_designer.studio_native_emitters import native_emissive_sources
+    from camera_designer.studio_t5_scene import render_native_t5_sensor
+
+    base = fixture((0., 5., 0.))
+    scene = (*base, None, None, (np.array([0., 0., 0.], np.float32),
+                                  np.array([2., 3., 3.], np.float32)), None)
+    wavelengths = [.45, .55, .65]
+    roots = native_emissive_sources(scene, wavelengths, ray_budget=120)
+    camera = dict(eye_m=[2., 1., 1.], target_m=[0., 1., 1.],
+                  up_m=[0., 1., 0.], fov_degrees=50.,
+                  focal_length_m=.05, aperture_radius_m=.001)
+    kwargs = dict(camera=camera, sensor_resolution=8, film_response=None,
+                  max_bounces=1, exposure_weight=.1, seed=42, timeout_s=30.)
+    grid = ExtinctionGrid(np.array([[[.2]]], np.float32),
+                          [[0, 0, 0], [2, 3, 3]])
+    plain, _ = render_native_t5_sensor(scene, wavelengths, None, roots, **kwargs)
+    dark_scatter, _ = render_native_t5_sensor(
+        scene, wavelengths, None, roots,
+        participating_medium=ParticipatingMedium(grid, 0., 0.),
+        scatter_kernel_radius_m=.05, **kwargs)
+    scattered, receipt = render_native_t5_sensor(
+        scene, wavelengths, None, roots,
+        participating_medium=ParticipatingMedium(grid, .9, 0.),
+        scatter_kernel_radius_m=.05, **kwargs)
+    np.testing.assert_array_equal(dark_scatter, plain)
+    assert np.max(scattered - plain) > 0
+    assert receipt['single_scatter']['light_segments'] > 0
+    assert receipt['single_scatter']['camera_segments'] > 0
 
 
 def test_native_history_clips_surface_miss_and_excludes_glass():
@@ -28,6 +62,10 @@ def test_native_history_clips_surface_miss_and_excludes_glass():
     assert pieces[1]['end_m'] == pytest.approx([.5, 1, .5])
     assert pieces[1]['side'] == 1
     assert pieces[1]['sensor_origin_y'] == pytest.approx(.1)
+    lg, lb, cg, cb, sensor = pack_exterior_history(records, medium, 3)
+    assert lg.shape == (1, 6) and cg.shape == (1, 6)
+    assert lb[0, 0] == 2 and cb[0, 0] == 3
+    np.testing.assert_allclose(sensor, [[.1, -.1]])
     records['dir'][1] = [0, 2, 0]
     with pytest.raises(ValueError, match='unit ray'):
         exterior_history_segments(records, medium)
@@ -103,3 +141,25 @@ def test_single_scatter_sensor_uses_t5_pixel_tent_and_film_response():
         ParticipatingMedium(medium.extinction, 0, 0), weights,
         resolution=5, sensor_half_width_m=.5, sensor_half_height_m=.5,
         kernel_radius_m=.1).sum() == 0
+
+
+def test_compiled_scattering_matches_reference_across_grid_cells():
+    pytest.importorskip('_spectral_kernels')
+    medium = ParticipatingMedium(ExtinctionGrid([[[.1, .3]]],
+        [[-1, -1, -1], [1, 1, 1]]), .6, .4)
+    beams = [dict(start_m=[-.5, .01, 0], end_m=[.5, .01, 0],
+                  amplitude=[2+0j, 0j, 0j], side=0),
+             dict(start_m=[-.3, -.1, .15], end_m=[.7, .1, .15],
+                  amplitude=[0j, 3+0j, 0j], side=0)]
+    cameras = [dict(start_m=[0, -.5, 0], end_m=[0, .5, 0],
+                    amplitude=[1+0j, 1+0j, 0j], side=1,
+                    sensor_origin_y=0., sensor_origin_z=0.),
+               dict(start_m=[.2, -.5, .15], end_m=[.2, .5, .15],
+                    amplitude=[1+0j, 1+0j, 0j], side=1,
+                    sensor_origin_y=.1, sensor_origin_z=.1)]
+    film = np.eye(3)
+    kwargs = dict(resolution=5, sensor_half_width_m=.5,
+                  sensor_half_height_m=.5, kernel_radius_m=.1)
+    reference = single_scatter_sensor_image(cameras, beams, medium, film, **kwargs)
+    compiled = native_single_scatter_sensor_image(cameras, beams, medium, film, **kwargs)
+    np.testing.assert_allclose(compiled, reference, rtol=2e-6, atol=2e-7)

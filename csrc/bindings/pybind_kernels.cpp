@@ -30,6 +30,7 @@
 #include "optical_handlers.h"
 #include "exposure_backend.h"
 #include "ray_pipeline.h"
+#include "studio_beam_scatter.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/complex.h>
@@ -50,6 +51,67 @@
 #include <vector>
 
 namespace py = pybind11;
+
+static py::array_t<float> studio_beam_scatter_py(
+    py::array_t<double, py::array::c_style | py::array::forcecast> light_geom,
+    py::array_t<double, py::array::c_style | py::array::forcecast> light_beta,
+    py::array_t<double, py::array::c_style | py::array::forcecast> camera_geom,
+    py::array_t<double, py::array::c_style | py::array::forcecast> camera_beta,
+    py::array_t<double, py::array::c_style | py::array::forcecast> camera_sensor,
+    py::array_t<float, py::array::c_style | py::array::forcecast> sigma_t,
+    py::array_t<float, py::array::c_style | py::array::forcecast> bounds,
+    py::array_t<double, py::array::c_style | py::array::forcecast> film,
+    double albedo, double asymmetry_g, double radius_m,
+    int resolution, double half_width_m, double half_height_m)
+{
+    const auto lg=light_geom.request(),lb=light_beta.request();
+    const auto cg=camera_geom.request(),cb=camera_beta.request();
+    const auto cs=camera_sensor.request(),st=sigma_t.request();
+    const auto bo=bounds.request(),fw=film.request();
+    if(lg.ndim!=2||lg.shape[1]!=6||lb.ndim!=2||lb.shape[0]!=lg.shape[0]||
+       cg.ndim!=2||cg.shape[1]!=6||cb.ndim!=2||cb.shape[0]!=cg.shape[0]||
+       cb.shape[1]!=lb.shape[1]||cs.ndim!=2||cs.shape[0]!=cg.shape[0]||cs.shape[1]!=2||
+       fw.ndim!=2||fw.shape[0]!=lb.shape[1]||fw.shape[1]!=3||
+       st.ndim!=3||bo.ndim!=2||bo.shape[0]!=2||bo.shape[1]!=3||
+       lg.shape[0]>262144||cg.shape[0]>2000000||lb.shape[1]<1||lb.shape[1]>32||
+       st.shape[0]<1||st.shape[1]<1||st.shape[2]<1||
+       st.shape[0]>64||st.shape[1]>64||st.shape[2]>64||
+       resolution<1||resolution>4096||!std::isfinite(albedo)||albedo<0||albedo>1||
+       !std::isfinite(asymmetry_g)||asymmetry_g<=-1||asymmetry_g>=1||
+       !std::isfinite(radius_m)||radius_m<1e-4||radius_m>1.||
+       !std::isfinite(half_width_m)||half_width_m<=0||
+       !std::isfinite(half_height_m)||half_height_m<=0)
+        throw std::invalid_argument("invalid native Studio scattering arrays or optical parameters");
+    auto finite_array=[](const double* p,size_t n,bool positive){
+        for(size_t i=0;i<n;++i)if(!std::isfinite(p[i])||(positive&&p[i]<0))return false;
+        return true;
+    };
+    const double* lgeom=static_cast<const double*>(lg.ptr);
+    const double* lpower=static_cast<const double*>(lb.ptr);
+    const double* cgeom=static_cast<const double*>(cg.ptr);
+    const double* cpower=static_cast<const double*>(cb.ptr);
+    const double* sensor=static_cast<const double*>(cs.ptr);
+    const double* weights=static_cast<const double*>(fw.ptr);
+    const float* density=static_cast<const float*>(st.ptr);
+    const float* box=static_cast<const float*>(bo.ptr);
+    if(!finite_array(lgeom,(size_t)lg.size,false)||!finite_array(lpower,(size_t)lb.size,true)||
+       !finite_array(cgeom,(size_t)cg.size,false)||!finite_array(cpower,(size_t)cb.size,true)||
+       !finite_array(sensor,(size_t)cs.size,false)||!finite_array(weights,(size_t)fw.size,true))
+        throw std::invalid_argument("native Studio scattering inputs must be finite and nonnegative where optical energy");
+    for(py::ssize_t i=0;i<st.size;++i)if(!std::isfinite(density[i])||density[i]<0)
+        throw std::invalid_argument("native Studio scattering extinction must be finite nonnegative m^-1");
+    for(int k=0;k<3;++k)if(!std::isfinite(box[k])||!std::isfinite(box[k+3])||box[k+3]<=box[k])
+        throw std::invalid_argument("native Studio scattering bounds must increase in world metres");
+    StudioBeamScatterInput input{lgeom,lpower,cgeom,cpower,sensor,density,box,weights,
+        (int)lg.shape[0],(int)cg.shape[0],(int)lb.shape[1],
+        (int)st.shape[2],(int)st.shape[1],(int)st.shape[0],resolution,
+        albedo,asymmetry_g,radius_m,half_width_m,half_height_m};
+    std::vector<float> result;
+    {py::gil_scoped_release release;result=studio_beam_scatter_image(input);}
+    py::array_t<float> out({resolution,resolution,3});
+    std::memcpy(out.mutable_data(),result.data(),result.size()*sizeof(float));
+    return out;
+}
 
 static py::tuple estimate_lens_camera_jacobians_py(
     py::array_t<float, py::array::c_style | py::array::forcecast> payload,
@@ -6823,6 +6885,15 @@ struct PyAcousticAMR
 PYBIND11_MODULE(_spectral_kernels, m)
 {
     m.doc() = "Spectral-analyzer C serial kernel extensions";
+
+    m.def("studio_beam_scatter_image", &studio_beam_scatter_py,
+          py::arg("light_geom"), py::arg("light_beta"),
+          py::arg("camera_geom"), py::arg("camera_beta"),
+          py::arg("camera_sensor"), py::arg("sigma_t"),
+          py::arg("bounds"), py::arg("film_weights"),
+          py::arg("albedo"), py::arg("asymmetry_g"),
+          py::arg("kernel_radius_m"), py::arg("resolution"),
+          py::arg("sensor_half_width_m"), py::arg("sensor_half_height_m"));
 
     m.def("estimate_lens_camera_jacobians",
           &estimate_lens_camera_jacobians_py,

@@ -266,3 +266,60 @@ def single_scatter_sensor_image(camera_segments, light_segments, medium,
             for y, z, weight in targets:
                 image[y, z] += rgb * weight / total
     return image.transpose(1, 0, 2).astype(np.float32)
+
+
+def native_single_scatter_sensor_image(camera_segments, light_segments, medium,
+                                       film_weights, *, resolution,
+                                       sensor_half_width_m, sensor_half_height_m,
+                                       kernel_radius_m):
+    """Compiled form of the reference estimator for a native T5 photo slice."""
+    weights = np.asarray(film_weights, np.float64)
+    if weights.ndim != 2 or weights.shape[1] != 3:
+        raise ValueError('fixed-band film response must be (bands,3)')
+    bands = len(weights)
+
+    def pack(segments):
+        geometry = np.asarray([[*row['start_m'], *row['end_m']]
+                               for row in segments], np.float64).reshape(-1, 6)
+        beta = np.asarray([np.abs(row['amplitude']) for row in segments],
+                          np.float64).reshape(-1, bands)
+        return geometry, beta
+
+    lights, light_beta = pack(light_segments)
+    cameras, camera_beta = pack(camera_segments)
+    sensor = np.asarray([[row['sensor_origin_y'], row['sensor_origin_z']]
+                         for row in camera_segments], np.float64).reshape(-1, 2)
+    return native_single_scatter_packed((lights, light_beta, cameras,
+        camera_beta, sensor), medium, weights, resolution=resolution,
+        sensor_half_width_m=sensor_half_width_m,
+        sensor_half_height_m=sensor_half_height_m,
+        kernel_radius_m=kernel_radius_m)
+
+
+def pack_exterior_history(records, medium, bands):
+    """Bound one native drain chunk, then keep only compact numeric columns."""
+    pieces = exterior_history_segments(records, medium)
+    def pack(side):
+        rows = [row for row in pieces if row['side'] == side]
+        geom = np.asarray([[*row['start_m'], *row['end_m']] for row in rows],
+                          np.float64).reshape(-1, 6)
+        beta = np.asarray([np.abs(row['amplitude']) for row in rows],
+                          np.float64).reshape(-1, bands)
+        return rows, geom, beta
+    light, lg, lb = pack(0)
+    camera, cg, cb = pack(1)
+    sensor = np.asarray([[row['sensor_origin_y'], row['sensor_origin_z']]
+                         for row in camera], np.float64).reshape(-1, 2)
+    return lg, lb, cg, cb, sensor
+
+
+def native_single_scatter_packed(packed, medium, film_weights, *, resolution,
+                                 sensor_half_width_m, sensor_half_height_m,
+                                 kernel_radius_m):
+    import _spectral_kernels as native
+    lights, light_beta, cameras, camera_beta, sensor = packed
+    return native.studio_beam_scatter_image(
+        lights, light_beta, cameras, camera_beta, sensor,
+        medium.extinction.sigma_t_m_inv, medium.extinction.bounds_m, film_weights,
+        medium.single_scattering_albedo, medium.asymmetry_g, kernel_radius_m,
+        resolution, sensor_half_width_m, sensor_half_height_m)

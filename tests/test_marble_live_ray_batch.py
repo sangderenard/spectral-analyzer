@@ -18,7 +18,7 @@ def test_worker_rejects_invalid_budget_before_gl_or_sensor_access(size, tmp_path
             {"live": {"ray_batch_size": size}}, 0, None, None)
 
 
-def run_loop(tmp_path, monkeypatch, *, height=83, changes=None, epochs=5, batch=8192, pause_at=None, cooperative=False):
+def run_loop(tmp_path, monkeypatch, *, height=83, changes=None, epochs=5, batch=8192, pause_at=None, cooperative=False, photon=False):
     gl = importlib.import_module("OpenGL.GL")
     monkeypatch.setattr(gl, "glFinish", lambda: None, raising=False)
     clock = [0.]
@@ -99,12 +99,27 @@ def run_loop(tmp_path, monkeypatch, *, height=83, changes=None, epochs=5, batch=
                 a.tick(1);self.profile['committed_rays']+=sites
             def close(self):events.append(('client_close',))
         monkeypatch.setattr(studio_cooperative_sensor,'CooperativeSensorPump',Pump)
+    def rebake(accumulator, *, ray_budget, population_index):
+        events.append(("rebake", accumulator._row_off, ray_budget, population_index))
+        field["batch"] = ray_budget
+        return {"rays": ray_budget, "pass_index": population_index + 1}
     result = worker.run_live_sensor(Accumulator(), renderer, field, tmp_path, "a" * 64,
         dict(live=live, camera=camera,client_intersections=cooperative), 0, snapshot,
-        lambda path, status: statuses.append(dict(status)), max_epochs=epochs)
+        lambda path, status: statuses.append(dict(status)), max_epochs=epochs,
+        rebake_photons=rebake if photon else None)
     if pause_at is not None:
         assert len(pauses)==3 and len(set(pauses))==1, 'yield must do no work even after expired-lease resume command'
     return result, events, statuses
+
+
+def test_live_caustic_map_rebakes_once_per_complete_sweep(tmp_path,monkeypatch):
+    result,events,_=run_loop(tmp_path,monkeypatch,epochs=4,batch=128,photon=True)
+    rebakes=[event for event in events if event[0]=='rebake']
+    assert rebakes==[("rebake",0,1024,0),("rebake",0,1024,1),("rebake",0,1024,2)]
+    assert not any(event[0]=='pump' for event in events)
+    assert result['caustic_photons']=={'rays':1024,'pass_index':3}
+    assert result['forward_ray_jobs']==3072
+    assert result['forward_history']=="fresh 1024-root caustic photon map per sensor sweep"
 
 
 def test_scheduler_yields_at_sweep_boundary_and_resumes_exact_history(tmp_path,monkeypatch):

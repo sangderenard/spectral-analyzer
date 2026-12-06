@@ -999,7 +999,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
     from camera_designer.studio_caustic_photons import settings as caustic_settings, VERSION as CAUSTIC_VERSION
     native_optics = bool(placed_lenses or placed_prisms or placed_apertures)
     caustic_eligible=(surface_transport is not None and transport=='fixed:3'
-        and bool(geometry_stats.get('emissive_sampling')) and not config.get('live') and not cooperative
+        and bool(geometry_stats.get('emissive_sampling')) and (not config.get('live') or native_optics)
+        and not cooperative
         and lane_cameras is None and (timed_frames is None or native_optics)
         and not receive_light_field and not response_requested)
     caustic_options=caustic_settings(config,default_on=caustic_eligible)
@@ -1267,12 +1268,16 @@ def run(payload: Path, config_path: Path, output: Path, *,
         photon_map=CausticPhotonMap(caustic_options,bounds)
         from camera_designer.studio_native_emitters import sampling_settings as _photon_root_settings
         photon_root_settings=_photon_root_settings(config)
-    def rebake_photons(accumulator):
+    def rebake_photons(accumulator, *, ray_budget=None, population_index=None):
         # Expire the map: new native roots (emission points, directions) and
         # a new seed for every pass, then the next radius of the schedule.
         from camera_designer.studio_native_emitters import install_source_population
-        index=photon_map.passes+1
-        rays=int(photon_map.options['rays'])
+        index=photon_map.passes+1 if population_index is None else population_index+1
+        if population_index is not None:
+            # Live keeps a finite sensor ring: restart its radius schedule at
+            # that ring's length, while root seeds keep advancing.
+            photon_map.passes=population_index % config['live']['history_samples']
+        rays=int(photon_map.options['rays'] if ray_budget is None else ray_budget)
         rays=max(len(scene[7]),rays-rays%max(1,len(scene[7])))
         install_source_population(renderer,state,accumulator,scene,wavelengths,photon_root_settings,index,ray_jobs=rays)
         # One native root per photon, an independent population per pass
@@ -1637,7 +1642,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
                                    max_epochs=max_epochs,
                                    update_camera_geometry=update_camera_geometry,
                                    dynamic_scene_reader=dynamic_reader,
-                                   refresh_sources=refresh_sources)
+                                   refresh_sources=refresh_sources,
+                                   rebake_photons=rebake_photons if photon_map is not None else None)
         windows = list(tile_windows(tiles)) if tiles else [None] * total_frames
         for work_index, window in enumerate(windows):
             frame_index = 0 if tiles else work_index

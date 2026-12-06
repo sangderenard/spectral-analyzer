@@ -109,6 +109,16 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42):
         tracer.stop_pipeline()
 
 
+def native_replay_origins(roots):
+    """Replay at the native emitter launch point while retaining face rows.
+
+    submit_emissive_triangles uses origin + dir * (EPS * 200), with native
+    EPS = 1e-9 m. SourceRec12 keeps the exact face point for timed relocation.
+    """
+    rows = np.asarray(roots)
+    return rows[:, :3].astype(np.float64) + rows[:, 4:7].astype(np.float64) * 2e-7
+
+
 def material_ray_bundle(material_id, wavelengths_um):
     """The ray-bundle contract a MatBuf material declares (named sources: their profile's), or
     None when the material declares none."""

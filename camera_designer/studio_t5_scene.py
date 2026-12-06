@@ -259,7 +259,10 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
     if not np.allclose(active[:, 8], frequency[lane], rtol=2e-6, atol=0.):
         raise ValueError('native Studio T5 root frequency differs from its optical lane')
     amplitudes = np.zeros((len(active), len(wavelengths)), np.complex128)
-    amplitudes[np.arange(len(active)), lane] = np.sqrt(active[:, 10].astype(np.float64))
+    # SourceRec12 stores the native emitter's linear spectral beta.  T5 uses
+    # path betas directly; the caustic photon estimator takes its square root
+    # only because that separate path later squares amplitude into flux.
+    amplitudes[np.arange(len(active)), lane] = active[:, 10].astype(np.float64)
     tracer = create_native_t5_tracer(
         scene, wavelengths, spheres, placed_lenses=placed_lenses,
         placed_prisms=placed_prisms, aperture_graph=aperture_graph,
@@ -270,7 +273,8 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         tracer.set_force_cpu_t5(True)
         tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
                                wave_cohort_lanes=len(wavelengths), seed=seed)
-        tracer.submit_rays(active[:, :3].astype(np.float64),
+        from .studio_native_emitters import native_replay_origins
+        tracer.submit_rays(native_replay_origins(active),
                            active[:, 4:7].astype(np.float64), amplitudes,
                            max_bounces=max_bounces, min_amplitude=1e-12,
                            max_children=2, seed=seed)

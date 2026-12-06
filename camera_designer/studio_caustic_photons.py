@@ -316,7 +316,8 @@ def trace_native_lens_photons(scene, wavelengths_um, spheres, placed_lenses, roo
         tracer.ensure_pipeline(max_children=2, seed=int(seed),
                                min_amplitude=1e-12,
                                wave_cohort_lanes=len(wavelengths))
-        tracer.submit_rays(roots[:, :3].astype(np.float64),
+        from .studio_native_emitters import native_replay_origins
+        tracer.submit_rays(native_replay_origins(roots),
                            roots[:, 4:7].astype(np.float64), amplitude,
                            src_ids=np.arange(len(roots), dtype=np.int32),
                            max_bounces=max_bounces, min_amplitude=1e-12,

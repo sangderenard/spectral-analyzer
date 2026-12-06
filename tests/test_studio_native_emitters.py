@@ -42,6 +42,98 @@ def test_dark_geometry_has_no_invented_source():
     assert native_emissive_sources(fixture((0,0,0)),[.45,.55,.65]).shape==(0,12)
 
 
+def test_replayed_native_roots_clear_their_emitting_faces():
+    import time
+    import _spectral_kernels as native
+    from bdpt_records import BDPT_VERTEX_RECORD_DTYPE
+    from camera_designer.studio_native_emitters import native_replay_origins
+
+    scene = fixture((1., 1., 1.))
+    roots = native_emissive_sources(scene, [.45, .55, .65], ray_budget=60)
+    frequencies = 299792458. / (np.array([.45, .55, .65]) * 1e-6)
+    lane = np.argmin(abs(roots[:, 8, None] - frequencies[None, :]), axis=1)
+    amplitudes = np.zeros((len(roots), 3), np.complex128)
+    amplitudes[np.arange(len(roots)), lane] = np.sqrt(roots[:, 10])
+    shade = np.ascontiguousarray(scene[1][:, 14]).view(np.uint32).astype(np.int32)
+    tracer = native.RayTracer(
+        len(scene[3]), scene[3].reshape(-1, 9), scene[0][:, 12:15],
+        shade, scene[2], len(scene[2]) // 32, frequencies,
+        299792458., np.zeros(3),
+    )
+    try:
+        tracer.set_tri_ior(0, len(scene[3]), int(native.MAT_FLAG_EMISSIVE))
+        tracer.submit_rays(native_replay_origins(roots),
+                           roots[:, 4:7].astype(np.float64), amplitudes,
+                           max_bounces=1, min_amplitude=1e-12,
+                           max_children=1, seed=42)
+        deadline = time.monotonic() + 10.
+        while tracer.in_flight_count() and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert not tracer.in_flight_count()
+        vertices = np.asarray(tracer.drain_bdpt_vertices(1000))
+        hits = np.frombuffer(vertices.tobytes(), dtype=BDPT_VERTEX_RECORD_DTYPE)
+        assert len(hits) > 0
+        source_tri = roots[hits['subpath_id'] - 1, 7].astype(int) - 1
+        assert np.all(hits['tri_id'] != source_tri)
+    finally:
+        tracer.stop_pipeline()
+
+
+def test_t5_replay_uses_linear_root_beta_and_native_launch_point(monkeypatch):
+    from camera_designer import studio_t5_scene
+
+    root = np.zeros((1, 12), np.float32)
+    root[0, 4] = 1.
+    root[0, 8] = 299792458. / 650e-9
+    root[0, 10] = 1e-8
+    captured = {}
+
+    class Tracer:
+        def set_force_cpu_t5(self, value):
+            assert value is True
+
+        def ensure_pipeline(self, **kwargs):
+            pass
+
+        def submit_rays(self, origins, directions, amplitudes, **kwargs):
+            captured['origins'] = origins
+            captured['amplitudes'] = amplitudes
+
+        def submit_sensor_sweep(self, **kwargs):
+            return 3
+
+        def in_flight_count(self):
+            return 0
+
+        def signal_flash_dispatched(self):
+            pass
+
+        def signal_sensor_dispatched(self):
+            pass
+
+        def join_t5(self):
+            pass
+
+        def get_bdpt_latch_state(self):
+            return {'t5_fired': 1}
+
+        def get_sensor_image_linear(self):
+            return np.zeros((1, 1, 3), np.float32)
+
+        def stop_pipeline(self):
+            pass
+
+    monkeypatch.setattr(studio_t5_scene, 'create_native_t5_tracer',
+                        lambda *args, **kwargs: Tracer())
+    _, receipt = studio_t5_scene.render_native_t5_sensor(
+        (), [.65, .55, .45], None, root,
+        camera={}, sensor_resolution=1, film_response={}, max_bounces=1,
+        exposure_weight=1., seed=42)
+    assert receipt['emitter_roots'] == 1 and receipt['t5_fired'] == 1
+    np.testing.assert_allclose(captured['origins'][0], [2e-7, 0., 0.], atol=1e-15)
+    np.testing.assert_allclose(captured['amplitudes'][0], [root[0, 10], 0., 0.], atol=0.)
+
+
 def test_slice_light_change_keeps_native_roots_and_reweights_each_band_once():
     scene=fixture((1.,2.,3.))
     roots=native_emissive_sources(scene,[.45,.55,.65],ray_budget=120)

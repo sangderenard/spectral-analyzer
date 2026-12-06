@@ -656,24 +656,12 @@ struct T5ConnContext {
         selected = pre[ci] * suf[ci] * vm_area;
         if (!(selected > 0.0) || !std::isfinite(selected)) return false;
 
-        auto chain_valid = [this](const BdptVertexRecord& v) {
-            if (v.tri_id < 0 || (v.flags & MAT_FLAG_APERTURE_STOP) != 0 ||
-                !pdf_for(v.subpath_id, v.vertex_index)) return false;
-            if (const auto* events = optical_for(v)) {
-                for (const auto& oe : *events)
-                    if (oe.reason == BDPT_OPT_ABSORPTION ||
-                        oe.reason == BDPT_OPT_APERTURE_CLIP ||
-                        oe.reason == BDPT_OPT_VIGNETTE_CLIP ||
-                        oe.reason == BDPT_OPT_TIR) return false;
-            }
-            return true;
-        };
         denom = 0.0;
         for (size_t cut = 1; cut < N; ++cut) {
-            /* A cut beside an internal delta traversal retains its discrete
-             * mass in the denominator; only the weld itself forbids delta. */
-            if (!chain_valid(*chain[cut - 1]) ||
-                !chain_valid(*chain[cut]) ||
+            /* A VC cut cannot connect to a delta endpoint.  Its sampled
+             * predecessor edges remain in pre/suf when the cut is elsewhere. */
+            if (!vertex_connectable(*chain[cut - 1]) ||
+                !vertex_connectable(*chain[cut]) ||
                 !pre_ok[cut - 1] || !suf_ok[cut]) continue;
             const double p = pre[cut - 1] * suf[cut];
             if (p > 0.0 && std::isfinite(p)) denom += p;

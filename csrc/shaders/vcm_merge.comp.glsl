@@ -21,7 +21,6 @@ layout(local_size_x = 64) in;
 #define MAX_CHAIN 32
 #define MAX_EDGES 31
 #define MAX_NODES 33
-#define PDF_DELTA_SPECULAR (1u << 2)
 #define MAT_APERTURE_STOP 128u
 #define VCM_PI 3.14159265358979323846
 
@@ -105,10 +104,10 @@ bool chain_vertex(uint q, uint ci, uint cb, uint li, uint lb,
     return (vinfo>>31)!=0u && blocked==0u && (flags&MAT_APERTURE_STOP)==0u;
 }
 
-/* Density of every VC cut plus every VM weld for this extended path.  The
- * selected VM density is p_s(y)p_t(z) pi r^2.  Internal delta edges retain
- * their discrete probability masses; only a cut/weld located at a delta
- * endpoint is unavailable. */
+/* Density of every available VC cut plus every VM weld for this extended
+ * path.  The selected VM density is p_s(y)p_t(z) pi r^2.  A VC cut at a
+ * delta endpoint is unavailable, while sampled internal delta edges remain
+ * in the path's prefix/suffix densities. */
 bool vcm_density(uint ci, uint cb, uint li, uint lb, out float selected, out float denom) {
     uint N=ci+li+1u;
     if (N<2u || N>uint(MAX_CHAIN)) return false;
@@ -131,16 +130,15 @@ bool vcm_density(uint ci, uint cb, uint li, uint lb, out float selected, out flo
     selected=pre[ci]*suf[ci]*area;
     if (!finite_pos(selected)) return false;
     denom=0.0f;
-    /* Cut (vertex-connection) technique enumeration MUST match
-     * candidate_strategy_density() in t5_full_connect.comp.glsl: cuts adjacent
-     * to a delta vertex are retained with their discrete probability-mass
-     * products (the delta-cut audit's documented policy).  A mismatched cut
-     * set between the VC and VM denominators biases the combined estimator. */
+    /* Match the connectable VC endpoints in t5_full_connect.comp.glsl.
+     * Counting a cut at a delta proxy would suppress the only available
+     * weld of a post-optic caustic path. */
     for (uint cut=1u;cut<N;++cut) {
         uint vi0,fl0,pf0,ob0,vi1,fl1,pf1,ob1;
         bool a=chain_vertex(cut-1u,ci,cb,li,lb,vi0,fl0,pf0,ob0);
         bool b=chain_vertex(cut,ci,cb,li,lb,vi1,fl1,pf1,ob1);
-        if (a&&b) {
+        if (a&&b&&(pf0&BDPT_PDF_FLAG_DELTA_SPECULAR)==0u&&
+           (pf1&BDPT_PDF_FLAG_DELTA_SPECULAR)==0u) {
             float p=pre[cut-1u]*suf[cut]; if (finite_pos(p)) denom+=p;
         }
     }
@@ -148,7 +146,7 @@ bool vcm_density(uint ci, uint cb, uint li, uint lb, out float selected, out flo
      * a valid weld position when the light side has already scattered. */
     for (uint m=0u;m+1u<N;++m) {
         uint vi,fl,pf,ob;
-        if (chain_vertex(m,ci,cb,li,lb,vi,fl,pf,ob) && (pf&PDF_DELTA_SPECULAR)==0u) {
+        if (chain_vertex(m,ci,cb,li,lb,vi,fl,pf,ob) && (pf&BDPT_PDF_FLAG_DELTA_SPECULAR)==0u) {
             float p=pre[m]*suf[m]*area; if (finite_pos(p)) denom+=p;
         }
     }
@@ -167,7 +165,7 @@ void main() {
     uint cblock=floatBitsToUint(cv[cbv+18u]);
     int cmat=floatBitsToInt(cv[cbv+21u]);
     if ((cvinfo>>31)==0u || cblock!=0u || cmat<0 || cmat>=t5_n_mats ||
-        (cflags&MAT_APERTURE_STOP)!=0u || (cpf&PDF_DELTA_SPECULAR)!=0u) return;
+        (cflags&MAT_APERTURE_STOP)!=0u || (cpf&BDPT_PDF_FLAG_DELTA_SPECULAR)!=0u) return;
     atomicAdd(dbg[1],1u);
     vec3 cp=vec3(cv[cbv],cv[cbv+1u],cv[cbv+2u]);
     vec3 cn=normalize(vec3(cv[cbv+3u],cv[cbv+4u],cv[cbv+5u]));

@@ -18,37 +18,36 @@ from t5_cpu_gpu_parity import run  # noqa: E402
 
 def test_vcm_merges_at_first_camera_surface_on_cpu_and_gpu(capfd):
     options = dict(use_glass=True, vcm_enabled=True, vcm_radius_m=.2,
-                   camera_bounces=4, light_roots=8192)
-    gpu = run(False, **options)
-    gpu_log = capfd.readouterr().err
-    gpu_receipt = re.search(
+                   camera_bounces=4, light_roots=32768)
+    gpu_pattern = (
         r"\[VCM-debug\].*?spectral-merges=(\d+).*?"
-        r"first-surface-response=(\d+) energy-rgb=([0-9.eE+-]+)",
-        gpu_log,
+        r"first-surface-response=(\d+) energy-rgb=([0-9.eE+-]+)"
     )
-    assert gpu_receipt is not None, gpu_log[-2000:]
-
-    cpu = run(True, **options)
-    cpu_log = capfd.readouterr().err
-    cpu_receipt = re.search(
+    cpu_pattern = (
         r"\[VCM-cpu\].*?positive-bands=(\d+) "
-        r"first-surface-positive=(\d+).*?energy_rgb=([0-9.eE+-]+)",
-        cpu_log,
+        r"first-surface-positive=(\d+).*?energy_rgb=([0-9.eE+-]+)"
     )
-    assert cpu_receipt is not None, cpu_log[-2000:]
-
-    gpu_merges, gpu_first, gpu_energy = (
-        int(gpu_receipt[1]), int(gpu_receipt[2]), float(gpu_receipt[3]))
-    cpu_merges, cpu_first, cpu_energy = (
-        int(cpu_receipt[1]), int(cpu_receipt[2]), float(cpu_receipt[3]))
-    assert gpu_merges > 0 and cpu_merges > 0
-    assert gpu_first > 0 and cpu_first > 0
-    assert np.isfinite(gpu.image).all() and np.isfinite(cpu.image).all()
-    assert gpu_energy > 0 and cpu_energy > 0
-    # This bounded receiver's integrated weld is below 0.05 with the path
-    # throughput contract.  Dividing by the whole path-density sum again
-    # produced about 0.20 and over-weighted sampled predecessor edges.
-    assert gpu_energy < .05 and cpu_energy < .05
-    # The GPU and CPU launches use separate sampled populations.  Compare
-    # integrated merge energy, not their sparse individual pixel locations.
-    assert abs(gpu_energy - cpu_energy) / max(gpu_energy, cpu_energy) < .2
+    gpu_energies, cpu_energies = [], []
+    for _ in range(3):
+        for force_cpu, pattern, energies in (
+            (False, gpu_pattern, gpu_energies),
+            (True, cpu_pattern, cpu_energies),
+        ):
+            result = run(force_cpu, **options)
+            log = capfd.readouterr().err
+            receipt = re.search(pattern, log)
+            assert receipt is not None, log[-2000:]
+            merges, first, energy = (
+                int(receipt[1]), int(receipt[2]), float(receipt[3]))
+            assert merges > 0 and first > 0
+            assert np.isfinite(result.image).all()
+            energies.append(energy)
+    # The light paths cross a delta glass pane before the receiver.  VC cuts
+    # at that pane have zero connectable density, leaving the diffuse weld
+    # with substantial weight.  The former GPU flag bit and permissive CPU
+    # cut test suppressed this fixture's merge below 0.05.
+    assert min(gpu_energies) > .1 and min(cpu_energies) > .1
+    # CPU and GPU launch separate sampled populations.  Compare the pooled
+    # integrated weld, since a single sparse population can miss a caustic.
+    gpu_mean, cpu_mean = np.mean(gpu_energies), np.mean(cpu_energies)
+    assert abs(gpu_mean - cpu_mean) / max(gpu_mean, cpu_mean) < .2

@@ -264,7 +264,7 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         scene, wavelengths, spheres, placed_lenses=placed_lenses,
         placed_prisms=placed_prisms, aperture_graph=aperture_graph,
         camera=camera, sensor_resolution=sensor_resolution,
-        film_response=film_response)
+        aperture_samples=len(wavelengths), film_response=film_response)
     try:
         # Authored Studio regions currently have no GPU T1/T3 traversal.
         tracer.set_force_cpu_t5(True)
@@ -277,9 +277,11 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         submitted = tracer.submit_sensor_sweep(
             max_bounces=max_bounces, min_amplitude=1e-12,
             max_rays=0, pix_offset=0, max_children=2,
-            aperture_samples=1, seed=seed, exposure_weight=exposure_weight)
-        if submitted != sensor_resolution * sensor_resolution:
-            raise RuntimeError('native Studio T5 camera did not submit every sensor site')
+            aperture_samples=len(wavelengths), seed=seed, exposure_weight=exposure_weight)
+        # The native pixel cone cycles one spectral band per aperture sample.
+        # Three samples expose every RGB lane at every sensor site.
+        if submitted != sensor_resolution * sensor_resolution * len(wavelengths):
+            raise RuntimeError('native Studio T5 camera did not submit every spectral sensor site')
         deadline = time.monotonic() + timeout_s
         while tracer.in_flight_count():
             # These are publication diagnostics; T5 keeps its own path ledger.
@@ -296,6 +298,9 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         image = np.asarray(tracer.get_sensor_image_linear(), np.float32)
         if image.shape != (sensor_resolution, sensor_resolution, 3) or not np.isfinite(image).all():
             raise RuntimeError('native Studio T5 camera returned an invalid linear image')
+        # Native film axes are (right, up); Studio photos are (down, right).
+        # Match the established native parity adapter's orientation.
+        image = image.transpose(1, 0, 2)[:, ::-1].copy()
         return image, {'emitter_roots': len(active), 'sensor_roots': submitted,
                        't5_fired': int(latch['t5_fired'])}
     finally:

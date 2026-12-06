@@ -855,7 +855,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
         raise ValueError("gamma must be in [0.2, 5.0]")
     exposure_substeps=config.get('exposure_substeps',int(np.ceil(seconds*60)))
     exposure_iso=float(config.get('exposure_iso',100.0))
-    highlight_clip_percent=float(config.get('highlight_clip_percent',25.0))
+    highlight_clip_percent=float(config.get('highlight_clip_percent',0.0))
     if (type(exposure_substeps) is not int or not int(np.ceil(seconds*10-1e-9))<=exposure_substeps<=216000
             or not np.isfinite(exposure_iso) or not 25<=exposure_iso<=6400
             or not np.isfinite(highlight_clip_percent) or not 0<=highlight_clip_percent<=25):

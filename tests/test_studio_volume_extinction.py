@@ -49,6 +49,7 @@ def test_upper_inside_float_stays_in_last_cell():
     assert grid.coefficient_at([inside, 0, 0]) == pytest.approx(.8)
     assert grid.coefficient_at([1., 0, 0]) == 0.
     assert grid.optical_depth([0., 0, 0], [inside, 0, 0]) == pytest.approx(.8 * inside)
+    assert grid.optical_depth([inside, -.5, 0], [inside, .5, 0]) == pytest.approx(.8)
 
 
 @pytest.mark.parametrize('albedo,g', [(float('nan'), 0), (2, 0), (-.1, 0),

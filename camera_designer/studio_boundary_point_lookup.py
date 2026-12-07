@@ -1,7 +1,7 @@
 """Exact batched lookup of measured native entrance-to-exit point edges.
 
 This is the unsmoothed reference relation for a later interpolator. Equal
-entrance states keep every measured exit branch and its complex T1 amplitude;
+    entrance states keep every measured exit branch and its complex T1 amplitude;
 an unmeasured query returns no branch rather than an invented optical path.
 """
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from .studio_transport_archive import native_boundary_point_edges
 
@@ -20,7 +21,8 @@ def _keys(point, direction, frequency):
     if (point.ndim != 2 or point.shape[1] != 3 or direction.shape != point.shape
             or frequency.shape != (len(point),) or not np.isfinite(point).all()
             or not np.isfinite(direction).all() or not np.isfinite(frequency).all()
-            or np.any(frequency <= 0)):
+            or np.any(frequency <= 0)
+            or not np.allclose(np.linalg.norm(direction, axis=1), 1., atol=1e-8)):
         raise ValueError("boundary lookup needs finite point, direction and positive frequency")
     state = np.column_stack((point, direction, frequency))
     state[state == 0.] = 0.  # Canonicalize signed zero before exact byte comparison.
@@ -52,6 +54,8 @@ class BoundaryPointLookup:
     source_root: np.ndarray
     entrance_observation: np.ndarray
     exit_observation: np.ndarray
+    entrance_bounce: np.ndarray
+    exit_bounce: np.ndarray
 
     @classmethod
     def from_runs(cls, folders):
@@ -101,11 +105,16 @@ class BoundaryPointLookup:
                    np.asarray([run for run, _ in entries], np.int32),
                    np.asarray([edge["source_root"] for _, edge in entries], np.uint64),
                    np.asarray([edge["entrance_observation"] for _, edge in entries], np.uint64),
-                   np.asarray([edge["exit_observation"] for _, edge in entries], np.uint64))
+                   np.asarray([edge["exit_observation"] for _, edge in entries], np.uint64),
+                   np.asarray([edge["entrance_bounce"] for _, edge in entries], np.int32),
+                   np.asarray([edge["exit_bounce"] for _, edge in entries], np.int32))
 
     def query(self, point_local_m, direction_local, frequency_hz):
         """Return a ragged batch of every measured exit for exact entrance states."""
         query = _keys(point_local_m, direction_local, frequency_hz)
+        if not np.allclose(np.linalg.norm(point_local_m, axis=1),
+                           self.boundary_radius_m, rtol=0., atol=1e-8):
+            raise ValueError("entrance points must lie on the measured object shell")
         group = np.searchsorted(self.keys, query)
         valid = group < len(self.keys)
         valid[valid] &= self.keys[group[valid]] == query[valid]
@@ -127,4 +136,107 @@ class BoundaryPointLookup:
                 "run_index": self.run_index[selected],
                 "source_root": self.source_root[selected],
                 "entrance_observation": self.entrance_observation[selected],
-                "exit_observation": self.exit_observation[selected]}
+                "exit_observation": self.exit_observation[selected],
+                "entrance_bounce": self.entrance_bounce[selected],
+                "exit_bounce": self.exit_bounce[selected]}
+
+
+class BoundaryPointKernel:
+    """Conditional empirical transport over native linked point branches.
+
+    Its kernel smooths *input* states. Every selected output remains an actual
+    measured exit point and branch, with a separate weight and complex transfer. The
+    support bound makes missing calibration explicit. The caller specifies
+    the spatial, angular and relative-frequency widths; no optical index or
+    material law is inferred by this nonparametric model.
+    """
+
+    def __init__(self, lookup: BoundaryPointLookup, *, point_width_m: float,
+                 direction_width_rad: float, relative_frequency_width: float,
+                 neighbors: int = 16, support_radius: float = 3.):
+        widths = (point_width_m, direction_width_rad, relative_frequency_width,
+                  support_radius)
+        if (any(not np.isfinite(value) or value <= 0 for value in widths)
+                or direction_width_rad >= np.pi
+                or type(neighbors) is not int or neighbors < 1):
+            raise ValueError("boundary kernel needs positive finite support and widths")
+        self.lookup = lookup
+        self.point_width_m = float(point_width_m)
+        self.direction_chord_width = 2. * np.sin(direction_width_rad / 2.)
+        self.log_frequency_width = float(np.log1p(relative_frequency_width))
+        self.neighbors = min(neighbors, len(lookup.keys))
+        self.support_radius = float(support_radius)
+        group_edges = lookup.edge_order[lookup.group_offsets[:-1]]
+        self.group_replicates = np.asarray([
+            len({(int(lookup.run_index[edge]), int(lookup.entrance_observation[edge]))
+                 for edge in lookup.edge_order[lookup.group_offsets[group]:
+                                                lookup.group_offsets[group + 1]]})
+            for group in range(len(lookup.keys))], np.int32)
+        self.features = self._features(
+            lookup.entrance_point_local_m[group_edges],
+            lookup.entrance_direction_local[group_edges],
+            lookup.frequency_hz[group_edges])
+        self.tree = cKDTree(self.features)
+
+    def _features(self, point, direction, frequency):
+        _keys(point, direction, frequency)
+        return np.column_stack((np.asarray(point) / self.point_width_m,
+                                np.asarray(direction) / self.direction_chord_width,
+                                np.log(frequency) / self.log_frequency_width))
+
+    def query(self, point_local_m, direction_local, frequency_hz):
+        """Batch weighted native exits; empty slices identify uncovered inputs."""
+        frequency = np.asarray(frequency_hz, np.float64)
+        features = self._features(point_local_m, direction_local, frequency)
+        if not np.allclose(np.linalg.norm(point_local_m, axis=1),
+                           self.lookup.boundary_radius_m, rtol=0., atol=1e-8):
+            raise ValueError("entrance points must lie on the measured object shell")
+        distances, groups = self.tree.query(
+            features, k=self.neighbors, distance_upper_bound=self.support_radius)
+        distances = np.asarray(distances).reshape(len(features), self.neighbors)
+        groups = np.asarray(groups).reshape(len(features), self.neighbors)
+        valid = (groups < len(self.lookup.keys)) & np.isfinite(distances)
+        # Exact observations reproduce the saved graph rather than borrowing
+        # adjacent branches merely because the kernel has nonzero width.
+        exact = np.any(valid & (distances <= 1e-12), axis=1)
+        valid[exact] &= distances[exact] <= 1e-12
+        qid, slot = np.nonzero(valid)
+        selected_groups = groups[qid, slot]
+        selected_distances = distances[qid, slot]
+        unnormalized = np.exp(-.5 * selected_distances ** 2)
+        totals = np.bincount(qid, weights=unnormalized, minlength=len(features))
+        group_weight = unnormalized / totals[qid]
+        lookup = self.lookup
+        branch_counts = lookup.group_offsets[selected_groups + 1] - lookup.group_offsets[selected_groups]
+        output_counts = np.bincount(qid, weights=branch_counts, minlength=len(features)).astype(np.int64)
+        offsets = np.r_[0, np.cumsum(output_counts)]
+        repeated_group = np.repeat(selected_groups, branch_counts)
+        repeated_query = np.repeat(qid, branch_counts)
+        repeated_weight = np.repeat(group_weight / self.group_replicates[selected_groups],
+                                    branch_counts)
+        repeated_distance = np.repeat(selected_distances, branch_counts)
+        local = np.arange(offsets[-1]) - np.repeat(
+            np.cumsum(branch_counts) - branch_counts, branch_counts)
+        edge = lookup.edge_order[lookup.group_offsets[repeated_group] + local]
+        incoming = lookup.entrance_amplitude[edge]
+        transfer = np.divide(lookup.exit_amplitude[edge], incoming,
+                             out=np.zeros(len(edge), np.complex128), where=np.abs(incoming) > 0)
+        optical_length = lookup.exit_path_len_m[edge] - lookup.entrance_path_len_m[edge]
+        phase = 2. * np.pi * (frequency[repeated_query] - lookup.frequency_hz[edge]) * \
+            optical_length / 299792458.
+        # Neighbor weights are an empirical mixture over different source
+        # observations. They are not coherent field amplitudes and must not
+        # silently phase-sum unrelated calibration rays.
+        transfer *= np.exp(1j * phase)
+        return {"offsets": offsets,
+                "exit_point_local_m": lookup.exit_point_local_m[edge],
+                "exit_direction_local": lookup.exit_direction_local[edge],
+                "complex_transfer": transfer,
+                "sample_weight": repeated_weight,
+                "support_distance": repeated_distance,
+                "run_index": lookup.run_index[edge],
+                "source_root": lookup.source_root[edge],
+                "entrance_observation": lookup.entrance_observation[edge],
+                "exit_observation": lookup.exit_observation[edge],
+                "entrance_bounce": lookup.entrance_bounce[edge],
+                "exit_bounce": lookup.exit_bounce[edge]}

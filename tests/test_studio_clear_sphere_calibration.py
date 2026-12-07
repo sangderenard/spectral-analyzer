@@ -10,7 +10,7 @@ from camera_designer.studio_clear_sphere_calibration import (ClearSphereIndexFit
                                                              _index_from_boundary_points,
                                                              fit_clear_sphere_index, main)
 from camera_designer.studio_photo_geometry import prepare_photo_geometry
-from camera_designer.studio_boundary_point_lookup import BoundaryPointLookup
+from camera_designer.studio_boundary_point_lookup import BoundaryPointKernel, BoundaryPointLookup
 from camera_designer.studio_transport_archive import (archive_completed_native_run,
                                                       native_boundary_graph_rows,
                                                       native_boundary_point_edges)
@@ -106,18 +106,62 @@ def test_native_clear_sphere_graph_fits_index_from_exterior_points(tmp_path, mon
                    and first["exit_observation"] != second["exit_observation"]
                    for first, second in zip(point_edges, point_edges[1:]))
         lookup = BoundaryPointLookup.from_runs([folder])
-        edge = next(first for first, second in zip(point_edges, point_edges[1:])
-                    if first["entrance_observation"] == second["entrance_observation"]
-                    and first["exit_observation"] != second["exit_observation"])
+        edge = next(first for first in point_edges
+                    if abs(first["entrance_amplitude"]) > 0
+                    and first["exit_bounce"] == 2
+                    and any(second["entrance_observation"] == first["entrance_observation"]
+                            and second["exit_observation"] != first["exit_observation"]
+                            for second in point_edges))
+        nearby = edge["entrance_point_local_m"] + [.0001, 0., 0.]
+        nearby *= fit.boundary_radius_m / np.linalg.norm(nearby)
         query = lookup.query(
             np.stack([edge["entrance_point_local_m"],
-                      edge["entrance_point_local_m"] + [.0001, 0., 0.]]),
+                      nearby]),
             np.stack([edge["entrance_direction_local"]] * 2),
             [edge["frequency_hz"]] * 2)
         assert query["offsets"][1] >= 2
         assert query["offsets"][2] == query["offsets"][1]
         assert edge["exit_observation"] in query["exit_observation"]
         assert edge["exit_amplitude"] in query["exit_amplitude"]
+        kernel = BoundaryPointKernel(lookup, point_width_m=.002,
+                                     direction_width_rad=.2,
+                                     relative_frequency_width=.1,
+                                     support_radius=2.)
+        smoothed = kernel.query(
+            np.stack([edge["entrance_point_local_m"],
+                      nearby,
+                      -edge["entrance_point_local_m"]]),
+            np.stack([edge["entrance_direction_local"]] * 3),
+            [edge["frequency_hz"]] * 3)
+        assert smoothed["offsets"][1] >= 2
+        assert smoothed["offsets"][2] > smoothed["offsets"][1]
+        assert smoothed["offsets"][3] == smoothed["offsets"][2]
+        assert np.isfinite(smoothed["complex_transfer"]).all()
+        assert np.all(smoothed["sample_weight"] > 0)
+        matched = np.flatnonzero(smoothed["exit_observation"][:smoothed["offsets"][1]]
+                              == edge["exit_observation"])
+        assert any(smoothed["complex_transfer"][i] == pytest.approx(
+            edge["exit_amplitude"] / edge["entrance_amplitude"]) for i in matched)
+        predicted_point, predicted_direction = fit.primary_exit(
+            nearby[None, :], edge["entrance_direction_local"][None, :],
+            np.array([edge["frequency_hz"]]))
+        mid = slice(smoothed["offsets"][1], smoothed["offsets"][2])
+        primary = smoothed["exit_bounce"][mid] == 2
+        assert primary.any()
+        assert np.min(np.linalg.norm(
+            smoothed["exit_point_local_m"][mid][primary] - predicted_point[0],
+            axis=1)) < .001
+        assert np.max(np.sum(smoothed["exit_direction_local"][mid][primary]
+                             * predicted_direction[0], axis=1)) > np.cos(.1)
+        repeated = BoundaryPointKernel(
+            BoundaryPointLookup.from_runs([folder, folder]),
+            point_width_m=.002, direction_width_rad=.2,
+            relative_frequency_width=.1, support_radius=2.).query(
+                edge["entrance_point_local_m"][None, :],
+                edge["entrance_direction_local"][None, :],
+                [edge["frequency_hz"]])
+        assert repeated["offsets"][1] == 2 * smoothed["offsets"][1]
+        np.testing.assert_allclose(repeated["sample_weight"], .5)
         samples = []
         for graph in native_boundary_graph_rows(folder):
             for i, j in graph["edges"]:

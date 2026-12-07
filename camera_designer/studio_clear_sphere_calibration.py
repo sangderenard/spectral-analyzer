@@ -35,6 +35,42 @@ class ClearSphereIndexFit:
     boundary_radius_m: float
     source_runs: tuple[dict, ...] = ()
 
+    @classmethod
+    def from_record(cls, record):
+        """Restore a saved fit for view queries with its scan identity intact."""
+        if not isinstance(record, dict) or record.get("schema") != "studio-clear-sphere-index-v1":
+            raise ValueError("unknown clear sphere transport record")
+        frequency = np.asarray(record.get("frequency_hz"), np.float64)
+        index = np.asarray(record.get("n_real"), np.float64)
+        holdout = record.get("holdout")
+        source_runs = record.get("source_runs")
+        digest = record.get("object_digest")
+        radius = float(record.get("sphere_radius_m", np.nan))
+        shell = float(record.get("boundary_radius_m", np.nan))
+        if (frequency.ndim != 1 or len(frequency) < 2 or index.shape != frequency.shape
+                or not np.isfinite(frequency).all() or np.any(frequency <= 0)
+                or np.any(np.diff(frequency) <= 0)
+                or not np.isfinite(index).all() or np.any((index <= 1.) | (index >= 3.))
+                or not np.isfinite([radius, shell]).all() or not 0 < radius < shell
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(char not in "0123456789abcdef" for char in digest)
+                or not isinstance(holdout, dict) or not isinstance(source_runs, list)
+                or not source_runs):
+            raise ValueError("invalid clear sphere transport record")
+        count = record.get("measurements")
+        held = holdout.get("measurements")
+        errors = [holdout.get("index_rms"), holdout.get("exit_point_rms_m"),
+                  holdout.get("exit_angle_rms_rad")]
+        if (type(count) is not int or type(held) is not int or not 0 < held <= count
+                or any(type(value) not in (int, float) or not np.isfinite(value) or value < 0
+                       for value in errors)
+                or any(not isinstance(source, dict) or not source.get("run")
+                       or not source.get("manifest_sha256") or not source.get("gimbal_pose")
+                       for source in source_runs)):
+            raise ValueError("clear sphere fit lost its measurements or scan provenance")
+        return cls(frequency, index, count, held, *errors,
+                   digest, radius, shell, tuple(source_runs))
+
     def to_record(self):
         return {"schema": "studio-clear-sphere-index-v1",
                 "object_digest": self.object_digest,
@@ -99,6 +135,62 @@ class ClearSphereIndexFit:
         rear_b = np.sum(rear_hit * outgoing, axis=1)
         to_shell = -rear_b + np.sqrt(rear_b ** 2 + shell ** 2 - radius ** 2)
         return rear_hit + to_shell[:, None] * outgoing, outgoing
+
+    def view_rays(self, origin_local_m, direction_local, frequency_hz):
+        """Batch camera-side rays to opposite-shell exits in object space.
+
+        The same reciprocal Snell path serves either side of a reseated sphere.
+        A ray crossing the passive shell but missing the glass continues
+        straight. Unmeasured wavelengths and rays missing the shell return no
+        exit; a renderer must not treat them as a calibrated object sample.
+        """
+        direction = np.asarray(direction_local, np.float64)
+        origin = np.asarray(origin_local_m, np.float64)
+        frequency = np.asarray(frequency_hz, np.float64)
+        if (direction.ndim != 2 or direction.shape[1] != 3
+                or origin.shape not in ((3,), direction.shape)
+                or frequency.shape != (len(direction),)
+                or not np.isfinite(origin).all() or not np.isfinite(direction).all()
+                or not np.isfinite(frequency).all()
+                or not np.allclose(np.linalg.norm(direction, axis=1), 1., atol=1e-8)):
+            raise ValueError("view query needs finite unit camera rays and frequencies")
+        origin = np.broadcast_to(origin, direction.shape)
+        if np.any(np.linalg.norm(origin, axis=1) <= self.boundary_radius_m):
+            raise ValueError("view rays must start outside the passive shell")
+        shell = self.boundary_radius_m
+        half = np.sum(origin * direction, axis=1)
+        discriminant = half ** 2 - (np.sum(origin * origin, axis=1) - shell ** 2)
+        shell_hit = (half < 0) & (discriminant > 0)
+        near = -half - np.sqrt(np.maximum(discriminant, 0.))
+        shell_hit &= near > 0
+        spectral = (frequency >= self.frequency_hz[0]) & (frequency <= self.frequency_hz[-1])
+        valid = shell_hit & spectral
+        exit_point = np.full_like(direction, np.nan)
+        exit_direction = np.full_like(direction, np.nan)
+        glass_hit = np.zeros(len(direction), dtype=bool)
+        if np.any(valid):
+            indices = np.flatnonzero(valid)
+            entry = origin[indices] + near[indices, None] * direction[indices]
+            incoming = direction[indices]
+            half_object = np.sum(entry * incoming, axis=1)
+            object_discriminant = (half_object ** 2
+                                   - (shell ** 2 - self.sphere_radius_m ** 2))
+            through_glass = object_discriminant > 0
+            glass_hit[indices[through_glass]] = True
+            if np.any(through_glass):
+                selected = indices[through_glass]
+                point, outgoing = self.primary_exit(
+                    entry[through_glass], incoming[through_glass], frequency[selected])
+                exit_point[selected] = point
+                exit_direction[selected] = outgoing
+            if np.any(~through_glass):
+                selected = indices[~through_glass]
+                span = -2. * half_object[~through_glass]
+                exit_point[selected] = entry[~through_glass] + span[:, None] * incoming[~through_glass]
+                exit_direction[selected] = incoming[~through_glass]
+        return {"valid": valid, "glass_hit": glass_hit,
+                "exit_point_local_m": exit_point,
+                "exit_direction_local": exit_direction}
 
 
 def _linear_frequency_basis(frequency, knots):

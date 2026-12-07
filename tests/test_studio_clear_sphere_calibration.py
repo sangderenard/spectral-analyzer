@@ -5,8 +5,10 @@ import numpy as np
 import pytest
 
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
-from camera_designer.studio_clear_sphere_calibration import fit_clear_sphere_index, main
-from camera_designer.studio_transport_archive import archive_completed_native_run
+from camera_designer.studio_clear_sphere_calibration import (ClearSphereIndexFit,
+                                                             fit_clear_sphere_index, main)
+from camera_designer.studio_transport_archive import (archive_completed_native_run,
+                                                      native_boundary_graph_rows)
 
 
 native = pytest.importorskip("_spectral_kernels")
@@ -70,8 +72,47 @@ def test_native_clear_sphere_graph_fits_index_from_exterior_points(tmp_path, mon
         assert fit.holdout_index_rms < 2e-4
         assert fit.holdout_exit_point_rms_m < 2e-5
         assert fit.holdout_exit_angle_rms_rad < 2e-3
+        samples = []
+        for graph in native_boundary_graph_rows(folder):
+            for i, j in graph["edges"]:
+                entrance, exit_ = graph["entrance"], graph["exit"]
+                if entrance["bounce"][i] != 0 or exit_["bounce"][j] != 2:
+                    continue
+                lane = int(np.argmax(np.abs(entrance["amplitude"][i])))
+                samples.append((entrance["point_local_m"][i],
+                                entrance["direction_local"][i],
+                                exit_["point_local_m"][j],
+                                exit_["direction_local"][j],
+                                entrance["frequency_hz"][i, lane]))
+                if len(samples) == 32:
+                    break
+            if len(samples) == 32:
+                break
+        assert len(samples) == 32
+        start, incoming, end, outgoing, resolved = (np.asarray([sample[k] for sample in samples])
+                                                     for k in range(5))
+        forward = fit.view_rays(start - .02 * incoming, incoming, resolved)
+        assert forward["valid"].all() and forward["glass_hit"].all()
+        np.testing.assert_allclose(forward["exit_point_local_m"], end, atol=2e-5)
+        np.testing.assert_allclose(forward["exit_direction_local"], outgoing, atol=2e-3)
+        reverse = fit.view_rays(end + .02 * outgoing, -outgoing, resolved)
+        assert reverse["valid"].all() and reverse["glass_hit"].all()
+        np.testing.assert_allclose(reverse["exit_point_local_m"], start, atol=2e-5)
+        np.testing.assert_allclose(reverse["exit_direction_local"], -incoming, atol=2e-3)
+        grazing = np.array([.0105, 0., -.03])
+        blank = fit.view_rays(np.stack([grazing, [0., .03, -.03], grazing]),
+                              np.tile([0., 0., 1.], (3, 1)),
+                              [resolved[0], resolved[0], C / (700e-9)])
+        np.testing.assert_array_equal(blank["valid"], [True, False, False])
+        assert not blank["glass_hit"].any()
+        np.testing.assert_allclose(blank["exit_direction_local"][0], [0., 0., 1.])
         record = fit.to_record()
         assert record["schema"] == "studio-clear-sphere-index-v1"
+        restored = ClearSphereIndexFit.from_record(json.loads(json.dumps(record)))
+        assert restored.to_record() == record
+        np.testing.assert_allclose(restored.view_rays(start - .02 * incoming,
+                                                      incoming, resolved)["exit_point_local_m"],
+                                   end, atol=2e-5)
         assert record["source_runs"][0]["run"] == folder.name
         assert record["source_runs"][0]["gimbal_pose"] == {"yaw_deg": 0., "pitch_deg": 0.}
         request = tmp_path / "fit-request.json"

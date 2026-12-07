@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import random
 import sys
 
 import numpy as np
@@ -273,6 +274,7 @@ class BoundaryPointKernel:
             input_point[group_edges], input_direction[group_edges],
             lookup.frequency_hz[group_edges])
         self.tree = cKDTree(self.features)
+        self._differentials = {}
 
     def _features(self, point, direction, frequency):
         _keys(point, direction, frequency)
@@ -488,7 +490,7 @@ class BoundaryPointKernel:
         optical_path_rms = []
         phase_fit_cycles = []
         provenance = []
-        fitted = {}
+        fitted = self._differentials
         for q, group in enumerate(groups):
             if group < len(self.keys) and np.isfinite(distances[q]):
                 edges = self.edge_order[self.group_offsets[group]:
@@ -532,6 +534,61 @@ class BoundaryPointKernel:
                 "optical_path_fit_rms_m": np.asarray(optical_path_rms, np.float64),
                 "phase_fit_rms_cycles": np.asarray(phase_fit_cycles, np.float64),
                 "source_edge_index": np.asarray(provenance, np.int64)}
+
+    def map_camera_rays(self, origin_local_m, direction_local, frequency_hz):
+        """Map camera rays across the passive shell to supported native exits.
+
+        The input origins and directions are in the held object's local metre
+        frame. Missing shell hits and unsupported trained regions retain empty
+        branch slices; neither is replaced with an invented glass ray.
+        """
+        if self.side != "entrance":
+            raise ValueError("camera rays need the forward entrance model")
+        directions = np.asarray(direction_local, np.float64)
+        frequencies = np.asarray(frequency_hz, np.float64)
+        origins = np.asarray(origin_local_m, np.float64)
+        if (directions.ndim != 2 or directions.shape[1:] != (3,)
+                or not 1 <= len(directions) <= 4096
+                or frequencies.shape != (len(directions),)
+                or origins.shape not in ((3,), directions.shape)
+                or not np.isfinite(directions).all()
+                or not np.isfinite(origins).all()
+                or not np.isfinite(frequencies).all()
+                or np.any(frequencies <= 0)
+                or not np.allclose(np.linalg.norm(directions, axis=1), 1., atol=1e-6)):
+            raise ValueError("camera map needs 1..4096 finite unit rays and frequencies")
+        if origins.shape == (3,):
+            origins = np.broadcast_to(origins, directions.shape)
+        radius = self.lookup.boundary_radius_m
+        if np.any(np.linalg.norm(origins, axis=1) <= radius):
+            raise ValueError("camera origins must be outside the measured shell")
+        along = np.sum(origins * directions, axis=1)
+        discriminant = along * along - (np.sum(origins * origins, axis=1) - radius * radius)
+        first = -along - np.sqrt(np.maximum(discriminant, 0.))
+        hit = (discriminant >= 0.) & (first > 1e-9)
+        points = np.zeros_like(directions)
+        points[hit] = origins[hit] + first[hit, None] * directions[hit]
+        if np.any(hit):
+            points[hit] *= (radius / np.linalg.norm(points[hit], axis=1))[:, None]
+        offsets = np.zeros(len(directions) + 1, np.int64)
+        chunks = []
+        indices = np.flatnonzero(hit)
+        for start in range(0, len(indices), 256):
+            selected = indices[start:start + 256]
+            chunk = self.predict(points[selected], directions[selected], frequencies[selected])
+            offsets[selected + 1] = np.diff(chunk["offsets"])
+            chunks.append(chunk)
+        np.cumsum(offsets, out=offsets)
+        keys = ("exit_point_local_m", "exit_direction_local", "phase_space_jacobian",
+                "etendue_ratio", "fit_rms", "optical_path_delta_m",
+                "optical_path_fit_rms_m", "phase_fit_rms_cycles", "source_edge_index")
+        return {"shell_hit": hit, "entrance_point_local_m": points,
+                "offsets": offsets,
+                **{key: np.concatenate([chunk[key] for chunk in chunks], axis=0)
+                   if chunks else np.empty((0,) + ((3,) if key in ("exit_point_local_m", "exit_direction_local")
+                                                 else (4, 4) if key == "phase_space_jacobian" else ()),
+                                          dtype=np.int64 if key == "source_edge_index" else np.float64)
+                   for key in keys}}
 
 
 def _record_for_lookup(lookup, folders, kernel, direction_width_rad,
@@ -655,6 +712,86 @@ def query_boundary_point_record(record, run_folders, *, point_local_m,
     return output
 
 
+def map_boundary_camera_record(record, run_folders, *, origin_local_m,
+                               direction_local, frequency_hz):
+    """Batch camera view mapping from a verified point model and its native scans."""
+    kernel = load_boundary_point_record(record, run_folders)
+    result = kernel.map_camera_rays(origin_local_m, direction_local, frequency_hz)
+    if int(result["offsets"][-1]) > 100000:
+        raise ValueError("camera map has too many measured branches")
+    return {key: values.tolist() for key, values in result.items()}
+
+
+def validate_boundary_point_record(record, run_folders, holdout_folder, *, sample_limit=256):
+    """Compare predicted exits with a separate native run, never training rows."""
+    holdout = Path(holdout_folder)
+    if any(holdout.resolve() == Path(folder).resolve() for folder in run_folders):
+        raise ValueError("held-out scan must not be a training run")
+    if type(sample_limit) is not int or not 1 <= sample_limit <= 1024:
+        raise ValueError("held-out sample limit must be 1..1024")
+    kernel = load_boundary_point_record(record, run_folders)
+    manifest = json.loads((holdout / "manifest.json").read_text(encoding="utf-8"))
+    receipt = manifest.get("receipt", {})
+    boundary = receipt.get("boundary", {})
+    if (receipt.get("object_digest") != kernel.lookup.object_digest
+            or not np.isclose(boundary.get("radius_m", -1),
+                              kernel.lookup.boundary_radius_m, atol=1e-9, rtol=0)):
+        raise ValueError("held-out scan must measure the same object and passive shell")
+    samples = []
+    rng = random.Random(0)
+    total = 0
+    for edge in native_boundary_point_edges(holdout):
+        if total < sample_limit:
+            samples.append(edge)
+        else:
+            slot = rng.randrange(total + 1)
+            if slot < sample_limit:
+                samples[slot] = edge
+        total += 1
+    if not samples:
+        raise ValueError("held-out scan has no linked entrance and exit points")
+    point_errors, direction_errors, path_errors, phase_errors = [], [], [], []
+    supported = 0
+    for start in range(0, len(samples), 256):
+        batch = samples[start:start + 256]
+        frequency = np.asarray([edge["frequency_hz"] for edge in batch])
+        predicted = kernel.predict(
+            np.stack([edge["entrance_point_local_m"] for edge in batch]),
+            np.stack([edge["entrance_direction_local"] for edge in batch]), frequency)
+        for index, edge in enumerate(batch):
+            first, last = predicted["offsets"][index:index + 2]
+            if first == last:
+                continue
+            candidates = np.arange(first, last)
+            candidates = candidates[
+                kernel.lookup.exit_bounce[predicted["source_edge_index"][candidates]]
+                == edge["exit_bounce"]]
+            if not len(candidates):
+                continue
+            supported += 1
+            delta = predicted["exit_point_local_m"][candidates] - edge["exit_point_local_m"]
+            nearest = int(candidates[np.argmin(np.linalg.norm(delta, axis=1))])
+            point_errors.append(float(np.linalg.norm(
+                predicted["exit_point_local_m"][nearest] - edge["exit_point_local_m"])))
+            cosine = float(np.clip(np.dot(predicted["exit_direction_local"][nearest],
+                                          edge["exit_direction_local"]), -1., 1.))
+            direction_errors.append(float(np.arccos(cosine)))
+            path_error = float(predicted["optical_path_delta_m"][nearest] -
+                               (edge["exit_path_len_m"] - edge["entrance_path_len_m"]))
+            path_errors.append(path_error)
+            phase_errors.append(path_error * edge["frequency_hz"] / 299792458.)
+    rms = lambda values: float(np.sqrt(np.mean(np.square(values)))) if values else None
+    return {"schema": "studio-point-model-heldout-v1", "holdout_run": holdout.name,
+            "model_object_digest": kernel.lookup.object_digest,
+            "available_edges": total, "sampled_edges": len(samples),
+            "supported_edges": supported, "support_fraction": supported / len(samples),
+            "matching": "same exit bounce, then nearest predicted exit point; optimistic within-branch match",
+            "exit_point_rms_m": rms(point_errors),
+            "exit_direction_rms_rad": rms(direction_errors),
+            "optical_path_rms_m": rms(path_errors),
+            "phase_rms_cycles": rms(phase_errors)}
+
+
 def main() -> int:
     """Bounded subprocess entry for the gimbal's saved point transport model."""
     try:
@@ -663,7 +800,20 @@ def main() -> int:
         request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
         if not isinstance(request, dict):
             raise ValueError("point transport request must be an object")
-        if request.get("action", "build") in ("query", "predict"):
+        if request.get("action", "build") == "camera_map":
+            result = map_boundary_camera_record(
+                request.get("record"), request.get("run_folders", []),
+                origin_local_m=request.get("origin_local_m"),
+                direction_local=request.get("direction_local"),
+                frequency_hz=request.get("frequency_hz"))
+            print(json.dumps({"ok": True, "result": result}, allow_nan=False))
+        elif request.get("action", "build") == "validate":
+            result = validate_boundary_point_record(
+                request.get("record"), request.get("run_folders", []),
+                request.get("holdout_folder"),
+                sample_limit=request.get("sample_limit", 256))
+            print(json.dumps({"ok": True, "result": result}, allow_nan=False))
+        elif request.get("action", "build") in ("query", "predict"):
             result = query_boundary_point_record(
                 request.get("record"), request.get("run_folders", []),
                 point_local_m=request.get("point_local_m"),

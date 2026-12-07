@@ -7,7 +7,7 @@ import pytest
 from camera_designer.studio_boundary_point_lookup import (
     BoundaryPointKernel, BoundaryPointLookup,
     build_boundary_point_record, load_boundary_point_record,
-    query_boundary_point_record)
+    query_boundary_point_record, validate_boundary_point_record)
 from camera_designer.studio_transport_archive import (archive_completed_native_run,
                                                       native_boundary_point_edges)
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
@@ -166,6 +166,13 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
         [train], point_width_m=.004, direction_width_rad=.12,
         relative_frequency_width=.02, neighbors=64, support_radius=2.)
     assert record["differential_probe"]["supported_edges"] > 0
+    holdout_quality = validate_boundary_point_record(record, [train], held)
+    assert holdout_quality["sampled_edges"] > 12
+    assert holdout_quality["supported_edges"] > 0
+    assert holdout_quality["exit_point_rms_m"] < .0003
+    assert holdout_quality["exit_direction_rms_rad"] < .05
+    with pytest.raises(ValueError, match="must not be a training run"):
+        validate_boundary_point_record(record, [train], train)
     assert differential.measured_neighbors >= 25
     assert abs(differential.etendue_ratio - 1.) < .1
     point_errors = []
@@ -193,6 +200,21 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
         np.stack([edge["entrance_point_local_m"] for edge in measured]),
         np.stack([edge["entrance_direction_local"] for edge in measured]),
         np.array([edge["frequency_hz"] for edge in measured]))
+    camera_edge = measured[0]
+    camera_direction = camera_edge["entrance_direction_local"]
+    camera_origin = camera_edge["entrance_point_local_m"] - .03 * camera_direction
+    camera_map = kernel.map_camera_rays(
+        camera_origin, np.stack((camera_direction, np.array([1., 0., 0.]))),
+        np.repeat(camera_edge["frequency_hz"], 2))
+    assert camera_map["shell_hit"].tolist() == [True, False]
+    assert camera_map["offsets"][0] == 0
+    assert camera_map["offsets"][1] == forward_batch["offsets"][1] > 0
+    assert camera_map["offsets"][2] == camera_map["offsets"][1]
+    assert np.allclose(camera_map["entrance_point_local_m"][0],
+                       camera_edge["entrance_point_local_m"], atol=1e-8)
+    assert np.max(np.linalg.norm(
+        camera_map["exit_point_local_m"] -
+        forward_batch["exit_point_local_m"][:camera_map["offsets"][1]], axis=1)) < .00005
     repeated = measured[0]
     with mock.patch.object(kernel, "local_differential",
                            wraps=kernel.local_differential) as fit:

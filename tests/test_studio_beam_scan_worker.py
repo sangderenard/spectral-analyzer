@@ -57,6 +57,8 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     with np.load(folder / crossing_chunks[0]['file']) as first_crossings:
         assert first_crossings['amp_re'].dtype == np.float64
         assert first_crossings['frequency_hz'].shape[1] == 32
+        assert np.all((first_crossings['n_bands'] >= 1) &
+                      (first_crossings['n_bands'] <= 32))
         assert np.all(first_crossings['path_id'] > 0)
     assert len(crossings) == result['archive_counts']['crossings']
     assert np.allclose(np.linalg.norm(crossings - boundary['center_m'], axis=1),
@@ -79,6 +81,8 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     assert sum(len(row['edges']) for row in measured) == transform['edges']
     assert all(np.isfinite(row['entrance']['amplitude']).all() and
                np.isfinite(row['exit']['amplitude']).all() for row in measured)
+    assert all(np.all((row[side]['n_bands'] >= 1) & (row[side]['n_bands'] <= 32))
+               for row in measured for side in ('entrance', 'exit'))
     scan_nm = [405., 450., 488., 532., 550., 594., 632.8, 650.]
     assert manifest["receipt"]["spectrum"]["wavelengths_um"] == pytest.approx([nm / 1000 for nm in scan_nm])
     root_chunks = [chunk for chunk in manifest["chunks"] if chunk["file"].startswith("roots-")]

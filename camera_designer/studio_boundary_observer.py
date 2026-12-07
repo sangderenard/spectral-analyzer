@@ -172,6 +172,7 @@ class PassiveSphereObserver:
             "normal": normal,
             "path_len_m": column("path_len_m", "<f8"),
             "segment_medium_mat_idx": column("segment_medium_mat_idx", "<i4"),
+            "n_bands": bands,
             "frequency_hz": frequencies,
             "frequency_pdf_hz": pdf,
             "amp_re": re,

@@ -242,7 +242,7 @@ def native_boundary_graph_rows(run_folder):
     row_path = verified_file(transform)
     columns = ("record_index", "tag", "path_id", "parent_path_id", "bounce",
                "orientation", "point_m", "direction", "path_len_m",
-               "segment_medium_mat_idx", "frequency_hz", "frequency_pdf_hz",
+               "segment_medium_mat_idx", "n_bands", "frequency_hz", "frequency_pdf_hz",
                "amp_re", "amp_im")
     batches = {key: [] for key in columns}
     chunks = sorted((item for item in manifest["chunks"]
@@ -251,13 +251,22 @@ def native_boundary_graph_rows(run_folder):
     for entry in chunks:
         with np.load(verified_file(entry), allow_pickle=False) as saved:
             for key in columns:
-                batches[key].append(saved[key].copy())
+                if key == "n_bands" and key not in saved:
+                    # Earlier native crossing chunks kept the zero-padded
+                    # frequency lanes but omitted T1's explicit band count.
+                    bands = np.count_nonzero(saved["frequency_hz"] > 0, axis=1)
+                    batches[key].append(bands.astype(np.uint32))
+                else:
+                    batches[key].append(saved[key].copy())
     samples = {key: np.concatenate(values) if values else np.empty((0,))
                for key, values in batches.items()}
     del batches
     n = len(samples["record_index"])
     if (n != manifest["counts"]["crossings"] or
-            not np.array_equal(samples["record_index"], np.arange(n, dtype=np.uint64))):
+            not np.array_equal(samples["record_index"], np.arange(n, dtype=np.uint64))
+            or np.any((samples["n_bands"] < 1) | (samples["n_bands"] > 32))
+            or np.any((samples["frequency_hz"] <= 0) &
+                      (np.arange(32)[None, :] < samples["n_bands"][:, None]))):
         raise ValueError("native boundary observation indices are incomplete")
 
     with row_path.open("r", encoding="utf-8") as stream:
@@ -283,6 +292,7 @@ def native_boundary_graph_rows(run_folder):
                     "parent_path_id": samples["parent_path_id"][index],
                     "bounce": samples["bounce"][index],
                     "segment_medium_mat_idx": samples["segment_medium_mat_idx"][index],
+                    "n_bands": samples["n_bands"][index],
                     "frequency_hz": samples["frequency_hz"][index],
                     "frequency_pdf_hz": samples["frequency_pdf_hz"][index],
                     "amplitude": samples["amp_re"][index] + 1j * samples["amp_im"][index],

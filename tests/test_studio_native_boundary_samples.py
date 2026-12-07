@@ -7,11 +7,53 @@ import pytest
 
 from camera_designer.studio_boundary_observer import PassiveSphereObserver
 from camera_designer.studio_transform_rows import TransformRows
+from camera_designer.studio_transport_archive import archive_completed_native_run
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
 
 
 native = pytest.importorskip("_spectral_kernels")
 C = 299792458.
+
+
+def test_native_fixture_blocks_root_before_any_boundary_point(tmp_path):
+    frequency = C / 550e-9
+    zeros = np.zeros((2, 1))
+    ids, materials, count = per_tri_spectral_to_mat_buf(
+        zeros, zeros, zeros, np.array([frequency]))
+    triangles = np.array([[0.] * 9,
+                          [-.1, -.1, -.02, .1, -.1, -.02, 0., .1, -.02]])
+    tracer = native.RayTracer(
+        2, triangles, np.array([[0., 0., 1.], [0., 0., -1.]]),
+        ids, materials, count, np.array([frequency]), C, np.zeros(1))
+    boundary = {"kind": "passive-sphere-observer-v1", "center_m": [0, 0, 0],
+                "radius_m": .011, "object_rotation": np.eye(3).tolist(),
+                "non_object_triangle_start": 1,
+                "measurement": "native-t1-complex-v1"}
+    try:
+        tracer.set_studio_regions(
+            np.array([[0, int(ids[0])]], np.int32), np.array([0, -1], np.int32))
+        tracer.set_studio_spheres(np.array([[0., 0., 0., .01, 0.]]))
+        tracer.set_observation_sphere(np.zeros(3), .011)
+        tracer.set_force_cpu_t5(True)
+        tracer.submit_rays(
+            np.array([[0., 0., -.03]]), np.array([[0., 0., 1.]]),
+            np.ones((1, 1), np.complex128), max_bounces=1, max_children=1)
+        folder = archive_completed_native_run(tracer, tmp_path, {
+            "object_digest": "a" * 64, "scene_digest": "b" * 64,
+            "source": {"kind": "fixture-occlusion"},
+            "gimbal_pose": {"yaw_deg": 0, "pitch_deg": 0},
+            "spectrum": {"wavelengths_nm": [550.]},
+            "transport": {"engine": "native-T5", "max_bounces": 1},
+            "boundary": boundary,
+        }, np.array([[0., 0., -.03, 0., 0., 1., 1., 0., frequency,
+                      0., 1., 0.]], np.float32), timeout_s=10.)
+        manifest = json.loads((folder / "manifest.json").read_text())
+        assert manifest["counts"]["crossings"] == 0
+        assert manifest["transform"]["preentry_occluded_roots"] == 1
+        assert manifest["transform"]["entrance_points"] == 0
+        assert manifest["transform"]["exit_points"] == 0
+    finally:
+        tracer.stop_pipeline()
 
 
 def test_native_shell_complex_amplitude_uses_t1_propagation():

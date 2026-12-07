@@ -21,6 +21,36 @@ from .studio_transport_archive import native_boundary_graph_rows
 C = 299792458.
 
 
+def _index_from_boundary_points(entrance_point, entrance_direction,
+                                exit_point, exit_direction, radius):
+    """Invert Snell at the glass entry using both observed shell endpoints."""
+    def surface(point, direction):
+        half_b = float(np.dot(point, direction))
+        discriminant = half_b * half_b - (float(np.dot(point, point)) - radius * radius)
+        if discriminant <= 0:
+            return None
+        distance = -half_b - np.sqrt(discriminant)
+        return point + distance * direction if distance > 0 else None
+
+    first = surface(entrance_point, entrance_direction)
+    last = surface(exit_point, -exit_direction)
+    if first is None or last is None:
+        return np.nan
+    chord = last - first
+    length = float(np.linalg.norm(chord))
+    if length <= 1e-12:
+        return np.nan
+    internal = chord / length
+    normal = first / radius
+    if np.dot(internal, normal) >= 0 or np.dot(internal, last / radius) <= 0:
+        return np.nan
+    transmitted_sine = float(np.linalg.norm(np.cross(internal, normal)))
+    if transmitted_sine <= 0:
+        return np.nan
+    return float(np.linalg.norm(np.cross(entrance_direction, normal)) /
+                 transmitted_sine)
+
+
 @dataclass(frozen=True)
 class ClearSphereIndexFit:
     frequency_hz: np.ndarray
@@ -266,18 +296,17 @@ def fit_clear_sphere_index(run_folders, *, sphere_radius_m=None, knot_wavelength
                     continue
                 point = entrance["point_local_m"][i]
                 direction = entrance["direction_local"][i]
+                exit_point = exit_["point_local_m"][j]
                 other = exit_["direction_local"][j]
                 impact = np.linalg.norm(np.cross(point, direction)) / radius
                 if not .1 <= impact <= .9:
                     continue
-                angle = np.arcsin(impact)
-                bend = np.arccos(np.clip(np.dot(direction, other), -1., 1.))
-                denominator = np.sin(angle - bend * .5)
-                index = np.sin(angle) / denominator if denominator > 0 else np.nan
+                index = _index_from_boundary_points(point, direction,
+                                                    exit_point, other, radius)
                 if not np.isfinite(index) or not 1. < index < 3.:
                     continue
                 measured.append((frequency, index, point, direction,
-                                 exit_["point_local_m"][j], other))
+                                 exit_point, other))
     if identity is None or len(measured) < max(20, len(knots) * 5):
         raise ValueError("clear sphere scan has too few linked primary transmissions")
     frequency = np.asarray([item[0] for item in measured])

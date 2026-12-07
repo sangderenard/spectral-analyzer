@@ -7,6 +7,7 @@ import pytest
 
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
 from camera_designer.studio_clear_sphere_calibration import (ClearSphereIndexFit,
+                                                             _index_from_boundary_points,
                                                              fit_clear_sphere_index, main)
 from camera_designer.studio_photo_geometry import prepare_photo_geometry
 from camera_designer.studio_transport_archive import (archive_completed_native_run,
@@ -15,6 +16,23 @@ from camera_designer.studio_transport_archive import (archive_completed_native_r
 
 native = pytest.importorskip("_spectral_kernels")
 C = 299792458.
+
+
+def test_inverse_index_requires_the_measured_exit_point():
+    fit = ClearSphereIndexFit(np.array([C / 650e-9, C / 450e-9]),
+                              np.array([1.5, 1.5]), 40, 8, 0., 0., 0.,
+                              "a" * 64, .01, .011)
+    entrance = np.array([[.004, 0., -np.sqrt(.011 ** 2 - .004 ** 2)]])
+    incoming = np.array([[0., 0., 1.]])
+    outgoing_point, outgoing_direction = fit.primary_exit(
+        entrance, incoming, np.array([C / 550e-9]))
+    index = _index_from_boundary_points(entrance[0], incoming[0],
+                                        outgoing_point[0], outgoing_direction[0], .01)
+    assert index == pytest.approx(1.5, abs=1e-10)
+    changed = outgoing_point[0] + [.0001, 0., 0.]
+    changed *= .011 / np.linalg.norm(changed)
+    assert abs(_index_from_boundary_points(entrance[0], incoming[0],
+                                          changed, outgoing_direction[0], .01) - index) > .01
 
 
 def test_native_clear_sphere_graph_fits_index_from_exterior_points(tmp_path, monkeypatch, capsys):

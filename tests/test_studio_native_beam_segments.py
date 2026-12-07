@@ -36,3 +36,19 @@ def test_native_beam_preview_keeps_traced_segments_and_bounded_top_k():
         assert np.all(np.asarray(segment['end_m']) >= bounds[0])
         assert np.linalg.norm(np.asarray(segment['end_m']) -
                               np.asarray(segment['start_m'])) > 0
+
+
+def test_native_top_k_preserves_each_placed_laser_when_one_is_brighter():
+    base = fixture((0., 5., 0.))
+    bounds = [[-.1, -.1, -.1], [4., 4., 4.]]
+    scene = (*base, None, None,
+             (np.asarray(bounds[0], np.float32),
+              np.asarray(bounds[1], np.float32)), None)
+    roots = native_emissive_sources(scene, [.45, .55, .65], ray_budget=120, seed=11)
+    result = trace_native_studio_beams(
+        scene, [.45, .55, .65], None, roots,
+        bounds_m=bounds, max_bounces=1, top_k_per_bounce=1,
+        source_groups={0: 'green', 1: 'violet'}, seed=11, timeout_s=15.)
+    assert {segment['source_triangle'] for segment in result['segments']} == {0, 1}
+    assert len(result['segments']) == 2
+    assert result['selection'] == 'native T5 amplitude top-k per laser per bounce'

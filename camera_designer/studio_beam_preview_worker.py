@@ -82,6 +82,7 @@ def render(payload: Path, config_path: Path) -> dict:
         aperture_graph=aperture_graph, participating_medium=medium,
         max_bounces=int(config.get('max_bounces', 8)),
         top_k_per_bounce=32,
+        source_groups=native_to_laser,
         seed=int((config.get('emitter_sampling') or {}).get('seed', 42)))
     for segment in result['segments']:
         segment['laser_id'] = native_to_laser[segment['source_triangle']]

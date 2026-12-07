@@ -231,7 +231,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                               bounds_m, placed_lenses=(), placed_prisms=(),
                               aperture_graph=None, participating_medium=None,
                               max_bounces=8, top_k_per_bounce=32,
-                              seed=42, timeout_s=20.):
+                              source_groups=None, seed=42, timeout_s=20.):
     """Select visible paths from actual native Studio T5 emitter transport.
 
     The caller supplies roots from native_emissive_sources, filtered to its
@@ -258,6 +258,12 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
             or not np.isfinite(timeout_s) or not 0 < timeout_s <= 60):
         raise ValueError('invalid native Studio beam preview request')
     active = roots[roots[:, 10] > 0]
+    if source_groups is not None and (not isinstance(source_groups, dict) or
+            any(type(key) is not int or not isinstance(group, str) or not group
+                for key, group in source_groups.items())):
+        raise ValueError('native Studio beam source groups need triangle-to-laser identities')
+    if source_groups is not None and any(int(row[7]) - 1 not in source_groups for row in active):
+        raise ValueError('native Studio beam root has no placed laser identity')
     if len(active) > 8192:
         raise ValueError('native Studio beam preview is limited to 8192 emitter roots')
     if not len(active):
@@ -326,17 +332,21 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                 source_id = int(records['src_id'][i])
                 if not 0 <= source_id < len(active):
                     raise RuntimeError('native Studio beam source identity is invalid')
+                source_triangle = int(active[source_id, 7]) - 1
+                group = '' if source_groups is None else source_groups.get(source_triangle)
+                if group is None:
+                    raise RuntimeError('native Studio beam source has no placed laser identity')
                 segment = {'start_m': (start + first * ray).tolist(),
                            'end_m': (start + last * ray).tolist(),
                            'bands': bands.tolist(), 'strength': strength,
                            'bounce': bounce, 'ray_tag': int(records['tag'][i]),
                            'source_id': source_id,
-                           'source_triangle': int(active[source_id, 7]) - 1,
+                           'source_triangle': source_triangle,
                            'source_beta': float(active[source_id, 10]),
                            'hit_triangle': int(records['hit_tri'][i]) if kind == 0 else None,
                            'kind': 'strike' if kind == 0 else 'miss',
                            'path_at_seg_m': float(records['path_at_seg'][i])}
-                heap = heaps.setdefault(bounce, [])
+                heap = heaps.setdefault((group, bounce), [])
                 item = (strength, sequence, segment)
                 sequence += 1
                 if len(heap) < top_k_per_bounce:
@@ -349,10 +359,11 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                 raise TimeoutError('native Studio beam preview exceeded transport deadline')
             if not count:
                 time.sleep(.001)
-        chosen = [item[2] for bounce in sorted(heaps)
-                  for item in sorted(heaps[bounce], key=lambda item: (-item[0], item[1]))]
+        chosen = [item[2] for bucket in sorted(heaps)
+                  for item in sorted(heaps[bucket], key=lambda item: (-item[0], item[1]))]
         return {'segments': chosen, 'roots': len(active), 'records': records_seen,
-                'selection': 'native T5 amplitude top-k per bounce'}
+                'selection': 'native T5 amplitude top-k per laser per bounce' if source_groups is not None
+                             else 'native T5 amplitude top-k per bounce'}
     finally:
         tracer.stop_pipeline()
 

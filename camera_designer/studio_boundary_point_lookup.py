@@ -7,6 +7,10 @@ an unmeasured query returns no branch rather than an invented optical path.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import sys
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -272,3 +276,85 @@ class BoundaryPointKernel:
                 "exit_observation": lookup.exit_observation[edge],
                 "entrance_bounce": lookup.entrance_bounce[edge],
                 "exit_bounce": lookup.exit_bounce[edge]}
+
+
+def build_boundary_point_record(run_folders, *, point_width_m,
+                                direction_width_rad, relative_frequency_width,
+                                neighbors=16, support_radius=3.):
+    """Save only verified scan identities and the conditional kernel settings."""
+    folders = [Path(folder) for folder in run_folders]
+    if not 1 <= len(folders) <= 64 or len({str(folder.resolve()) for folder in folders}) != len(folders):
+        raise ValueError("point transport needs 1..64 distinct native scan runs")
+    lookup = BoundaryPointLookup.from_runs(folders)
+    kernel = BoundaryPointKernel(
+        lookup, point_width_m=point_width_m,
+        direction_width_rad=direction_width_rad,
+        relative_frequency_width=relative_frequency_width,
+        neighbors=neighbors, support_radius=support_radius)
+    runs = []
+    for folder, receipt in zip(folders, lookup.run_receipts):
+        if receipt is None:
+            raise ValueError("point transport scan has no linked entrance and exit points")
+        manifest = (folder / "manifest.json").read_bytes()
+        runs.append({"run": folder.name,
+                     "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+                     "scene_digest": receipt["scene_digest"],
+                     "gimbal_pose": receipt["gimbal_pose"]})
+    return {"schema": "studio-boundary-point-kernel-v1",
+            "object_digest": lookup.object_digest,
+            "boundary_radius_m": lookup.boundary_radius_m,
+            "source_runs": runs,
+            "point_width_m": kernel.point_width_m,
+            "direction_width_rad": float(direction_width_rad),
+            "relative_frequency_width": float(relative_frequency_width),
+            "neighbors": neighbors,
+            "support_radius": kernel.support_radius,
+            "measured_edges": len(lookup.exit_observation),
+            "entrance_states": len(lookup.keys),
+            "frequency_interval_hz": [float(np.min(lookup.frequency_hz)),
+                                      float(np.max(lookup.frequency_hz))]}
+
+
+def load_boundary_point_record(record, run_folders):
+    """Rebuild a saved kernel only if its native scans still match exactly."""
+    if not isinstance(record, dict) or record.get("schema") != "studio-boundary-point-kernel-v1":
+        raise ValueError("unknown boundary point kernel record")
+    rebuilt = build_boundary_point_record(
+        run_folders, point_width_m=record.get("point_width_m"),
+        direction_width_rad=record.get("direction_width_rad"),
+        relative_frequency_width=record.get("relative_frequency_width"),
+        neighbors=record.get("neighbors"), support_radius=record.get("support_radius"))
+    if rebuilt != record:
+        raise ValueError("boundary point kernel no longer matches its native scans")
+    return BoundaryPointKernel(
+        BoundaryPointLookup.from_runs(run_folders),
+        point_width_m=record["point_width_m"],
+        direction_width_rad=record["direction_width_rad"],
+        relative_frequency_width=record["relative_frequency_width"],
+        neighbors=record["neighbors"], support_radius=record["support_radius"])
+
+
+def main() -> int:
+    """Bounded subprocess entry for the gimbal's saved point transport model."""
+    try:
+        if len(sys.argv) != 2:
+            raise ValueError("point transport needs one request file")
+        request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+        if not isinstance(request, dict):
+            raise ValueError("point transport request must be an object")
+        record = build_boundary_point_record(
+            request.get("run_folders", []),
+            point_width_m=request.get("point_width_m"),
+            direction_width_rad=request.get("direction_width_rad"),
+            relative_frequency_width=request.get("relative_frequency_width"),
+            neighbors=request.get("neighbors", 16),
+            support_radius=request.get("support_radius", 3.))
+        print(json.dumps({"ok": True, "record": record}, allow_nan=False))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(json.dumps({"ok": False, "error": str(error)}))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

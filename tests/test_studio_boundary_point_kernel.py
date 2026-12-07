@@ -1,8 +1,11 @@
 """Held-out native rays bound the measured point kernel's geometric error."""
+import json
 import numpy as np
 import pytest
 
-from camera_designer.studio_boundary_point_lookup import BoundaryPointKernel, BoundaryPointLookup
+from camera_designer.studio_boundary_point_lookup import (
+    BoundaryPointKernel, BoundaryPointLookup,
+    build_boundary_point_record, load_boundary_point_record)
 from camera_designer.studio_transport_archive import (archive_completed_native_run,
                                                       native_boundary_point_edges)
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
@@ -104,3 +107,14 @@ def test_kernel_exit_candidates_cover_held_out_native_transmissions(tmp_path):
     assert len(reverse_errors) >= .9 * len(measured)
     assert np.sqrt(np.mean(np.square(reverse_errors))) < .0006
     assert "complex_transfer" not in reverse
+    record = build_boundary_point_record(
+        [train], point_width_m=.0015, direction_width_rad=.08,
+        relative_frequency_width=.02, neighbors=16, support_radius=2.)
+    assert record["schema"] == "studio-boundary-point-kernel-v1"
+    assert record["measured_edges"] == len(model.lookup.exit_observation)
+    assert record["entrance_states"] == len(model.lookup.keys)
+    assert len(json.dumps(record)) < 2048
+    restored = load_boundary_point_record(record, [train])
+    assert restored.lookup.object_digest == model.lookup.object_digest
+    with pytest.raises(ValueError, match="no longer matches"):
+        load_boundary_point_record({**record, "measured_edges": 0}, [train])

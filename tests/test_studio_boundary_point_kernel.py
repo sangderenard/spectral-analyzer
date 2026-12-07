@@ -114,6 +114,7 @@ def test_kernel_exit_candidates_cover_held_out_native_transmissions(tmp_path):
     assert record["schema"] == "studio-boundary-point-kernel-v1"
     assert record["measured_edges"] == len(model.lookup.exit_observation)
     assert record["entrance_states"] == len(model.lookup.keys)
+    assert record["differential_probe"]["supported_edges"] == 0
     assert len(json.dumps(record)) < 2048
     restored = load_boundary_point_record(record, [train])
     assert restored.lookup.object_digest == model.lookup.object_digest
@@ -160,6 +161,10 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
                   and np.linalg.norm(lookup.entrance_point_local_m[i, :2]) < 1e-8
                   and np.linalg.norm(lookup.entrance_direction_local[i, :2]) < 1e-8)
     differential = kernel.local_differential(anchor, neighbors=64)
+    record = build_boundary_point_record(
+        [train], point_width_m=.004, direction_width_rad=.12,
+        relative_frequency_width=.02, neighbors=64, support_radius=2.)
+    assert record["differential_probe"]["supported_edges"] > 0
     assert differential.measured_neighbors >= 25
     assert abs(differential.etendue_ratio - 1.) < .1
     point_errors = []

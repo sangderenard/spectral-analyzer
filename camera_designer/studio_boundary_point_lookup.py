@@ -424,7 +424,7 @@ class BoundaryPointKernel:
 
 
 def _record_for_lookup(lookup, folders, kernel, direction_width_rad,
-                       relative_frequency_width, neighbors):
+                       relative_frequency_width, neighbors, probe=None):
     runs = []
     for folder, receipt in zip(folders, lookup.run_receipts):
         if receipt is None:
@@ -434,6 +434,21 @@ def _record_for_lookup(lookup, folders, kernel, direction_width_rad,
                      "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
                      "scene_digest": receipt["scene_digest"],
                      "gimbal_pose": receipt["gimbal_pose"]})
+    if probe is None:
+        group_sample = np.unique(np.linspace(
+            0, len(kernel.keys) - 1, min(32, len(kernel.keys)), dtype=np.int64))
+        attempted = supported = 0
+        for group in group_sample:
+            edges = kernel.edge_order[kernel.group_offsets[group]:
+                                      kernel.group_offsets[group + 1]][:4]
+            for edge in edges:
+                attempted += 1
+                try:
+                    kernel.local_differential(int(edge), neighbors=64)
+                    supported += 1
+                except ValueError:
+                    pass
+        probe = {"sampled_edges": attempted, "supported_edges": supported}
     return {"schema": "studio-boundary-point-kernel-v1",
             "object_digest": lookup.object_digest,
             "boundary_radius_m": lookup.boundary_radius_m,
@@ -445,6 +460,7 @@ def _record_for_lookup(lookup, folders, kernel, direction_width_rad,
             "support_radius": kernel.support_radius,
             "measured_edges": len(lookup.exit_observation),
             "entrance_states": len(lookup.keys),
+            "differential_probe": probe,
             "frequency_interval_hz": [float(np.min(lookup.frequency_hz)),
                                       float(np.max(lookup.frequency_hz))]}
 
@@ -481,10 +497,16 @@ def load_boundary_point_record(record, run_folders, *, side="entrance"):
         relative_frequency_width=record.get("relative_frequency_width"),
         neighbors=record.get("neighbors"), support_radius=record.get("support_radius"),
         side=side)
+    probe = record.get("differential_probe")
+    if (not isinstance(probe, dict) or
+            type(probe.get("sampled_edges")) is not int or
+            type(probe.get("supported_edges")) is not int or
+            not 0 <= probe["supported_edges"] <= probe["sampled_edges"] <= 128):
+        raise ValueError("invalid saved differential coverage probe")
     rebuilt = _record_for_lookup(lookup, folders, kernel,
                                  record.get("direction_width_rad"),
                                  record.get("relative_frequency_width"),
-                                 record.get("neighbors"))
+                                 record.get("neighbors"), probe=probe)
     if rebuilt != record:
         raise ValueError("boundary point kernel no longer matches its native scans")
     return kernel

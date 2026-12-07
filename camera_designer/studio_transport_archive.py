@@ -66,6 +66,9 @@ class NativeRunArchive:
         roots = np.asarray(root_rows, np.float32)
         if roots.ndim != 2 or roots.shape[1] != 12 or not len(roots) or not np.isfinite(roots).all():
             raise ValueError("archive needs the actual submitted SourceRec12 roots")
+        from .studio_boundary_observer import PassiveSphereObserver
+        self.observer = (PassiveSphereObserver(self.receipt["boundary"])
+                         if "boundary" in self.receipt else None)
         self.layout = dict(transition_layout)
         if self.layout.get("version") != 1 or self.layout.get("stride", 0) <= 0:
             raise ValueError("unknown native Studio transition record layout")
@@ -78,6 +81,9 @@ class NativeRunArchive:
                        for index in range(0, len(roots), drain_rows)]
         self.counts = {"roots": len(roots), "records": 0, "transitions": 0}
         self.index = {"records": 0, "transitions": 0}
+        if self.observer is not None:
+            self.counts["crossings"] = 0
+            self.index["crossings"] = 0
 
     def write(self, records, transitions):
         n_records = len(records["kind"])
@@ -90,6 +96,13 @@ class NativeRunArchive:
             if any(array.shape[0] != n_records for array in arrays.values()):
                 raise ValueError("native ray record columns have inconsistent lengths")
             self.chunks.append(_save_chunk(self.folder, "records", self.index["records"], arrays))
+            if self.observer is not None:
+                crossings = self.observer.crossings(arrays, self.counts["records"])
+                if len(crossings["record_index"]):
+                    self.chunks.append(_save_chunk(self.folder, "crossings",
+                                                   self.index["crossings"], crossings))
+                    self.index["crossings"] += 1
+                    self.counts["crossings"] += len(crossings["record_index"])
             self.index["records"] += 1
             self.counts["records"] += n_records
         if n_transitions:

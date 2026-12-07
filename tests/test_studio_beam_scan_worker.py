@@ -41,10 +41,19 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     result = render(payload, config_path, tmp_path / "archive")
     assert result["archive_counts"]["roots"] > 0
     assert result["archive_counts"]["records"] > 0
+    assert result["archive_counts"]["crossings"] > 0
     folder = tmp_path / "archive" / ("a" * 64) / "runs" / result["archive_run"]
     manifest = json.loads((folder / "manifest.json").read_text())
     assert manifest["receipt"]["source"]["root_count"] == result["roots"]
     assert "table-light:1" in manifest["receipt"]["source"]["groups"].values()
+    boundary = manifest['receipt']['boundary']
+    assert boundary['kind'] == 'passive-sphere-observer-v1'
+    crossing_chunks = [chunk for chunk in manifest['chunks'] if chunk['file'].startswith('crossings-')]
+    crossings = np.concatenate([np.load(folder / chunk['file'])['point_m']
+                                for chunk in crossing_chunks])
+    assert len(crossings) == result['archive_counts']['crossings']
+    assert np.allclose(np.linalg.norm(crossings - boundary['center_m'], axis=1),
+                       boundary['radius_m'], atol=1e-6)
     scan_nm = [405., 450., 488., 532., 550., 594., 632.8, 650.]
     assert manifest["receipt"]["spectrum"]["wavelengths_um"] == pytest.approx([nm / 1000 for nm in scan_nm])
     root_chunks = [chunk for chunk in manifest["chunks"] if chunk["file"].startswith("roots-")]

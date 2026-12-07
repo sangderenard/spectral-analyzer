@@ -93,6 +93,10 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
     low, high = scene[6]
     receipt = None
     if archive_root is not None:
+        from camera_designer.studio_boundary_observer import object_boundary
+        boundary = object_boundary(vertices, scale_m=float(config.get('scale_m', .025)),
+                                   center_m=config['object_center_m'],
+                                   rotation=config.get('object_rotation'))
         digest = hashlib.sha256()
         digest.update(payload.read_bytes())
         digest.update(config_path.read_bytes())
@@ -103,8 +107,8 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
         receipt = {'object_digest': config['object_digest'], 'scene_digest': digest.hexdigest(),
                    'source': {'groups': {str(key): value for key, value in native_to_laser.items()},
                               'profiles': profiles, 'sampling': sampling, 'root_count': len(roots)},
-                   'gimbal_pose': config['gimbal_pose'],
-                   'spectrum': {'mode': config['transport'], 'wavelengths_um': list(wavelengths)},
+                   'gimbal_pose': config['gimbal_pose'], 'boundary': boundary,
+                   'spectrum': {'mode': 'explicit:8', 'wavelengths_um': list(wavelengths)},
                    'transport': {'kernel': 'native-t5', 'max_bounces': int(config.get('max_bounces', 8)),
                                  'max_children': 2, 'min_amplitude': 1e-12}}
     result = trace_native_studio_beams(

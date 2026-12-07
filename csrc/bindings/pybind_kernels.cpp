@@ -2048,7 +2048,8 @@ struct PyRayTracer
         std::string          shader_dir      = "",
         py::object           launch_times    = py::none(),
         py::object           resolved_frequencies_hz = py::none(),
-        py::object           resolved_pdfs_hz = py::none())
+        py::object           resolved_pdfs_hz = py::none(),
+        py::object           sensor_origin_yz = py::none())
     {
         auto io = origins   .request();
         auto id = directions.request();
@@ -2085,6 +2086,24 @@ struct PyRayTracer
             cflag_arr = color_flags.cast<py::array_t<uint8_t>>();
             if (cflag_arr.request().size != n_rays)
                 throw std::invalid_argument("color_flags length must match origins");
+        }
+        py::array_t<double, py::array::c_style | py::array::forcecast> sensor_yz_arr;
+        const bool has_sensor_yz = !sensor_origin_yz.is_none();
+        if (has_sensor_yz) {
+            sensor_yz_arr = sensor_origin_yz.cast<decltype(sensor_yz_arr)>();
+            if (sensor_yz_arr.ndim() != 2 || sensor_yz_arr.shape(0) != n_rays ||
+                sensor_yz_arr.shape(1) != 2)
+                throw std::invalid_argument("sensor_origin_yz must be (N,2)");
+            if (!has_cflag)
+                throw std::invalid_argument("sensor_origin_yz requires sensor color flags");
+            const double* yz = sensor_yz_arr.data();
+            const uint8_t* flags = cflag_arr.data();
+            for (int i = 0; i < n_rays; ++i)
+                if ((flags[i] & 1u) == 0u || !std::isfinite(yz[2*i]) ||
+                    !std::isfinite(yz[2*i+1]) ||
+                    !std::isfinite(static_cast<float>(yz[2*i])) ||
+                    !std::isfinite(static_cast<float>(yz[2*i+1])))
+                    throw std::invalid_argument("sensor_origin_yz requires finite sensor rays");
         }
         py::array_t<double> ltime_arr;
         bool has_ltime = !launch_times.is_none();
@@ -2170,15 +2189,17 @@ struct PyRayTracer
             uint32_t bdpt_sid = _bdpt_subpath_counter.fetch_add(1u, std::memory_order_relaxed);
             if (bdpt_sid == 0u)
                 bdpt_sid = _bdpt_subpath_counter.fetch_add(1u, std::memory_order_relaxed);
-            ri.bdpt_subpath_id = bdpt_sid;
+            ri.bdpt_subpath_id = ((ri.color_flag & 1u) != 0u)
+                ? (0x80000000u | (bdpt_sid & 0x7fffffffu)) : (bdpt_sid & 0x7fffffffu);
             ri.bdpt_vertex     = 0u;
             ri.bdpt_stream     = ((ri.color_flag & 1u) != 0u) ? BDPT_SIDE_SENSOR : BDPT_SIDE_LIGHT;
             ri.bdpt_strategy   = 0u;
             /* For backward (sensor-cast) rays, record the pixel origin so it
              * can be used to splat the sensor image after any number of bounces. */
             if ((ri.color_flag & 1u) != 0u) {
-                ri.sensor_origin_y = static_cast<float>(op[i*3+1]);
-                ri.sensor_origin_z = static_cast<float>(op[i*3+2]);
+                const double* sensor_pos = has_sensor_yz ? sensor_yz_arr.data() + i*2 : op + i*3 + 1;
+                ri.sensor_origin_y = static_cast<float>(sensor_pos[0]);
+                ri.sensor_origin_z = static_cast<float>(has_sensor_yz ? sensor_pos[1] : op[i*3+2]);
             }
         }
 
@@ -7614,6 +7635,7 @@ Returns dict with:
              py::arg("launch_times")    = py::none(),
              py::arg("resolved_frequencies_hz") = py::none(),
              py::arg("resolved_pdfs_hz") = py::none(),
+             py::arg("sensor_origin_yz") = py::none(),
 R"doc(Non-blocking submit: push ray intents into the persistent pipeline.
 Returns immediately; the pipeline processes them concurrently.
 launch_times: optional per-ray launch time in seconds (float64, shape (N,)).
@@ -7623,6 +7645,9 @@ resolved_frequencies_hz and resolved_pdfs_hz are paired per-ray arrays for
 an already sampled continuous-wavelength root. A paired (0,0) leaves a
 fixed-line root in its original transport lane. For resolved roots the single
 nonzero amplitude band identifies the lane; every child keeps frequency/PDF.
+sensor_origin_yz optionally preserves each sensor ray's original film-plane
+coordinates when its world origin has been moved by a calibrated optical
+boundary. It requires color_flags with the sensor bit set for every row.
 Call drain_records() to collect output records.)doc")
         .def("submit_emissive_triangles", &PyRayTracer::submit_emissive_triangles,
              py::arg("tri_ids"),

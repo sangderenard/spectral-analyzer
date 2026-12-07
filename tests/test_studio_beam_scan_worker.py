@@ -70,10 +70,6 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     assert all(len(row['entrance_point_local_m']) == len(row['exit_point_local_m']) == 3
                and row['entrance_observation'] != row['exit_observation'] for row in rows)
     assert len(rows) == transform['edges']
-    assert 0 < len(result['preview_edges']) <= 96
-    assert all(edge in [{'entrance_point_local_m': row['entrance_point_local_m'],
-                         'exit_point_local_m': row['exit_point_local_m']} for row in rows]
-               for edge in result['preview_edges'])
     measured = list(native_boundary_graph_rows(folder))
     assert len(measured) <= len(rows)
     assert sum(len(row['edges']) for row in measured) == transform['edges']

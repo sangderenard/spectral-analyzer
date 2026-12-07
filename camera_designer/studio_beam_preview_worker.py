@@ -117,7 +117,8 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
                     for material, identity in laser_materials.items()}
         receipt = {'object_digest': config['object_digest'], 'scene_digest': digest.hexdigest(),
                    'source': {'groups': {str(key): value for key, value in native_to_laser.items()},
-                              'profiles': profiles, 'sampling': sampling, 'root_count': len(roots)},
+                              'profiles': profiles, 'sampling': sampling, 'root_count': len(roots),
+                              **({'pose': config['source_pose']} if 'source_pose' in config else {})},
                    'gimbal_pose': config['gimbal_pose'], 'boundary': boundary,
                    'spectrum': {'mode': 'mixed-continuous:8', 'wavelengths_um': list(wavelengths),
                                 'resolved_roots': int(np.count_nonzero(root_pdf_hz)),

@@ -750,6 +750,8 @@ struct PyRayTracer
      * can enable the GPU backend.  Ignored after the pipeline is created. */
     bool        _use_gpu_compute = false;
     bool        _force_cpu_t5 = false;
+    std::array<double, 3> _observation_center_m{};
+    double      _observation_radius_m = 0.;
     int         _bdpt_connection_record_limit = 10000000;
     bool        _gpu_all_stages  = false;
     bool        _gpu_skip_record_readback = false;
@@ -789,6 +791,9 @@ struct PyRayTracer
             cfg.max_intent_queue    = _max_intent_queue;
             cfg.use_gpu_compute             = _use_gpu_compute;
             cfg.force_cpu_t5                = _force_cpu_t5;
+            std::copy(_observation_center_m.begin(), _observation_center_m.end(),
+                      cfg.observation_center_m);
+            cfg.observation_radius_m = _observation_radius_m;
             cfg.bdpt_max_connections        = _bdpt_connection_record_limit;
             cfg.gpu_all_stages              = _gpu_all_stages;
             cfg.gpu_skip_record_readback    = _gpu_skip_record_readback;
@@ -2041,7 +2046,9 @@ struct PyRayTracer
         bool                 use_gpu_compute = false,
         bool                 gpu_all_stages  = false,
         std::string          shader_dir      = "",
-        py::object           launch_times    = py::none())
+        py::object           launch_times    = py::none(),
+        py::object           resolved_frequencies_hz = py::none(),
+        py::object           resolved_pdfs_hz = py::none())
     {
         auto io = origins   .request();
         auto id = directions.request();
@@ -2086,6 +2093,18 @@ struct PyRayTracer
             if (ltime_arr.request().size != n_rays)
                 throw std::invalid_argument("launch_times length must match origins");
         }
+        const bool resolved = !resolved_frequencies_hz.is_none();
+        if (resolved != !resolved_pdfs_hz.is_none())
+            throw std::invalid_argument("resolved frequencies and PDFs must be supplied together");
+        py::array_t<double, py::array::c_style | py::array::forcecast> resolved_freq_arr;
+        py::array_t<double, py::array::c_style | py::array::forcecast> resolved_pdf_arr;
+        if (resolved) {
+            resolved_freq_arr = resolved_frequencies_hz.cast<decltype(resolved_freq_arr)>();
+            resolved_pdf_arr = resolved_pdfs_hz.cast<decltype(resolved_pdf_arr)>();
+            if (resolved_freq_arr.ndim() != 1 || resolved_pdf_arr.ndim() != 1
+                    || resolved_freq_arr.size() != n_rays || resolved_pdf_arr.size() != n_rays)
+                throw std::invalid_argument("resolved frequencies and PDFs must be one per ray");
+        }
 
         const double* op = static_cast<const double*>(io.ptr);
         const double* dp = static_cast<const double*>(id.ptr);
@@ -2101,6 +2120,8 @@ struct PyRayTracer
             ? static_cast<const uint8_t*>(cflag_arr.request().ptr) : nullptr;
         const double*   ltp = has_ltime
             ? static_cast<const double*>(ltime_arr.request().ptr) : nullptr;
+        const double* resolved_frequency = resolved ? resolved_freq_arr.data() : nullptr;
+        const double* resolved_pdf = resolved ? resolved_pdf_arr.data() : nullptr;
 
         std::vector<RayIntent> intents(n_rays);
         for (int i = 0; i < n_rays; ++i) {
@@ -2113,6 +2134,29 @@ struct PyRayTracer
                     ri.amp[b] = ap[i*amp_bands + b];
             } else {
                 ri.amp.setOnes();
+            }
+            if (resolved && (resolved_frequency[i] != 0.0 || resolved_pdf[i] != 0.0)) {
+                if (!std::isfinite(resolved_frequency[i]) || resolved_frequency[i] <= 0.0
+                        || !std::isfinite(resolved_pdf[i]) || resolved_pdf[i] <= 0.0)
+                    throw std::invalid_argument("resolved ray frequency and PDF must be finite and positive");
+                if (amp_bands != _n_bands)
+                    throw std::invalid_argument("resolved ray amplitudes must match the tracer bands");
+                int active_lane = -1;
+                for (int b = 0; b < amp_bands; ++b) {
+                    if (std::norm(ri.amp[b]) == 0.0) continue;
+                    if (active_lane >= 0)
+                        throw std::invalid_argument("resolved ray must have exactly one active spectral lane");
+                    active_lane = b;
+                }
+                if (active_lane < 0)
+                    throw std::invalid_argument("resolved ray must have one active spectral lane");
+                const float pdf = static_cast<float>(resolved_pdf[i]);
+                if (!std::isfinite(pdf) || pdf <= 0.0f)
+                    throw std::invalid_argument("resolved ray PDF is outside native float range");
+                ri.spectral_frequency_hz = resolved_frequency[i];
+                ri.spectral_pdf = pdf;
+                ri.spectral_lane_id = static_cast<uint8_t>(active_lane);
+                ri.spectral_resolved = 1u;
             }
             ri.src_id        = sp ? sp[i] : i;
             ri.tag           = tp ? tp[i] : static_cast<uint64_t>(i);
@@ -2291,6 +2335,8 @@ struct PyRayTracer
 
         py::array_t<uint8_t>  kind_arr(N);
         py::array_t<uint64_t> tag_arr(N);
+        py::array_t<uint64_t> path_id_arr(N);
+        py::array_t<uint64_t> parent_path_id_arr(N);
         py::array_t<int32_t>  src_id_arr(N);
         py::array_t<int32_t>  bounce_arr(N);
         py::array_t<float>    seg_start_arr({(py::ssize_t)N, (py::ssize_t)3});
@@ -2318,6 +2364,8 @@ struct PyRayTracer
         if (N > 0) {
             auto* k   = kind_arr      .mutable_data();
             auto* tg  = tag_arr       .mutable_data();
+            auto* pi  = path_id_arr   .mutable_data();
+            auto* ppi = parent_path_id_arr.mutable_data();
             auto* si  = src_id_arr    .mutable_data();
             auto* bo  = bounce_arr    .mutable_data();
             auto* ss  = seg_start_arr .mutable_data();
@@ -2346,6 +2394,8 @@ struct PyRayTracer
                 const RayRecord& r = recs[i];
                 k[i]  = static_cast<uint8_t>(r.kind);
                 tg[i] = r.tag;
+                pi[i] = r.path_id;
+                ppi[i] = r.parent_path_id;
                 si[i] = r.src_id;
                 bo[i] = r.bounce;
                 ss[i*3+0] = r.seg_start[0]; ss[i*3+1] = r.seg_start[1]; ss[i*3+2] = r.seg_start[2];
@@ -2382,6 +2432,8 @@ struct PyRayTracer
         py::dict out;
         out["kind"]       = kind_arr;
         out["tag"]        = tag_arr;
+        out["path_id"]    = path_id_arr;
+        out["parent_path_id"] = parent_path_id_arr;
         out["src_id"]     = src_id_arr;
         out["bounce"]     = bounce_arr;
         out["seg_start"]  = seg_start_arr;
@@ -2982,6 +3034,61 @@ struct PyRayTracer
         if (!batch.empty())
             std::memcpy(arr.mutable_data(), batch.data(), batch.size()*sizeof(batch[0]));
         return arr;
+    }
+
+    void set_observation_sphere(
+        py::array_t<double, py::array::c_style | py::array::forcecast> center,
+        double radius)
+    {
+        if (_pipeline)
+            throw std::runtime_error("passive shell must be installed before pipeline creation");
+        auto c = center.request();
+        if (c.size != 3 || c.ndim != 1 || !std::isfinite(radius) || radius <= 0.)
+            throw std::invalid_argument("passive shell requires a finite center and positive radius");
+        const double* values = static_cast<const double*>(c.ptr);
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(values[i]))
+                throw std::invalid_argument("passive shell center must be finite");
+            _observation_center_m[static_cast<size_t>(i)] = values[i];
+        }
+        _observation_radius_m = radius;
+    }
+
+    py::array_t<uint8_t> drain_boundary_samples(int max_n = 256) {
+        constexpr py::ssize_t stride = sizeof(RayBoundarySampleV1);
+        if (!_pipeline || max_n <= 0)
+            return py::array_t<uint8_t>(std::vector<py::ssize_t>{0, stride});
+        std::vector<RayBoundarySampleV1> batch;
+        ray_pipeline_drain_boundary_samples(_pipeline, batch, max_n);
+        auto arr = py::array_t<uint8_t>(
+            std::vector<py::ssize_t>{static_cast<py::ssize_t>(batch.size()), stride});
+        if (!batch.empty())
+            std::memcpy(arr.mutable_data(), batch.data(), batch.size()*sizeof(batch[0]));
+        return arr;
+    }
+
+    py::dict boundary_sample_layout() const {
+        py::dict out;
+        out["version"] = 1;
+        out["stride"] = sizeof(RayBoundarySampleV1);
+        out["max_bands"] = RAY_RECORD_MAX_BANDS;
+        out["n_bands"] = offsetof(RayBoundarySampleV1, n_bands);
+        out["tag"] = offsetof(RayBoundarySampleV1, tag);
+        out["path_id"] = offsetof(RayBoundarySampleV1, path_id);
+        out["parent_path_id"] = offsetof(RayBoundarySampleV1, parent_path_id);
+        out["src_id"] = offsetof(RayBoundarySampleV1, src_id);
+        out["bounce"] = offsetof(RayBoundarySampleV1, bounce);
+        out["orientation"] = offsetof(RayBoundarySampleV1, orientation);
+        out["segment_medium_mat_idx"] = offsetof(RayBoundarySampleV1, segment_medium_mat_idx);
+        out["point_m"] = offsetof(RayBoundarySampleV1, point_m);
+        out["direction"] = offsetof(RayBoundarySampleV1, direction);
+        out["normal"] = offsetof(RayBoundarySampleV1, normal);
+        out["path_len_m"] = offsetof(RayBoundarySampleV1, path_len_m);
+        out["frequency_hz"] = offsetof(RayBoundarySampleV1, frequency_hz);
+        out["frequency_pdf_hz"] = offsetof(RayBoundarySampleV1, frequency_pdf_hz);
+        out["amp_re"] = offsetof(RayBoundarySampleV1, amp_re);
+        out["amp_im"] = offsetof(RayBoundarySampleV1, amp_im);
+        return out;
     }
 
     py::dict studio_transition_layout() const {
@@ -7505,11 +7612,17 @@ Returns dict with:
              py::arg("gpu_all_stages")  = false,
              py::arg("shader_dir")      = "",
              py::arg("launch_times")    = py::none(),
+             py::arg("resolved_frequencies_hz") = py::none(),
+             py::arg("resolved_pdfs_hz") = py::none(),
 R"doc(Non-blocking submit: push ray intents into the persistent pipeline.
 Returns immediately; the pipeline processes them concurrently.
 launch_times: optional per-ray launch time in seconds (float64, shape (N,)).
 Defaults to 0.0 for every ray. Propagated unchanged through every child
 bounce; local_time at any later crossing = launch_time + path_len/speed_m_s.
+resolved_frequencies_hz and resolved_pdfs_hz are paired per-ray arrays for
+an already sampled continuous-wavelength root. A paired (0,0) leaves a
+fixed-line root in its original transport lane. For resolved roots the single
+nonzero amplitude band identifies the lane; every child keeps frequency/PDF.
 Call drain_records() to collect output records.)doc")
         .def("submit_emissive_triangles", &PyRayTracer::submit_emissive_triangles,
              py::arg("tri_ids"),
@@ -7846,6 +7959,14 @@ indices travel together. This does not consume the ordinary ray output.)doc")
         .def("studio_transition_layout",
              &PyRayTracer::studio_transition_layout,
 R"doc(Return byte offsets and stride of the native version-1 transition row.)doc")
+        .def("set_observation_sphere", &PyRayTracer::set_observation_sphere,
+             py::arg("center_m"), py::arg("radius_m"),
+             "Install a noninteracting native observation shell before transport.")
+        .def("drain_boundary_samples", &PyRayTracer::drain_boundary_samples,
+             py::arg("max_n") = 256,
+             "Drain complex native ray states exactly at the passive shell.")
+        .def("boundary_sample_layout", &PyRayTracer::boundary_sample_layout,
+             "Return byte offsets and stride of native boundary sample rows.")
         .def("submit_intents_flat",
              &PyRayTracer::submit_intents_flat,
              py::arg("buf"),

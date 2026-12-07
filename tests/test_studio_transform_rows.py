@@ -1,4 +1,4 @@
-"""One boundary input retains its associated array of native exit points."""
+"""Native lineage associates entrance points with their own exit points."""
 import json
 import numpy as np
 import pytest
@@ -6,62 +6,124 @@ import pytest
 from camera_designer.studio_transform_rows import TransformRows
 
 
-def _crossings(tag, orientation, points, directions):
-    return {"tag": np.full(len(orientation), tag, np.uint64),
-            "orientation": np.asarray(orientation, np.int8),
-            "point_m": np.asarray(points, np.float64),
-            "direction": np.asarray(directions, np.float64)}
-
-
-def test_one_entrance_has_multiple_exit_points(tmp_path):
+def _writer(tmp_path):
     roots = np.zeros((1, 12), np.float32)
     roots[0, :3] = [-2., 0., 0.]
     roots[0, 8] = 299792458. / 532e-9
-    boundary = {"center_m": [0, 0, 0], "radius_m": 1.,
-                "object_rotation": np.eye(3).tolist()}
-    writer = TransformRows(tmp_path, roots, boundary)
-    writer.add(_crossings(0, [-1, 1, 1],
-                          [[-1, 0, 0], [1, 0, 0], [-1, 0, 0]],
-                          [[1, 0, 0], [1, 0, 0], [-1, 0, 0]]))
+    return TransformRows(tmp_path, roots, {
+        "center_m": [0, 0, 0], "radius_m": 1.,
+        "object_rotation": np.eye(3).tolist(),
+        "non_object_triangle_start": 12})
+
+
+def _paths(writer, ids, parents):
+    writer.add_paths({
+        "tag": np.zeros(len(ids), np.uint64),
+        "path_id": np.asarray(ids, np.uint64),
+        "parent_path_id": np.asarray(parents, np.uint64)})
+
+
+def _crossings(ids, orientation, points):
+    n = len(ids)
+    return {
+        "tag": np.zeros(n, np.uint64),
+        "path_id": np.asarray(ids, np.uint64),
+        "parent_path_id": np.zeros(n, np.uint64),
+        "record_index": np.arange(n, dtype=np.uint64),
+        "distance_from_seg_start_m": np.ones(n, np.float64),
+        "orientation": np.asarray(orientation, np.int8),
+        "point_m": np.asarray(points, np.float64),
+        "direction": np.tile([1., 0., 0.], (n, 1))}
+
+
+def _row(tmp_path, result):
+    lines = (tmp_path / result["file"]).read_text().splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def test_one_entrance_branches_to_multiple_exit_points(tmp_path):
+    writer = _writer(tmp_path)
+    _paths(writer, [1, 2, 3], [0, 1, 1])
+    writer.add(_crossings([1, 2, 3], [-1, 1, 1],
+                          [[-1, 0, 0], [1, 0, 0], [0, 1, 0]]))
+    result = writer.publish()
+    assert result["rows"] == 2
+    assert result["entrance_points"] == 1
+    assert result["exit_points"] == result["edges"] == 2
+    rows = _row(tmp_path, result)
+    assert [row["entrance_point_local_m"] for row in rows] == [[-1., 0., 0.]] * 2
+    assert [row["entrance_observation"] for row in rows] == [0, 0]
+    assert [row["exit_point_local_m"] for row in rows] == [[1., 0., 0.], [0., 1., 0.]]
+    assert [row["exit_observation"] for row in rows] == [1, 2]
+    assert all(set(row) == {"entrance_point_local_m", "exit_point_local_m",
+                            "entrance_observation", "exit_observation", "source_root"}
+               for row in rows)
+
+
+def test_reentry_has_two_entrance_points_and_two_graph_edges(tmp_path):
+    writer = _writer(tmp_path)
+    _paths(writer, [1, 2, 3, 4], [0, 1, 2, 3])
+    writer.add(_crossings([1, 2, 3, 4], [-1, 1, -1, 1],
+                          [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0]]))
+    result = writer.publish()
+    assert result["rows"] == 2
+    assert result["entrance_points"] == 2
+    rows = _row(tmp_path, result)
+    assert [row["entrance_point_local_m"] for row in rows] == [[-1., 0., 0.], [0., -1., 0.]]
+    assert [row["entrance_observation"] for row in rows] == [0, 2]
+    assert [row["exit_point_local_m"] for row in rows] == [[1., 0., 0.], [0., 1., 0.]]
+    assert [row["exit_observation"] for row in rows] == [1, 3]
+
+
+def test_fixture_hit_blocks_only_its_descendant_exit(tmp_path):
+    writer = _writer(tmp_path)
+    _paths(writer, [1, 2, 3, 4], [0, 1, 2, 1])
+    writer.add(_crossings([1, 3, 4], [-1, 1, 1],
+                          [[-1, 0, 0], [1, 0, 0], [0, 1, 0]]))
+    writer.exclude_native_fixture_hits({
+        "kind": np.array([0], np.uint8), "hit_tri": np.array([12], np.int32),
+        "seg_start": np.array([[-1., 0, 0]], np.float32),
+        "pos": np.array([[.5, 0, 0]], np.float32),
+        "tag": np.array([0], np.uint64), "path_id": np.array([2], np.uint64)})
     result = writer.publish()
     assert result["rows"] == 1
-    assert result["exit_points"] == 2
-    rows = [json.loads(line) for line in (tmp_path / result["file"]).read_text().splitlines()]
-    assert len(rows) == 1
-    assert rows[0]["wavelength_nm"] == pytest.approx(532.)
-    assert rows[0]["entrance_point"] == [-1., 0., 0.]
-    assert rows[0]["exit_points"] == [[1., 0., 0.], [-1., 0., 0.]]
-    assert set(rows[0]) == {"entrance_angles_rad", "incidence_angles_rad",
-                            "wavelength_nm", "entrance_point", "exit_points", "source_root"}
-
-
-def test_fixture_hit_inside_shell_excludes_the_root(tmp_path):
-    roots = np.zeros((1, 12), np.float32)
-    roots[0, :3] = [-2., 0., 0.]
-    roots[0, 8] = 299792458. / 532e-9
-    writer = TransformRows(tmp_path, roots, {"center_m": [0, 0, 0],
-                           "radius_m": 1., "object_rotation": np.eye(3).tolist(),
-                           "non_object_triangle_start": 12})
-    writer.add(_crossings(0, [-1, 1], [[-1, 0, 0], [1, 0, 0]],
-                          [[1, 0, 0]] * 2))
-    writer.exclude_native_fixture_hits({"kind": np.array([0], np.uint8),
-                                         "hit_tri": np.array([12], np.int32),
-                                         "pos": np.array([[.5, 0, 0]], np.float32),
-                                         "tag": np.array([0], np.uint64)})
-    result = writer.publish()
-    assert result["rows"] == 0
     assert result["occluded_roots"] == 1
+    row, = _row(tmp_path, result)
+    assert row["entrance_point_local_m"] == [-1., 0., 0.]
+    assert row["exit_point_local_m"] == [0., 1., 0.]
 
 
-def test_reentry_is_excluded_until_it_can_be_associated(tmp_path):
-    roots = np.zeros((1, 12), np.float32)
-    roots[0, :3] = [-2., 0., 0.]
-    roots[0, 8] = 299792458. / 532e-9
-    writer = TransformRows(tmp_path, roots, {"center_m": [0, 0, 0],
-                           "radius_m": 1., "object_rotation": np.eye(3).tolist()})
-    writer.add(_crossings(0, [-1, 1, -1, 1],
-                          [[-1, 0, 0], [1, 0, 0], [-1, 0, 0], [1, 0, 0]],
-                          [[1, 0, 0]] * 4))
+def test_fixture_before_shell_counts_unobserved_root_without_inventing_points(tmp_path):
+    writer = _writer(tmp_path)
+    _paths(writer, [1, 2], [0, 0])
+    writer.exclude_native_fixture_hits({
+        "kind": np.array([0, 0], np.uint8),
+        "hit_tri": np.array([12, 12], np.int32),
+        "seg_start": np.array([[-2., 0, 0], [-2., 2., 0]], np.float32),
+        "pos": np.array([[-1.5, 0, 0], [-1.5, 2., 0]], np.float32),
+        "tag": np.array([0, 0], np.uint64),
+        "path_id": np.array([1, 2], np.uint64)})
     result = writer.publish()
-    assert result["rows"] == 0
-    assert result["ambiguous_roots"] == 1
+    assert result["preentry_occluded_roots"] == 1
+    assert result["rows"] == result["entrance_points"] == result["exit_points"] == 0
+    assert _row(tmp_path, result) == []
+
+
+def test_absorbed_root_keeps_entrance_point_without_an_exit(tmp_path):
+    writer = _writer(tmp_path)
+    _paths(writer, [1], [0])
+    writer.add(_crossings([1], [-1], [[-1, 0, 0]]))
+    result = writer.publish()
+    assert result["no_exit_roots"] == 1
+    assert result["entrance_points"] == result["unpaired_entrance_points"] == 1
+    assert _row(tmp_path, result) == []
+
+
+def test_unpaired_exit_point_is_kept_without_inventing_an_edge(tmp_path):
+    writer = _writer(tmp_path)
+    _paths(writer, [1], [0])
+    writer.add(_crossings([1], [1], [[1, 0, 0]]))
+    result = writer.publish()
+    assert result["unpaired_exit_points"] == 1
+    assert result["exit_points"] == 1
+    assert _row(tmp_path, result) == []

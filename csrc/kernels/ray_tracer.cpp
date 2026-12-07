@@ -2369,9 +2369,12 @@ RayTracerState* ray_tracer_create(
 static inline double mat_field_at_frequency(
     const RayTracerState& st, int mat_idx, int lane, double frequency_hz, int field)
 {
-    if (!st.spectral_lut_cache.enabled || !(frequency_hz > 0.0))
+    if (!(frequency_hz > 0.0) ||
+            (!st.spectral_lut_cache.enabled &&
+             frequency_hz == st.freq_hz_vec[static_cast<size_t>(lane)]))
         return static_cast<double>(mat_band_record(st, mat_idx, lane)[field]);
-    /* MatBuf's 32 rows are the cached material LUT in continuous mode. */
+    /* Resolve an off-centre sampled root at its own frequency even when no
+     * global spectral LUT is installed. Keep fixed-band root values exact. */
     int last = 0;
     while (last + 1 < MAX_SPECTRAL_BANDS
            && mat_band_record(st, mat_idx, last + 1)[0] > 0.0f)
@@ -8895,8 +8898,10 @@ struct RayPipelineState {
     PipelineQueue<HitRecord>  Q_hit;
     PipelineQueue<RefinedHit> Q_refined;
     PipelineQueue<RayTransitionRecordV1> Q_transitions;
+    PipelineQueue<RayBoundarySampleV1> Q_boundary_samples;
     PipelineQueue<WaveIntent> Q_wave;
     PipelineQueue<RayRecord>  Q_out;    /* output records drained by the caller */
+    std::atomic<uint64_t> next_path_id{1}; /* zero denotes unavailable GPU lineage */
     PipelineQueue<WaveExitStateRecord> Q_wave_exit_states;
 
     /* Cold-built, solid contiguous Jones source state. Ray tags are the
@@ -18015,6 +18020,8 @@ static void pipeline_finish_ray(RayPipelineState& ps, uint8_t color_flag)
 
 static void pipeline_spawn_child(RayPipelineState& ps, RayIntent child)
 {
+    child.parent_path_id = child.path_id;
+    child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
     const uint8_t cf = child.color_flag;
     ++ps.in_flight;
     bdpt_family_spawn(ps, cf);
@@ -18043,6 +18050,8 @@ static void pipeline_spawn_wave_child(RayPipelineState& ps, RayIntent child)
         return;
     }
     const uint8_t cf = child.color_flag;
+    child.parent_path_id = child.path_id;
+    child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
     ++ps.in_flight;
     bdpt_family_spawn(ps, cf);
     if (!ps.Q_intent.push_bounded(std::move(child), WAVE_EXIT_INTENT_BOUND))
@@ -18133,6 +18142,8 @@ static void wave_arena_publish_terminal(
     RayRecord rec;
     rec.kind       = RayRecordKind::FIELD;
     rec.tag        = wi.ray.tag;
+    rec.path_id    = wi.ray.path_id;
+    rec.parent_path_id = wi.ray.parent_path_id;
     rec.src_id     = wi.ray.src_id;
     rec.bounce     = wi.ray.bounce;
     rec.arena_id   = terminal_arena;
@@ -20397,6 +20408,101 @@ static bool wave_reception_close_epoch(RayPipelineState& ps)
 
 /* ── T1: intersector ──────────────────────────────────────────────────────── */
 
+/* The one T1 amplitude law used by both the transport event and an optional
+ * passive calibration shell. Sampling a shorter segment does not change the
+ * queued intent, hit, or child rays. */
+static VXcd t1_amplitude_at(
+    const RayTracerState& st, const RayIntent& intent,
+    const V3d& pos0, const V3d& dir, double distance,
+    const RtResolvedStudioMedium& segment_medium, int segment_base,
+    double path_n)
+{
+    VXcd amplitude = intent.amp;
+    const int nb = std::min((int)amplitude.size(), st.n_bands);
+    const V3d point = pos0 + distance * dir;
+    const double studio_tau = segment_base < 0
+        ? studio_air_depth(st, pos0, point) : 0.0;
+    const double total_path = intent.path_len + path_n * distance;
+    for (int b = 0; b < nb; ++b) {
+        double n_re = 1.0, n_im = 0.0;
+        if (segment_base >= 0) {
+            n_re = mat_n_real_for_ray(st, segment_base, b, intent);
+            n_im = mat_n_imag_for_ray(st, segment_base, b, intent);
+            if (n_re < 1.0) n_re = 1.0;
+        }
+        for (int dye : segment_medium.dye_materials)
+            n_im += mat_n_imag_for_ray(st, dye, b, intent);
+        const double frequency_hz = ray_frequency(st, intent, b);
+        const double k_med = TWO_PI * frequency_hz / st.speed_m_s * n_re;
+        double alpha = st.atmo_abs[b];
+        if (segment_base >= 0)
+            alpha += TWO_PI * frequency_hz * n_im / st.speed_m_s;
+        const double atten = std::exp(-alpha * distance - studio_tau);
+        const double spread = ((intent.color_flag & 1u) != 0u)
+            ? 1.0 : 1.0 / (1.0 + total_path);
+        amplitude[b] *= std::polar(atten * spread, k_med * distance);
+    }
+    return amplitude;
+}
+
+static void t1_observe_boundary(
+    RayPipelineState& ps, const RayIntent& intent,
+    const V3d& pos0, const V3d& dir, double segment_limit)
+{
+    if (!(ps.cfg.observation_radius_m > 0.)) return;
+    RayTracerState& st = *ps.st;
+    const V3d center(ps.cfg.observation_center_m[0],
+                     ps.cfg.observation_center_m[1],
+                     ps.cfg.observation_center_m[2]);
+    double enter = 0., leave = 0.;
+    if (!ray_sphere_intersect(pos0, dir, center,
+                              ps.cfg.observation_radius_m, enter, leave)
+        || leave - enter <= 1e-9) return;
+    const bool authored = !st.studio_regions.empty();
+    const RtResolvedStudioMedium medium = authored
+        ? studio_region_medium_at(st, pos0, dir) : RtResolvedStudioMedium{};
+    if (!medium.valid) {
+        ps.cancel.store(true, std::memory_order_release);
+        return;
+    }
+    const int base = authored ? medium.base_material : intent.medium_mat_idx;
+    const int nb = std::min((int)intent.amp.size(), st.n_bands);
+    const int path_lane = intent.spectral_resolved
+        ? std::min<int>(intent.spectral_lane_id, std::max(0, nb - 1)) : 0;
+    const double path_n = base >= 0
+        ? std::max(1.0, mat_n_real_for_ray(st, base, path_lane, intent)) : 1.0;
+    for (int side = 0; side < 2; ++side) {
+        const double distance = side == 0 ? enter : leave;
+        if (!(distance > 1e-7 && distance <= segment_limit + 1e-7)) continue;
+        const V3d point = pos0 + distance * dir;
+        const V3d normal = (point - center) / ps.cfg.observation_radius_m;
+        const VXcd amplitude = t1_amplitude_at(
+            st, intent, pos0, dir, distance, medium, base, path_n);
+        RayBoundarySampleV1 sample;
+        sample.tag = intent.tag;
+        sample.path_id = intent.path_id;
+        sample.parent_path_id = intent.parent_path_id;
+        sample.src_id = intent.src_id;
+        sample.bounce = intent.bounce;
+        sample.orientation = side == 0 ? -1 : 1;
+        sample.segment_medium_mat_idx = base;
+        sample.path_len_m = intent.path_len + path_n * distance;
+        sample.frequency_pdf_hz = intent.spectral_resolved ? intent.spectral_pdf : 0.;
+        sample.n_bands = static_cast<uint32_t>(nb);
+        for (int axis = 0; axis < 3; ++axis) {
+            sample.point_m[axis] = point[axis];
+            sample.direction[axis] = dir[axis];
+            sample.normal[axis] = normal[axis];
+        }
+        for (int b = 0; b < nb; ++b) {
+            sample.frequency_hz[b] = ray_frequency(st, intent, b);
+            sample.amp_re[b] = amplitude[b].real();
+            sample.amp_im[b] = amplitude[b].imag();
+        }
+        ps.Q_boundary_samples.push_bounded(std::move(sample), ps.cfg.caller_queue_bound);
+    }
+}
+
 static void pipeline_intersector(RayPipelineState& ps)
 {
     using Clock = std::chrono::high_resolution_clock;
@@ -20552,10 +20658,16 @@ static void pipeline_intersector(RayPipelineState& ps)
             if (wave_id >= 0 && t_wave <= t_lens) lens_event_id = -1;
             else if (lens_event_id >= 0) wave_id = -1;
 
+            const double flight_limit = lens_event_id >= 0 ? t_lens
+                : (wave_id >= 0 ? t_wave : t_hit);
+            t1_observe_boundary(ps, intent, pos0, dir, flight_limit);
+
             if (hit_tri < 0 && wave_id < 0 && lens_event_id < 0) {
                 RayRecord rec;
                 rec.kind      = RayRecordKind::MISS;
                 rec.tag       = intent.tag;
+                rec.path_id   = intent.path_id;
+                rec.parent_path_id = intent.parent_path_id;
                 rec.src_id    = intent.src_id;
                 rec.bounce    = intent.bounce;
                 rec.seg_start[0] = static_cast<float>(pos0.x());
@@ -20591,8 +20703,7 @@ static void pipeline_intersector(RayPipelineState& ps)
             const double t_event = lens_event_id >= 0 ? t_lens
                 : (wave_id >= 0 ? t_wave : t_hit);
             const V3d event_pos  = pos0 + t_event * dir;
-            VXcd amp_prop        = intent.amp;
-            const int nb         = std::min((int)amp_prop.size(), st.n_bands);
+            const int nb         = std::min((int)intent.amp.size(), st.n_bands);
             const bool authored_regions = !st.studio_regions.empty();
             const RtResolvedStudioMedium segment_medium = authored_regions
                 ? studio_region_medium_at(st, pos0, dir)
@@ -20614,32 +20725,8 @@ static void pipeline_intersector(RayPipelineState& ps)
                 ? std::max(1.0, mat_n_real_for_ray(st, segment_base, path_lane, intent))
                 : 1.0;
             const double tot_len = intent.path_len + path_n * t_event;
-            const double studio_tau = segment_base < 0
-                ? studio_air_depth(st, pos0, event_pos) : 0.0;
-
-            for (int b = 0; b < nb; ++b) {
-                double n_re = 1.0, n_im = 0.0;
-                if (segment_base >= 0) {
-                    n_re = mat_n_real_for_ray(st, segment_base, b, intent);
-                    n_im = mat_n_imag_for_ray(st, segment_base, b, intent);
-                    if (n_re < 1.0) n_re = 1.0;
-                }
-                for (int dye : segment_medium.dye_materials)
-                    n_im += mat_n_imag_for_ray(st, dye, b, intent);
-                const double frequency_hz = ray_frequency(st, intent, b);
-                double k_med  = TWO_PI * frequency_hz / st.speed_m_s * n_re;
-                double alpha  = st.atmo_abs[b];
-                if (segment_base >= 0)
-                    alpha += TWO_PI * frequency_hz * n_im / st.speed_m_s;
-                double atten  = std::exp(-alpha * t_event - studio_tau);
-                /* Backward (sensor-cast) rays are importance-sampling paths, not
-                 * physical power carriers — skip 1/r² spherical spread so they
-                 * are not culled by the amplitude threshold before reaching the
-                 * scene emitters on the far side of the lens stack. */
-                double spread = ((intent.color_flag & 1u) != 0u) ? 1.0 : 1.0 / (1.0 + tot_len);
-                /* T1 phase shares T2/T4's exp(+i k OPL) convention. */
-                amp_prop[b] *= std::polar(atten * spread, k_med * t_event);
-            }
+            VXcd amp_prop = t1_amplitude_at(
+                st, intent, pos0, dir, t_event, segment_medium, segment_base, path_n);
 
             if (st.camera_field_grid)
                 accumulate_field_capture_segment(st, pos0, event_pos, amp_prop);
@@ -20727,6 +20814,8 @@ static void pipeline_intersector(RayPipelineState& ps)
                 RayRecord rec;
                 rec.kind              = RayRecordKind::STRIKE;
                 rec.tag               = intent.tag;
+                rec.path_id           = intent.path_id;
+                rec.parent_path_id    = intent.parent_path_id;
                 rec.src_id            = intent.src_id;
                 rec.bounce            = intent.bounce;
                 rec.seg_start[0]      = static_cast<float>(pos0.x());
@@ -21206,6 +21295,8 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         RayRecord rec;
         rec.kind              = RayRecordKind::TERMINAL;
         rec.tag               = h.ray.tag;
+        rec.path_id           = h.ray.path_id;
+        rec.parent_path_id    = h.ray.parent_path_id;
         rec.src_id            = h.ray.src_id;
         rec.bounce            = h.ray.bounce;
         rec.seg_start[0]      = static_cast<float>(h.seg_start.x());
@@ -21268,6 +21359,8 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         };
         auto enqueue_child = [&](RayIntent child) {
             if (!above_child_floor(child.amp, child.min_amplitude)) return;
+            child.parent_path_id = child.path_id;
+            child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
             const uint8_t cf = child.color_flag;
             ++ps.in_flight;
             bdpt_family_spawn(ps, cf);
@@ -22500,6 +22593,7 @@ void ray_pipeline_destroy(RayPipelineState* ps)
     ps->Q_hit.set_done();
     ps->Q_refined.set_done();
     ps->Q_transitions.set_done();
+    ps->Q_boundary_samples.set_done();
     ps->Q_wave.set_done();
     ps->Q_bdpt_vertices.set_done();
     ps->Q_bdpt_spectral.set_done();
@@ -22699,6 +22793,8 @@ void ray_pipeline_submit(
             batch.reserve(static_cast<size_t>(n_intents));
             for (int i = 0; i < n_intents; ++i) {
                 RayIntent ri = intents[i];
+                ri.parent_path_id = 0;
+                ri.path_id = ps->next_path_id.fetch_add(1, std::memory_order_relaxed);
                 resolve_root_spectrum(ri, i);
                 if (min_amp > ri.min_amplitude) ri.min_amplitude = min_amp;
                 if ((ri.color_flag & 1u) != 0u) ++n_sensor; else ++n_flash;
@@ -22717,6 +22813,8 @@ void ray_pipeline_submit(
     /* Slow path: bounded queue, high-priority items, or mixed batch. */
     for (int i = 0; i < n_intents; ++i) {
         RayIntent ri = intents[i];
+        ri.parent_path_id = 0;
+        ri.path_id = ps->next_path_id.fetch_add(1, std::memory_order_relaxed);
         resolve_root_spectrum(ri, i);
         if (min_amp > ri.min_amplitude) ri.min_amplitude = min_amp;
         const uint8_t color_flag = ri.color_flag;
@@ -23376,6 +23474,14 @@ int ray_pipeline_drain_transitions(RayPipelineState* ps,
 {
     if (!ps || max_n <= 0) return 0;
     return ps->Q_transitions.drain(out, max_n);
+}
+
+int ray_pipeline_drain_boundary_samples(RayPipelineState* ps,
+                                        std::vector<RayBoundarySampleV1>& out,
+                                        int max_n)
+{
+    if (!ps || max_n <= 0) return 0;
+    return ps->Q_boundary_samples.drain(out, max_n);
 }
 
 int ray_pipeline_drain_bdpt_vertices(RayPipelineState* ps,
@@ -24953,6 +25059,7 @@ struct RayPipelineQueueCheckpoint {
     PipelineQueue<HitRecord>::TransactionSnapshot hit;
     PipelineQueue<RefinedHit>::TransactionSnapshot refined;
     PipelineQueue<RayTransitionRecordV1>::TransactionSnapshot transitions;
+    PipelineQueue<RayBoundarySampleV1>::TransactionSnapshot boundary_samples;
     PipelineQueue<WaveIntent>::TransactionSnapshot wave;
     PipelineQueue<RayRecord>::TransactionSnapshot output;
     PipelineQueue<WaveExitStateRecord>::TransactionSnapshot wave_exit;
@@ -24984,6 +25091,7 @@ RayPipelineQueueCheckpoint* ray_pipeline_queue_checkpoint_create(
         checkpoint->hit = ps->Q_hit.copy_transaction_state();
         checkpoint->refined = ps->Q_refined.copy_transaction_state();
         checkpoint->transitions = ps->Q_transitions.copy_transaction_state();
+        checkpoint->boundary_samples = ps->Q_boundary_samples.copy_transaction_state();
         checkpoint->wave = ps->Q_wave.copy_transaction_state();
         checkpoint->output = ps->Q_out.copy_transaction_state();
         checkpoint->wave_exit =
@@ -25023,6 +25131,8 @@ int ray_pipeline_queue_checkpoint_restore(
     ps->Q_refined.restore_transaction_state(std::move(replacement->refined));
     ps->Q_transitions.restore_transaction_state(
         std::move(replacement->transitions));
+    ps->Q_boundary_samples.restore_transaction_state(
+        std::move(replacement->boundary_samples));
     ps->Q_wave.restore_transaction_state(std::move(replacement->wave));
     ps->Q_out.restore_transaction_state(std::move(replacement->output));
     ps->Q_wave_exit_states.restore_transaction_state(

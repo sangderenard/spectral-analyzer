@@ -1,8 +1,8 @@
-"""Compact entrance -> exit_points[] rows for passive native shell scans.
+"""Compact native boundary graph: one complete entrance-to-exit edge per row.
 
-Only completed native root tags with one incoming shell crossing are admitted.
-The output contains no interior interactions. Ambiguous reentry roots stay in
-the raw evidence and are counted, never silently fitted into a transform.
+Native child path ancestry, rather than spatial guesswork, associates measured
+exit points with entrance points. Unpaired observations and interior actions
+remain in the native archive; a graph row never has a missing endpoint.
 """
 from __future__ import annotations
 
@@ -23,23 +23,34 @@ class TransformRows:
         self.radius = float(boundary["radius_m"])
         self.non_object_triangle_start = boundary.get("non_object_triangle_start")
         self.db = sqlite3.connect(self.folder / ".crossings.sqlite")
-        self.db.execute("CREATE TABLE crossing (tag TEXT, orientation INTEGER, px REAL, py REAL, pz REAL, dx REAL, dy REAL, dz REAL)")
-        self.db.execute("CREATE TABLE occluded (tag TEXT PRIMARY KEY)")
+        self.db.execute("CREATE TABLE path (tag TEXT, path_id INTEGER PRIMARY KEY, parent_path_id INTEGER)")
+        self.db.execute("CREATE TABLE crossing (tag TEXT, path_id INTEGER, record_index INTEGER, distance_m REAL, orientation INTEGER, px REAL, py REAL, pz REAL, dx REAL, dy REAL, dz REAL)")
+        self.db.execute("CREATE TABLE occluded (tag TEXT, path_id INTEGER, PRIMARY KEY(tag,path_id))")
+        self.db.execute("CREATE TABLE preentry_occluded (tag TEXT PRIMARY KEY)")
         self.count = 0
+
+    def add_paths(self, records):
+        rows = [(str(int(tag)), int(path), int(parent))
+                for tag, path, parent in zip(records["tag"], records["path_id"],
+                                             records["parent_path_id"]) if path]
+        self.db.executemany("INSERT OR IGNORE INTO path VALUES (?,?,?)", rows)
+        self.db.commit()
 
     def add(self, crossings):
         rows = [
-            (str(int(tag)), int(orientation), *map(float, point), *map(float, direction))
-            for tag, orientation, point, direction in zip(
-                crossings["tag"], crossings["orientation"],
+            (str(int(tag)), int(path), int(index), float(distance), int(orientation),
+             *map(float, point), *map(float, direction))
+            for tag, path, index, distance, orientation, point, direction in zip(
+                crossings["tag"], crossings["path_id"], crossings["record_index"],
+                crossings["distance_from_seg_start_m"], crossings["orientation"],
                 crossings["point_m"], crossings["direction"])
         ]
-        self.db.executemany("INSERT INTO crossing VALUES (?,?,?,?,?,?,?,?)", rows)
+        self.db.executemany("INSERT INTO crossing VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
         self.db.commit()
         self.count += len(rows)
 
     def exclude_native_fixture_hits(self, records):
-        """A clamp or frame hit inside the shell invalidates that root's object row."""
+        """Classify fixture strikes against the measured object shell."""
         start = self.non_object_triangle_start
         if start is None:
             return
@@ -48,17 +59,46 @@ class TransformRows:
         point = np.asarray(records["pos"], np.float64)
         inside = np.linalg.norm(point - self.center, axis=1) <= self.radius + 1e-6
         blocked = np.flatnonzero((kind == 0) & (hit >= start) & inside)
-        self.db.executemany("INSERT OR IGNORE INTO occluded(tag) VALUES (?)",
-                            [(str(int(tag)),) for tag in np.asarray(records["tag"])[blocked]])
+        self.db.executemany(
+            "INSERT OR IGNORE INTO occluded VALUES (?,?)",
+            [(str(int(records["tag"][i])), int(records["path_id"][i]))
+             for i in blocked if records["path_id"][i]])
+        # A fixture can stop a source before T1 observes an entrance point.
+        # Count it only when continuing the native incident segment would
+        # intersect the shell beyond the strike. This is a coverage gap, not
+        # an invented boundary observation or a transport graph edge.
+        start_point = np.asarray(records["seg_start"], np.float64)
+        travel = point - start_point
+        length = np.linalg.norm(travel, axis=1)
+        direction = np.divide(travel, length[:, None],
+                              out=np.zeros_like(travel), where=length[:, None] > 0)
+        relative = start_point - self.center
+        half_b = np.sum(relative * direction, axis=1)
+        discriminant = half_b ** 2 - (np.sum(relative * relative, axis=1) - self.radius ** 2)
+        entry_distance = -half_b - np.sqrt(np.maximum(discriminant, 0))
+        before_entry = (kind == 0) & (hit >= start) & ~inside & (length > 0) & \
+            (discriminant > 0) & (entry_distance > length + 1e-7)
+        self.db.executemany(
+            "INSERT OR IGNORE INTO preentry_occluded VALUES (?)",
+            [(str(int(records["tag"][i])),) for i in np.flatnonzero(before_entry)])
         self.db.commit()
 
+    def _local_point(self, xyz):
+        return (self.rotation.T @ (np.asarray(xyz, np.float64) - self.center)).tolist()
+
     def publish(self):
-        self.db.execute("CREATE INDEX crossing_tag ON crossing(tag)")
+        self.db.execute("CREATE INDEX crossing_tag_path ON crossing(tag,path_id)")
+        self.db.execute("CREATE INDEX path_tag ON path(tag)")
         self.db.commit()
         path = self.folder / "transform-rows.jsonl"
-        counts = {"rows": 0, "exit_points": 0, "ambiguous_roots": 0,
-                  "no_exit_roots": 0, "unknown_root_tags": 0,
-                  "occluded_roots": 0}
+        counts = {"rows": 0, "entrance_points": 0, "exit_points": 0, "edges": 0,
+                  "ambiguous_roots": 0, "no_exit_roots": 0, "unknown_root_tags": 0,
+                  "occluded_roots": 0, "preentry_occluded_roots": 0,
+                  "unpaired_entrance_points": 0, "unpaired_exit_points": 0}
+        counts["preentry_occluded_roots"] = self.db.execute(
+            "SELECT COUNT(*) FROM preentry_occluded WHERE NOT EXISTS "
+            "(SELECT 1 FROM crossing WHERE crossing.tag=preentry_occluded.tag)"
+        ).fetchone()[0]
         digest = hashlib.sha256()
         with path.open("wb") as stream:
             for (tag_text,) in self.db.execute("SELECT DISTINCT tag FROM crossing"):
@@ -66,61 +106,96 @@ class TransformRows:
                 if not 0 <= tag < len(self.roots):
                     counts["unknown_root_tags"] += 1
                     continue
-                if self.db.execute("SELECT 1 FROM occluded WHERE tag=?", (tag_text,)).fetchone():
-                    counts["occluded_roots"] += 1
-                    continue
-                if np.linalg.norm(self.roots[tag, :3].astype(np.float64) - self.center) <= self.radius:
-                    counts["ambiguous_roots"] += 1
-                    continue
-                events = list(self.db.execute(
-                    "SELECT orientation,px,py,pz,dx,dy,dz FROM crossing WHERE tag=?",
-                    (tag_text,)))
-                incoming = [event for event in events if event[0] == -1]
-                if len(incoming) != 1:
-                    counts["ambiguous_roots"] += 1
-                    continue
-                outgoing = [event for event in events if event[0] == 1]
-                if not outgoing:
-                    counts["no_exit_roots"] += 1
-                    continue
-                entry = incoming[0]
-                entry_point = np.asarray(entry[1:4], np.float64)
-                entry_dir = np.asarray(entry[4:7], np.float64)
-                local = self.rotation.T @ (entry_point - self.center)
-                normal = local / self.radius
-                polar = float(np.arccos(np.clip(normal[2], -1, 1)))
-                azimuth = float(np.arctan2(normal[1], normal[0]))
-                local_dir = self.rotation.T @ entry_dir
-                inclination = float(np.arccos(np.clip(-np.dot(local_dir, normal), -1, 1)))
-                tangent = local_dir - np.dot(local_dir, normal) * normal
-                east = np.array([-np.sin(azimuth), np.cos(azimuth), 0.])
-                north = np.cross(normal, east)
-                incidence_azimuth = float(np.arctan2(np.dot(tangent, north),
-                                                    np.dot(tangent, east)))
-                exits = [(self.rotation.T @ (np.asarray(event[1:4], np.float64)
-                                             - self.center)).tolist()
-                         for event in outgoing]
                 frequency = float(self.roots[tag, 8])
                 if not np.isfinite(frequency) or frequency <= 0:
                     counts["unknown_root_tags"] += 1
                     continue
-                row = {
-                    "entrance_angles_rad": [polar, azimuth],
-                    "incidence_angles_rad": [inclination, incidence_azimuth],
-                    "wavelength_nm": 299792458. / frequency * 1e9,
-                    "entrance_point": local.tolist(),
-                    "exit_points": exits,
-                    "source_root": tag,
-                }
-                encoded = (json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n").encode()
-                stream.write(encoded)
-                digest.update(encoded)
-                counts["rows"] += 1
+                parents = {int(pid): int(parent) for pid, parent in
+                           self.db.execute("SELECT path_id,parent_path_id FROM path WHERE tag=?",
+                                           (tag_text,))}
+                events = {}
+                for event in self.db.execute(
+                    "SELECT path_id,record_index,distance_m,orientation,px,py,pz,dx,dy,dz "
+                    "FROM crossing WHERE tag=? ORDER BY record_index,distance_m", (tag_text,)):
+                    events.setdefault(int(event[0]), []).append(event[1:])
+                blocked_paths = {int(row[0]) for row in self.db.execute(
+                    "SELECT path_id FROM occluded WHERE tag=?", (tag_text,))}
+                if not parents or any(pid == 0 or pid not in parents for pid in events):
+                    counts["ambiguous_roots"] += 1
+                    continue
+                entrances = []
+                entrance_observations = []
+                exits = []
+                exit_observations = []
+                edges = []
+                states = {}
+                visiting = set()
+
+                def end_state(pid):
+                    if pid in states:
+                        return states[pid]
+                    if pid in visiting:
+                        raise ValueError("native ray ancestry contains a cycle")
+                    visiting.add(pid)
+                    parent = parents[pid]
+                    if parent:
+                        if parent not in parents:
+                            raise ValueError("native ray ancestry is incomplete")
+                        active, blocked = end_state(parent)
+                    else:
+                        active, blocked = None, False
+                    for event in sorted(events.get(pid, []), key=lambda e: (e[0], e[1])):
+                        observation, _, orientation, px, py, pz, dx, dy, dz = event
+                        point = (px, py, pz)
+                        if orientation == -1:
+                            active = len(entrances)
+                            entrances.append(self._local_point(point))
+                            entrance_observations.append(int(observation))
+                            blocked = False
+                        elif active is not None:
+                            if not blocked:
+                                exits.append(self._local_point(point))
+                                exit_observations.append(int(observation))
+                                edges.append([active, len(exits) - 1])
+                            active = None
+                        else:
+                            exits.append(self._local_point(point))
+                            exit_observations.append(int(observation))
+                            counts["unpaired_exit_points"] += 1
+                    if pid in blocked_paths and active is not None:
+                        blocked = True
+                    visiting.remove(pid)
+                    states[pid] = (active, blocked)
+                    return states[pid]
+
+                try:
+                    for pid in sorted(parents):
+                        end_state(pid)
+                except ValueError:
+                    counts["ambiguous_roots"] += 1
+                    continue
+                if not exits:
+                    counts["no_exit_roots"] += 1
+                counts["entrance_points"] += len(entrances)
                 counts["exit_points"] += len(exits)
+                counts["edges"] += len(edges)
+                counts["unpaired_entrance_points"] += len(entrances) - len({i for i, _ in edges})
+                for ingress, egress in edges:
+                    row = {"entrance_point_local_m": entrances[ingress],
+                           "exit_point_local_m": exits[egress],
+                           "entrance_observation": entrance_observations[ingress],
+                           "exit_observation": exit_observations[egress],
+                           "source_root": tag}
+                    encoded = (json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n").encode()
+                    stream.write(encoded)
+                    digest.update(encoded)
+                    counts["rows"] += 1
+                if blocked_paths:
+                    counts["occluded_roots"] += 1
         self.db.close()
         self.db = None
         (self.folder / ".crossings.sqlite").unlink()
-        return {"schema": "studio-boundary-input-to-exit-points-v1",
+        return {"schema": "studio-boundary-point-edges-v3",
                 "file": path.name, "sha256": digest.hexdigest(),
                 "bytes": path.stat().st_size, **counts}
 

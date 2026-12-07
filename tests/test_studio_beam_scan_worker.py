@@ -6,6 +6,7 @@ import pytest
 pytest.importorskip("_spectral_kernels")
 
 from camera_designer.studio_beam_preview_worker import render
+from camera_designer.studio_transport_archive import native_boundary_graph_rows
 
 
 def test_worker_archives_real_table_emitter_scan(tmp_path):
@@ -48,23 +49,44 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     assert "table-light:1" in manifest["receipt"]["source"]["groups"].values()
     boundary = manifest['receipt']['boundary']
     assert boundary['kind'] == 'passive-sphere-observer-v1'
+    assert boundary['measurement'] == 'native-t1-complex-v1'
+    assert manifest['boundary_sample_layout']['version'] == 1
     crossing_chunks = [chunk for chunk in manifest['chunks'] if chunk['file'].startswith('crossings-')]
     crossings = np.concatenate([np.load(folder / chunk['file'])['point_m']
                                 for chunk in crossing_chunks])
+    with np.load(folder / crossing_chunks[0]['file']) as first_crossings:
+        assert first_crossings['amp_re'].dtype == np.float64
+        assert first_crossings['frequency_hz'].shape[1] == 32
+        assert np.all((first_crossings['n_bands'] >= 1) &
+                      (first_crossings['n_bands'] <= 32))
+        assert np.all(first_crossings['path_id'] > 0)
     assert len(crossings) == result['archive_counts']['crossings']
     assert np.allclose(np.linalg.norm(crossings - boundary['center_m'], axis=1),
                        boundary['radius_m'], atol=1e-6)
     transform = manifest['transform']
     rows = [json.loads(line) for line in (folder / transform['file']).read_text().splitlines()]
     assert len(rows) == transform['rows'] > 0
-    assert all(len(row['entrance_point']) == 3 and row['exit_points'] for row in rows)
-    assert sum(len(row['exit_points']) for row in rows) == transform['exit_points']
+    assert transform['schema'] == 'studio-boundary-point-edges-v3'
+    assert all(len(row['entrance_point_local_m']) == len(row['exit_point_local_m']) == 3
+               and row['entrance_observation'] != row['exit_observation'] for row in rows)
+    assert len(rows) == transform['edges']
+    measured = list(native_boundary_graph_rows(folder))
+    assert len(measured) <= len(rows)
+    assert sum(len(row['edges']) for row in measured) == transform['edges']
+    assert all(np.isfinite(row['entrance']['amplitude']).all() and
+               np.isfinite(row['exit']['amplitude']).all() for row in measured)
+    assert all(np.all((row[side]['n_bands'] >= 1) & (row[side]['n_bands'] <= 32))
+               for row in measured for side in ('entrance', 'exit'))
     scan_nm = [405., 450., 488., 532., 550., 594., 632.8, 650.]
     assert manifest["receipt"]["spectrum"]["wavelengths_um"] == pytest.approx([nm / 1000 for nm in scan_nm])
     root_chunks = [chunk for chunk in manifest["chunks"] if chunk["file"].startswith("roots-")]
     roots = np.concatenate([np.load(folder / chunk["file"])["source_rec12"]
                             for chunk in root_chunks])
+    root_pdf = np.concatenate([np.load(folder / chunk["file"])["frequency_pdf_hz"]
+                               for chunk in root_chunks])
     grid = 299792458. / (np.array(scan_nm) * 1e-9)
+    assert manifest['receipt']['spectrum']['mode'] == 'mixed-continuous:8'
+    assert np.all(root_pdf == 0.)  # this authored table light has no sampled SPD
     assert np.all(np.min(abs(roots[:, 8, None] - grid), axis=1) / roots[:, 8] < 2e-6)
 
     from camera_designer.studio_named_emitters import named_emitter
@@ -85,6 +107,10 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
         manifest = json.loads((folder / 'manifest.json').read_text())
         assert manifest['receipt']['source']['profiles']['p1'] == {
             'profile': key, 'revision': profile['revision']}
-        roots = np.concatenate([np.load(folder / chunk['file'])['source_rec12']
-                                for chunk in manifest['chunks'] if chunk['file'].startswith('roots-')])
-        assert np.allclose(roots[:, 8], grid[band], rtol=2e-6), key
+        root_files = [folder / chunk['file'] for chunk in manifest['chunks']
+                      if chunk['file'].startswith('roots-')]
+        roots = np.concatenate([np.load(path)['source_rec12'] for path in root_files])
+        pdf = np.concatenate([np.load(path)['frequency_pdf_hz'] for path in root_files])
+        nm = 299792458. / roots[:, 8].astype(float) * 1e9
+        assert np.all(pdf > 0.) and np.isfinite(pdf).all(), key
+        assert abs(nm.mean() - scan_nm[band]) < 1. and np.all(abs(nm - scan_nm[band]) < 10.), key

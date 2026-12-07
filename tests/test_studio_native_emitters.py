@@ -344,7 +344,8 @@ def test_continuous_roots_sample_their_source_inside_the_band_bin():
         scene = prepare_photo_geometry(cfg, payload["vertices"], payload["material_ids"], payload["pbr"],
                                        prepare_sources=False)[0]
         roots = native_emissive_sources(scene, wavelengths, ray_budget=2048, seed=5)
-        sampled = continuous_root_frequencies(roots, scene, wavelengths, seed=5)
+        sampled, pdf = continuous_root_frequencies(roots, scene, wavelengths, seed=5, return_pdf=True)
+        assert np.isfinite(pdf).all() and np.all(pdf > 0.)
         np.testing.assert_array_equal(np.delete(sampled, 8, axis=1), np.delete(roots, 8, axis=1))
         nm = c / sampled[:, 8].astype(float) * 1e9
         assert abs(nm.mean() - line) < 0.05 and np.all(abs(nm - line) < 2.5)
@@ -354,7 +355,8 @@ def test_continuous_roots_sample_their_source_inside_the_band_bin():
     scene = prepare_photo_geometry(cfg, payload["vertices"], payload["material_ids"], payload["pbr"],
                                    prepare_sources=False)[0]
     roots = native_emissive_sources(scene, wavelengths, ray_budget=4096, seed=5)
-    sampled = continuous_root_frequencies(roots, scene, wavelengths, seed=5)
+    sampled, pdf = continuous_root_frequencies(roots, scene, wavelengths, seed=5, return_pdf=True)
+    assert np.isfinite(pdf).all() and np.all(pdf > 0.)
     centre = c / roots[:, 8].astype(float) * 1e9
     nm = c / sampled[:, 8].astype(float) * 1e9
     for band, (lo, hi) in ((450., (380., 500.)), (550., (500., 600.)), (650., (600., 750.))):

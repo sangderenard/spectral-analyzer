@@ -70,6 +70,10 @@ struct RayIntent {
     int              bounces_left      = 0;
     double           min_amplitude     = 1e-6;
     uint64_t         tag               = 0;
+    /* Native branch identity: a root or spawned child owns one path id.
+     * Ordinary stage continuations retain it; a child names its parent. */
+    uint64_t         path_id           = 0;
+    uint64_t         parent_path_id    = 0;
     uint8_t          color_flag        = 0;  /* user-supplied; carried through all stages */
     float            priority          = 1.0f; /* auxin/sugar scheduling weight; higher = sooner */
     /* Original sensor pixel position for backward rays (color_flag==1).
@@ -313,6 +317,8 @@ enum class RayRecordKind : uint8_t {
 struct RayRecord {
     RayRecordKind kind              = RayRecordKind::TERMINAL;
     uint64_t      tag               = 0;
+    uint64_t      path_id           = 0;
+    uint64_t      parent_path_id    = 0;
     int32_t       src_id            = 0;
     int32_t       bounce            = 0;
     float         seg_start[3]      = {};  /* ray origin entering this segment */
@@ -382,6 +388,32 @@ struct RayTransitionRecordV1 {
 };
 static_assert(std::is_standard_layout_v<RayTransitionRecordV1>);
 static_assert(std::is_trivially_copyable_v<RayTransitionRecordV1>);
+
+/* Noninteracting calibration shell observation. T1 samples its ordinary
+ * propagation law at the crossing without splitting or redirecting the ray.
+ * Complex amplitudes remain float64; RayRecord's display floats are not a
+ * sufficient phase/energy archive for spectral transform fitting. */
+struct RayBoundarySampleV1 {
+    uint32_t version = 1;
+    uint32_t n_bands = 0;
+    uint64_t tag = 0;
+    uint64_t path_id = 0;
+    uint64_t parent_path_id = 0;
+    int32_t src_id = 0;
+    int32_t bounce = 0;
+    int32_t orientation = 0; /* -1 ingress, +1 egress */
+    int32_t segment_medium_mat_idx = -2;
+    double point_m[3] = {};
+    double direction[3] = {};
+    double normal[3] = {};
+    double path_len_m = 0.;
+    double frequency_hz[RAY_RECORD_MAX_BANDS] = {};
+    double frequency_pdf_hz = 0.;
+    double amp_re[RAY_RECORD_MAX_BANDS] = {};
+    double amp_im[RAY_RECORD_MAX_BANDS] = {};
+};
+static_assert(std::is_standard_layout_v<RayBoundarySampleV1>);
+static_assert(std::is_trivially_copyable_v<RayBoundarySampleV1>);
 
 /* ─── Thread-safe pipeline queue ────────────────────────────────────────── */
 
@@ -1259,6 +1291,9 @@ enum class FlashModifierType : int {
 /* ─── Pipeline config ───────────────────────────────────────────────────── */
 
 struct RayPipelineConfig {
+    /* Radius zero disables the passive native calibration shell. */
+    double observation_center_m[3] = {};
+    double observation_radius_m = 0.;
     double wave_grid_dx_m   = 2e-6;
     /* T4 cohort lane budget per arena. Fixed-band rays queued for the same
      * arena and direction are seeded side by side into disjoint n_bands-wide
@@ -1713,6 +1748,10 @@ int ray_pipeline_drain_refined(RayPipelineState* ps,
 int ray_pipeline_drain_transitions(RayPipelineState* ps,
                                   std::vector<RayTransitionRecordV1>& out,
                                   int max_n);
+
+int ray_pipeline_drain_boundary_samples(RayPipelineState* ps,
+                                        std::vector<RayBoundarySampleV1>& out,
+                                        int max_n);
 
 /* ── BDPT side-data drains (non-blocking, pop up to max_n each) ─────────────
  * Each function is independent of the others.  Returns count appended (0 if

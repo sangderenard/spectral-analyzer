@@ -328,7 +328,8 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                 participating_medium.extinction.sigma_t_m_inv,
                 participating_medium.extinction.bounds_m)
         tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
-                               wave_cohort_lanes=len(wavelengths), seed=seed)
+                               wave_cohort_lanes=len(wavelengths), seed=seed,
+                               caller_queue_bound=65536)
         resolved = (dict(resolved_frequencies_hz=np.where(pdf > 0., active[:, 8], 0.).astype(np.float64),
                          resolved_pdfs_hz=pdf)
                     if pdf is not None else {})

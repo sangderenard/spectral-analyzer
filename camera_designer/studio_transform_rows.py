@@ -114,9 +114,11 @@ class TransformRows:
                     counts["ambiguous_roots"] += 1
                     continue
                 entrances = []
+                entrance_observations = []
                 entrance_angles = []
                 incidence_angles = []
                 exits = []
+                exit_observations = []
                 edges = []
                 states = {}
                 visiting = set()
@@ -135,11 +137,12 @@ class TransformRows:
                     else:
                         active, blocked = None, False
                     for event in sorted(events.get(pid, []), key=lambda e: (e[0], e[1])):
-                        _, _, orientation, px, py, pz, dx, dy, dz = event
+                        observation, _, orientation, px, py, pz, dx, dy, dz = event
                         point = (px, py, pz)
                         if orientation == -1:
                             active = len(entrances)
                             entrances.append(self._local_point(point))
+                            entrance_observations.append(int(observation))
                             angles, incidence = self._angles(point, (dx, dy, dz))
                             entrance_angles.append(angles)
                             incidence_angles.append(incidence)
@@ -147,10 +150,12 @@ class TransformRows:
                         elif active is not None:
                             if not blocked:
                                 exits.append(self._local_point(point))
+                                exit_observations.append(int(observation))
                                 edges.append([active, len(exits) - 1])
                             active = None
                         else:
                             exits.append(self._local_point(point))
+                            exit_observations.append(int(observation))
                             counts["unpaired_exit_points"] += 1
                     if pid in blocked_paths and active is not None:
                         blocked = True
@@ -172,7 +177,9 @@ class TransformRows:
                     continue
                 row = {
                     "entrance_points": entrances,
+                    "entrance_observations": entrance_observations,
                     "exit_points": exits,
+                    "exit_observations": exit_observations,
                     "edges": edges,
                     "entrance_angles_rad": entrance_angles,
                     "incidence_angles_rad": incidence_angles,

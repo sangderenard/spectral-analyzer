@@ -1,10 +1,12 @@
 """T1's passive shell samples the unmodified ray at both actual crossings."""
 import time
+import json
 
 import numpy as np
 import pytest
 
 from camera_designer.studio_boundary_observer import PassiveSphereObserver
+from camera_designer.studio_transform_rows import TransformRows
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
 
 
@@ -63,4 +65,67 @@ def test_native_shell_complex_amplitude_uses_t1_propagation():
         np.testing.assert_allclose(escaped[0][0], [-2., 0., 0.])
         assert escaped[0][1:] == (1., 0.)
     finally:
+        tracer.stop_pipeline()
+
+
+def test_clear_glass_sphere_samples_multiple_native_exit_points(tmp_path):
+    frequency = C / 550e-9
+    zeros = np.zeros((1, 1))
+    ids, materials, count = per_tri_spectral_to_mat_buf(
+        zeros, zeros, zeros, np.array([frequency]),
+        transmittance_bands=np.ones((1, 1)),
+        ior_real_bands=np.full((1, 1), 1.5))
+    tracer = native.RayTracer(
+        1, np.zeros((1, 9)), np.array([[0., 0., 1.]]),
+        ids, materials, count, np.array([frequency]), C, np.zeros(1))
+    boundary = {"kind": "passive-sphere-observer-v1", "center_m": [0, 0, 0],
+                "radius_m": .011, "object_rotation": np.eye(3).tolist()}
+    writer = TransformRows(tmp_path, np.array([[
+        0., 0., -.03, 0., 0., 1., 1., 0., frequency, 0., 1., 0.]], np.float32),
+        boundary)
+    try:
+        tracer.set_studio_regions(
+            np.array([[0, int(ids[0])]], np.int32), np.array([0], np.int32))
+        tracer.set_studio_spheres(np.array([[0., 0., 0., .01, 0.]]))
+        tracer.set_observation_sphere(np.zeros(3), .011)
+        tracer.set_force_cpu_t5(True)
+        layout = tracer.boundary_sample_layout()
+        tracer.submit_rays(
+            np.array([[0., 0., -.03]]), np.array([[0., 0., 1.]]),
+            np.ones((1, 1), np.complex128),
+            max_bounces=16, max_children=2, min_amplitude=1e-12)
+        observed = []
+        offset = 0
+        deadline = time.monotonic() + 10.
+        while True:
+            records = tracer.drain_records(1024)
+            samples = tracer.drain_boundary_samples(1024)
+            if len(records["kind"]):
+                writer.add_paths(records)
+            if len(samples):
+                crossing = PassiveSphereObserver(boundary).native_crossings(
+                    samples, layout, offset)
+                writer.add(crossing)
+                observed.append(crossing)
+                offset += len(samples)
+            if not tracer.in_flight_count() and not len(records["kind"]) and not len(samples):
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("native glass boundary sampling did not exhaust")
+            if not len(records["kind"]) and not len(samples):
+                time.sleep(.001)
+        transform = writer.publish()
+        row, = [json.loads(line) for line in
+                (tmp_path / transform["file"]).read_text().splitlines()]
+        assert len(row["entrance_points"]) == 1
+        assert len(row["exit_points"]) >= 2
+        assert len(row["edges"]) >= 2
+        assert all(edge[0] == 0 for edge in row["edges"])
+        assert any(point[2] < 0 for point in row["exit_points"])
+        assert any(point[2] > 0 for point in row["exit_points"])
+        amplitude = np.concatenate([item["amp_re"][:, 0] +
+                                    1j * item["amp_im"][:, 0] for item in observed])
+        assert np.isfinite(amplitude).all() and np.all(np.abs(amplitude) > 0.)
+    finally:
+        writer.abort()
         tracer.stop_pipeline()

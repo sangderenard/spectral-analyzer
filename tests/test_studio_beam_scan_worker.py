@@ -6,6 +6,7 @@ import pytest
 pytest.importorskip("_spectral_kernels")
 
 from camera_designer.studio_beam_preview_worker import render
+from camera_designer.studio_transport_archive import native_boundary_graph_rows
 
 
 def test_worker_archives_real_table_emitter_scan(tmp_path):
@@ -63,10 +64,21 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     transform = manifest['transform']
     rows = [json.loads(line) for line in (folder / transform['file']).read_text().splitlines()]
     assert len(rows) == transform['rows'] > 0
-    assert all(row['entrance_points'] and row['exit_points'] and row['edges'] for row in rows)
+    assert any(row['edges'] for row in rows)
+    assert all(row['entrance_points'] or row['exit_points'] for row in rows)
+    assert all(all(0 <= entrance < len(row['entrance_points'])
+                   and 0 <= exit_ < len(row['exit_points'])
+                   for entrance, exit_ in row['edges']) for row in rows)
     assert all(all(len(point) == 3 for point in row['entrance_points'] + row['exit_points'])
                for row in rows)
     assert sum(len(row['exit_points']) for row in rows) == transform['exit_points']
+    measured = list(native_boundary_graph_rows(folder))
+    assert len(measured) == len(rows)
+    assert sum(len(row['entrance']['point_local_m']) for row in measured) == transform['entrance_points']
+    assert sum(len(row['exit']['point_local_m']) for row in measured) == transform['exit_points']
+    assert sum(len(row['edges']) for row in measured) == transform['edges']
+    assert all(np.isfinite(row['entrance']['amplitude']).all() and
+               np.isfinite(row['exit']['amplitude']).all() for row in measured)
     scan_nm = [405., 450., 488., 532., 550., 594., 632.8, 650.]
     assert manifest["receipt"]["spectrum"]["wavelengths_um"] == pytest.approx([nm / 1000 for nm in scan_nm])
     root_chunks = [chunk for chunk in manifest["chunks"] if chunk["file"].startswith("roots-")]

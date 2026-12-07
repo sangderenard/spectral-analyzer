@@ -204,3 +204,87 @@ def archive_completed_native_run(tracer, output_root, receipt: dict, root_rows, 
                 time.sleep(.001)
     finally:
         writer.abort()
+
+
+def native_boundary_graph_rows(run_folder):
+    """Read measured endpoint states through the saved point graph.
+
+    Each yielded row retains every entrance and exit, including nodes without
+    an edge. The native sample index joins a point to its complex amplitude,
+    direction and resolved frequency; no interior T5 action is inferred.
+    """
+    folder = Path(run_folder)
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    boundary = manifest["receipt"]["boundary"]
+    transform = manifest["transform"]
+    if (manifest.get("schema") != "studio-object-native-history-v1"
+            or boundary.get("measurement") != "native-t1-complex-v1"
+            or transform.get("schema") != "studio-boundary-points-graph-v2"):
+        raise ValueError("run has no native boundary point graph")
+    from .studio_boundary_observer import PassiveSphereObserver
+    observer = PassiveSphereObserver(boundary)
+    rotation = np.asarray(boundary["object_rotation"], np.float64)
+    if rotation.shape != (3, 3) or not np.isfinite(rotation).all():
+        raise ValueError("native boundary has no finite object rotation")
+
+    def verified_file(entry):
+        path = folder / entry["file"]
+        size = 0
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                size += len(block)
+                digest.update(block)
+        if size != entry["bytes"] or digest.hexdigest() != entry["sha256"]:
+            raise ValueError("native boundary archive checksum mismatch")
+        return path
+
+    row_path = verified_file(transform)
+    columns = ("record_index", "tag", "orientation", "point_m", "direction",
+               "frequency_hz", "frequency_pdf_hz", "amp_re", "amp_im")
+    batches = {key: [] for key in columns}
+    chunks = sorted((item for item in manifest["chunks"]
+                     if item["file"].startswith("crossings-")),
+                    key=lambda item: item["file"])
+    for entry in chunks:
+        with np.load(verified_file(entry), allow_pickle=False) as saved:
+            for key in columns:
+                batches[key].append(saved[key].copy())
+    samples = {key: np.concatenate(values) if values else np.empty((0,))
+               for key, values in batches.items()}
+    del batches
+    n = len(samples["record_index"])
+    if (n != manifest["counts"]["crossings"] or
+            not np.array_equal(samples["record_index"], np.arange(n, dtype=np.uint64))):
+        raise ValueError("native boundary observation indices are incomplete")
+
+    with row_path.open("r", encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            point_states = []
+            for prefix, orientation in (("entrance", -1), ("exit", 1)):
+                point = np.asarray(row[f"{prefix}_points"], np.float64).reshape(-1, 3)
+                index = np.asarray(row[f"{prefix}_observations"], np.int64)
+                if index.shape != (len(point),) or np.any(index < 0) or np.any(index >= n):
+                    raise ValueError("native boundary graph has invalid point references")
+                world = samples["point_m"][index]
+                local = (world - observer.center) @ rotation
+                if (not np.allclose(local, point, rtol=0., atol=1e-9)
+                        or np.any(samples["orientation"][index] != orientation)
+                        or np.any(samples["tag"][index] != row["source_root"])):
+                    raise ValueError("native boundary graph point disagrees with its sample")
+                point_states.append({
+                    "point_local_m": point,
+                    "direction_local": samples["direction"][index] @ rotation,
+                    "frequency_hz": samples["frequency_hz"][index],
+                    "frequency_pdf_hz": samples["frequency_pdf_hz"][index],
+                    "amplitude": samples["amp_re"][index] + 1j * samples["amp_im"][index],
+                    "observation_index": index,
+                })
+            edges = np.asarray(row["edges"], np.int64).reshape(-1, 2)
+            if (np.any(edges < 0) or np.any(edges[:, 0] >= len(point_states[0]["point_local_m"]))
+                    or np.any(edges[:, 1] >= len(point_states[1]["point_local_m"]))):
+                raise ValueError("native boundary graph edge references an absent point")
+            yield {"entrance": point_states[0], "exit": point_states[1],
+                   "edges": edges, "source_root": row["source_root"],
+                   "receipt": manifest["receipt"]}

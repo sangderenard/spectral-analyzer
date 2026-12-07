@@ -53,10 +53,13 @@ def test_one_entrance_branches_to_multiple_exit_points(tmp_path):
     row, = _row(tmp_path, result)
     assert row["wavelength_nm"] == pytest.approx(532.)
     assert row["entrance_points"] == [[-1., 0., 0.]]
+    assert row["entrance_observations"] == [0]
     assert row["exit_points"] == [[1., 0., 0.], [0., 1., 0.]]
+    assert row["exit_observations"] == [1, 2]
     assert row["edges"] == [[0, 0], [0, 1]]
     assert set(row) == {"entrance_angles_rad", "incidence_angles_rad",
                         "wavelength_nm", "entrance_points", "exit_points",
+                        "entrance_observations", "exit_observations",
                         "edges", "source_root"}
 
 
@@ -70,7 +73,9 @@ def test_reentry_has_two_entrance_points_and_two_graph_edges(tmp_path):
     assert result["entrance_points"] == 2
     row, = _row(tmp_path, result)
     assert row["entrance_points"] == [[-1., 0., 0.], [0., -1., 0.]]
+    assert row["entrance_observations"] == [0, 2]
     assert row["exit_points"] == [[1., 0., 0.], [0., 1., 0.]]
+    assert row["exit_observations"] == [1, 3]
     assert row["edges"] == [[0, 0], [1, 1]]
 
 
@@ -100,7 +105,9 @@ def test_absorbed_root_keeps_entrance_point_without_an_exit(tmp_path):
     row, = _row(tmp_path, result)
     assert result["no_exit_roots"] == 1
     assert row["entrance_points"] == [[-1., 0., 0.]]
+    assert row["entrance_observations"] == [0]
     assert row["exit_points"] == []
+    assert row["exit_observations"] == []
     assert row["edges"] == []
 
 
@@ -112,5 +119,7 @@ def test_unpaired_exit_point_is_kept_without_inventing_an_edge(tmp_path):
     row, = _row(tmp_path, result)
     assert result["unpaired_exit_points"] == 1
     assert row["entrance_points"] == []
+    assert row["entrance_observations"] == []
     assert row["exit_points"] == [[1., 0., 0.]]
+    assert row["exit_observations"] == [0]
     assert row["edges"] == []

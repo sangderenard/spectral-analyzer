@@ -26,6 +26,7 @@ class TransformRows:
         self.db.execute("CREATE TABLE path (tag TEXT, path_id INTEGER PRIMARY KEY, parent_path_id INTEGER)")
         self.db.execute("CREATE TABLE crossing (tag TEXT, path_id INTEGER, record_index INTEGER, distance_m REAL, orientation INTEGER, px REAL, py REAL, pz REAL, dx REAL, dy REAL, dz REAL)")
         self.db.execute("CREATE TABLE occluded (tag TEXT, path_id INTEGER, PRIMARY KEY(tag,path_id))")
+        self.db.execute("CREATE TABLE preentry_occluded (tag TEXT PRIMARY KEY)")
         self.count = 0
 
     def add_paths(self, records):
@@ -49,7 +50,7 @@ class TransformRows:
         self.count += len(rows)
 
     def exclude_native_fixture_hits(self, records):
-        """A fixture strike blocks descendants of that path until a new ingress."""
+        """Classify fixture strikes against the measured object shell."""
         start = self.non_object_triangle_start
         if start is None:
             return
@@ -62,6 +63,24 @@ class TransformRows:
             "INSERT OR IGNORE INTO occluded VALUES (?,?)",
             [(str(int(records["tag"][i])), int(records["path_id"][i]))
              for i in blocked if records["path_id"][i]])
+        # A fixture can stop a source before T1 observes an entrance point.
+        # Count it only when continuing the native incident segment would
+        # intersect the shell beyond the strike. This is a coverage gap, not
+        # an invented boundary observation or a transport graph edge.
+        start_point = np.asarray(records["seg_start"], np.float64)
+        travel = point - start_point
+        length = np.linalg.norm(travel, axis=1)
+        direction = np.divide(travel, length[:, None],
+                              out=np.zeros_like(travel), where=length[:, None] > 0)
+        relative = start_point - self.center
+        half_b = np.sum(relative * direction, axis=1)
+        discriminant = half_b ** 2 - (np.sum(relative * relative, axis=1) - self.radius ** 2)
+        entry_distance = -half_b - np.sqrt(np.maximum(discriminant, 0))
+        before_entry = (kind == 0) & (hit >= start) & ~inside & (length > 0) & \
+            (discriminant > 0) & (entry_distance > length + 1e-7)
+        self.db.executemany(
+            "INSERT OR IGNORE INTO preentry_occluded VALUES (?)",
+            [(str(int(records["tag"][i])),) for i in np.flatnonzero(before_entry)])
         self.db.commit()
 
     def _local_point(self, xyz):
@@ -88,7 +107,12 @@ class TransformRows:
         path = self.folder / "transform-rows.jsonl"
         counts = {"rows": 0, "entrance_points": 0, "exit_points": 0, "edges": 0,
                   "ambiguous_roots": 0, "no_exit_roots": 0, "unknown_root_tags": 0,
-                  "occluded_roots": 0, "unpaired_exit_points": 0}
+                  "occluded_roots": 0, "preentry_occluded_roots": 0,
+                  "unpaired_exit_points": 0}
+        counts["preentry_occluded_roots"] = self.db.execute(
+            "SELECT COUNT(*) FROM preentry_occluded WHERE NOT EXISTS "
+            "(SELECT 1 FROM crossing WHERE crossing.tag=preentry_occluded.tag)"
+        ).fetchone()[0]
         digest = hashlib.sha256()
         with path.open("wb") as stream:
             for (tag_text,) in self.db.execute("SELECT DISTINCT tag FROM crossing"):
@@ -171,8 +195,6 @@ class TransformRows:
                     continue
                 if not exits:
                     counts["no_exit_roots"] += 1
-                    if blocked_paths:
-                        counts["occluded_roots"] += 1
                 if not entrances and not exits:
                     continue
                 row = {

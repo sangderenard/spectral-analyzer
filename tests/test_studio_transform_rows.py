@@ -86,6 +86,7 @@ def test_fixture_hit_blocks_only_its_descendant_exit(tmp_path):
                           [[-1, 0, 0], [1, 0, 0], [0, 1, 0]]))
     writer.exclude_native_fixture_hits({
         "kind": np.array([0], np.uint8), "hit_tri": np.array([12], np.int32),
+        "seg_start": np.array([[-1., 0, 0]], np.float32),
         "pos": np.array([[.5, 0, 0]], np.float32),
         "tag": np.array([0], np.uint64), "path_id": np.array([2], np.uint64)})
     result = writer.publish()
@@ -95,6 +96,22 @@ def test_fixture_hit_blocks_only_its_descendant_exit(tmp_path):
     assert row["entrance_points"] == [[-1., 0., 0.]]
     assert row["exit_points"] == [[0., 1., 0.]]
     assert row["edges"] == [[0, 0]]
+
+
+def test_fixture_before_shell_counts_unobserved_root_without_inventing_points(tmp_path):
+    writer = _writer(tmp_path)
+    _paths(writer, [1, 2], [0, 0])
+    writer.exclude_native_fixture_hits({
+        "kind": np.array([0, 0], np.uint8),
+        "hit_tri": np.array([12, 12], np.int32),
+        "seg_start": np.array([[-2., 0, 0], [-2., 2., 0]], np.float32),
+        "pos": np.array([[-1.5, 0, 0], [-1.5, 2., 0]], np.float32),
+        "tag": np.array([0, 0], np.uint64),
+        "path_id": np.array([1, 2], np.uint64)})
+    result = writer.publish()
+    assert result["preentry_occluded_roots"] == 1
+    assert result["rows"] == result["entrance_points"] == result["exit_points"] == 0
+    assert _row(tmp_path, result) == []
 
 
 def test_absorbed_root_keeps_entrance_point_without_an_exit(tmp_path):

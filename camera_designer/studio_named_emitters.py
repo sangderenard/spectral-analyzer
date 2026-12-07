@@ -12,7 +12,9 @@ ROOT=Path(__file__).resolve().parents[1]
 # The three laser lines (one per fixed:3 band: 633 red, 532 green, 405 blue) tag a lamp so every
 # packet's origin is known from its band: energy outside the lamp's band is transport leakage.
 KEYS=('fluorescent_cool_white','fluorescent_warm_white','led_cool_white','led_warm_white',
-      'laser_633nm_HeNe','laser_532nm_green','laser_405nm_violet','studio_calibration_nir850')
+      'laser_633nm_HeNe','laser_532nm_green','laser_405nm_violet',
+      'laser_450nm_blue','laser_488nm_cyan','laser_594nm_amber','laser_650nm_red',
+      'studio_calibration_nir850')
 
 
 def filter_transmission(filter_rgb,wavelengths_nm):

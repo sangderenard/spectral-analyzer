@@ -25,7 +25,7 @@ def camera_geometry_key(camera, target_default):
 
 def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_lineage_out=None,
                            response_lineage_out=None, prepare_sources=True,
-                           fixture_index_map_out=None):
+                           fixture_index_map_out=None, wavelengths_override=None):
     if response_lineage_out is not None and config.get('light_field_information') != 'evaluated-responses-v1':
         raise ValueError('response lineage copies require evaluated-responses-v1 opt-in')
     transport = config.get("transport", "fixed:1")
@@ -36,6 +36,13 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     wavelengths = ([.5875618] if transport == "fixed:1" else
                    [.650, .550, .450, .590, .365, .395, .850, .940] if transport == "fixed:8" else
                    [.650, .550, .450, .850] if transport == "fixed:4" else [.450, .550, .650])
+    if wavelengths_override is not None:
+        selected = np.asarray(wavelengths_override, np.float64)
+        if (transport != 'fixed:3' or selected.shape != (8,) or
+                not np.isfinite(selected).all() or np.any(selected < .38) or
+                np.any(selected > .75) or len(set(selected.tolist())) != 8):
+            raise ValueError('native scan wavelength override needs eight distinct visible lanes')
+        wavelengths = selected.tolist()
     policy = config.get("sphere_coverage", "mesh")
     budget = config.get("triangle_budget", 250000)
     regions = None
@@ -95,6 +102,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         scene, vertices, material_ids, pbr,
         scale_m=float(config.get("scale_m", .025)),
         center_m=config.get("object_center_m", [0, 0, .18]),
+        rotation=config.get("object_rotation"),
         wavelengths_um=wavelengths,
         spectral_emission_rgb=(transport == "fixed:3"),
         boundary_media=config.get("boundary_media"),
@@ -146,7 +154,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         pre_sphere_count = len(scene[0])
         scene, spheres = pack_sphere_regions(scene, original_indices, object_offset, regions,
             scale_m=float(config.get("scale_m", .025)), center_m=config.get("object_center_m", [0,0,.18]),
-            response_lineage_out=response_lineage)
+            rotation=config.get("object_rotation"),response_lineage_out=response_lineage)
         if fixtures is not None:
             fixture_triangle_offset -= pre_sphere_count - len(scene[0])
     if fixtures is not None and prepare_sources:

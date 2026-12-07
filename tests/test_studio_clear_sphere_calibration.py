@@ -10,6 +10,7 @@ from camera_designer.studio_clear_sphere_calibration import (ClearSphereIndexFit
                                                              _index_from_boundary_points,
                                                              fit_clear_sphere_index, main)
 from camera_designer.studio_photo_geometry import prepare_photo_geometry
+from camera_designer.studio_boundary_point_lookup import BoundaryPointLookup
 from camera_designer.studio_transport_archive import (archive_completed_native_run,
                                                       native_boundary_graph_rows,
                                                       native_boundary_point_edges)
@@ -104,6 +105,19 @@ def test_native_clear_sphere_graph_fits_index_from_exterior_points(tmp_path, mon
         assert any(first["entrance_observation"] == second["entrance_observation"]
                    and first["exit_observation"] != second["exit_observation"]
                    for first, second in zip(point_edges, point_edges[1:]))
+        lookup = BoundaryPointLookup.from_runs([folder])
+        edge = next(first for first, second in zip(point_edges, point_edges[1:])
+                    if first["entrance_observation"] == second["entrance_observation"]
+                    and first["exit_observation"] != second["exit_observation"])
+        query = lookup.query(
+            np.stack([edge["entrance_point_local_m"],
+                      edge["entrance_point_local_m"] + [.0001, 0., 0.]]),
+            np.stack([edge["entrance_direction_local"]] * 2),
+            [edge["frequency_hz"]] * 2)
+        assert query["offsets"][1] >= 2
+        assert query["offsets"][2] == query["offsets"][1]
+        assert edge["exit_observation"] in query["exit_observation"]
+        assert edge["exit_amplitude"] in query["exit_amplitude"]
         samples = []
         for graph in native_boundary_graph_rows(folder):
             for i, j in graph["edges"]:

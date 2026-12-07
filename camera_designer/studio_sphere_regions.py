@@ -124,7 +124,7 @@ def with_sphere_regions(source):
 
 
 def pack_sphere_regions(scene, original_indices, object_offset, regions, *, scale_m, center_m,
-                        response_lineage_out=None):
+                        rotation=None, response_lineage_out=None):
     """Replace only declared sphere faces, retaining owner materials/media."""
     geom, shade, mat, tris, contexts, ctx_map, bounds, sources = scene
     indices = np.asarray(original_indices, np.int64)
@@ -144,7 +144,10 @@ def pack_sphere_regions(scene, original_indices, object_offset, regions, *, scal
         keep[selected] = False
         keep[representative] = True
         representatives.append(representative)
-        records[i, :3] = np.asarray(center_m, np.float64) + float(scale_m) * np.asarray(sphere["center"])
+        local_center = np.asarray(sphere["center"], np.float64)
+        if rotation is not None:
+            local_center = np.asarray(rotation, np.float64) @ local_center
+        records[i, :3] = np.asarray(center_m, np.float64) + float(scale_m) * local_center
         records[i, 3] = float(scale_m) * sphere["radius"]
     old_to_new = np.cumsum(keep, dtype=np.int64) - 1
     if response_lineage_out is not None:

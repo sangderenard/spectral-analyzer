@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
-from camera_designer.studio_transport_archive import archive_completed_native_run
+from camera_designer.studio_transport_archive import archive_completed_native_run, NativeRunArchive
 
 native = pytest.importorskip("_spectral_kernels")
 
@@ -83,3 +83,23 @@ def test_clear_marble_keeps_entrance_interior_exit_and_exhaustion(tmp_path):
         assert manifest["branch_lineage"].startswith("root identity only")
     finally:
         tracer.stop_pipeline()
+
+
+def test_root_chunks_reconstruct_submitted_source_order(tmp_path):
+    roots = np.arange(84, dtype=np.float32).reshape(7, 12)
+    receipt = {"object_digest": "c" * 64, "scene_digest": "d" * 64,
+               "source": {}, "gimbal_pose": {}, "spectrum": {}, "transport": {}}
+    writer = NativeRunArchive(tmp_path, receipt, roots,
+                              {"version": 1, "stride": 8}, drain_rows=3)
+    try:
+        folder = writer.publish()
+    finally:
+        writer.abort()
+    manifest = json.loads((folder / "manifest.json").read_text())
+    chunks = [row for row in manifest["chunks"] if row["file"].startswith("roots-")]
+    assert [row["rows"] for row in chunks] == [3, 3, 1]
+    rebuilt = []
+    for row in chunks:
+        with np.load(folder / row["file"], allow_pickle=False) as data:
+            rebuilt.append(data["source_rec12"].copy())
+    np.testing.assert_array_equal(np.concatenate(rebuilt), roots)

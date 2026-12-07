@@ -49,78 +49,93 @@ def _receipt(value):
 def _save_chunk(folder: Path, prefix: str, index: int, arrays: dict) -> dict:
     path = folder / f"{prefix}-{index:06d}.npz"
     np.savez_compressed(path, **arrays)
-    data = path.read_bytes()
-    return {"file": path.name, "sha256": hashlib.sha256(data).hexdigest(),
-            "bytes": len(data), "rows": len(next(iter(arrays.values())))}
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return {"file": path.name, "sha256": digest.hexdigest(),
+            "bytes": path.stat().st_size, "rows": len(next(iter(arrays.values())))}
+
+
+class NativeRunArchive:
+    """Collect complete native drain chunks and publish only on exhaustion."""
+    def __init__(self, output_root, receipt, root_rows, transition_layout, drain_rows=16384):
+        if type(drain_rows) is not int or not 1 <= drain_rows <= 65536:
+            raise ValueError("archive drain size must be 1..65536")
+        self.receipt = _receipt(receipt)
+        roots = np.asarray(root_rows, np.float32)
+        if roots.ndim != 2 or roots.shape[1] != 12 or not len(roots) or not np.isfinite(roots).all():
+            raise ValueError("archive needs the actual submitted SourceRec12 roots")
+        self.layout = dict(transition_layout)
+        if self.layout.get("version") != 1 or self.layout.get("stride", 0) <= 0:
+            raise ValueError("unknown native Studio transition record layout")
+        self.root = Path(output_root).resolve() / self.receipt["object_digest"] / "runs"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(prefix=".recording-", dir=self.root)
+        self.folder = Path(self.temporary.name)
+        self.chunks = [_save_chunk(self.folder, "roots", index // drain_rows,
+                                   {"source_rec12": roots[index:index + drain_rows]})
+                       for index in range(0, len(roots), drain_rows)]
+        self.counts = {"roots": len(roots), "records": 0, "transitions": 0}
+        self.index = {"records": 0, "transitions": 0}
+
+    def write(self, records, transitions):
+        n_records = len(records["kind"])
+        transitions = np.asarray(transitions)
+        n_transitions = len(transitions)
+        if n_records:
+            if set(records) != set(_RECORD_KEYS):
+                raise ValueError("native ray record columns changed")
+            arrays = {key: np.asarray(records[key]) for key in _RECORD_KEYS}
+            if any(array.shape[0] != n_records for array in arrays.values()):
+                raise ValueError("native ray record columns have inconsistent lengths")
+            self.chunks.append(_save_chunk(self.folder, "records", self.index["records"], arrays))
+            self.index["records"] += 1
+            self.counts["records"] += n_records
+        if n_transitions:
+            if transitions.dtype != np.uint8 or transitions.shape != (n_transitions, self.layout["stride"]):
+                raise ValueError("native Studio transition byte layout changed")
+            self.chunks.append(_save_chunk(self.folder, "transitions", self.index["transitions"], {"raw": transitions}))
+            self.index["transitions"] += 1
+            self.counts["transitions"] += n_transitions
+        return n_records, n_transitions
+
+    def publish(self):
+        manifest = {"schema": "studio-object-native-history-v1", "receipt": self.receipt,
+                    "transition_layout": self.layout, "counts": self.counts,
+                    "chunks": self.chunks,
+                    "branch_lineage": "root identity only; native child lineage is not exposed"}
+        encoded = (json.dumps(manifest, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        (self.folder / "manifest.json").write_bytes(encoded)
+        published = self.root / f"{int(time.time() * 1000)}-{uuid.uuid4().hex}"
+        os.replace(self.folder, published)
+        self.temporary.cleanup()
+        return published
+
+    def abort(self):
+        self.temporary.cleanup()
 
 
 def archive_completed_native_run(tracer, output_root, receipt: dict, root_rows, *, timeout_s=60.,
                                  drain_rows=16384) -> Path:
-    """Drain a submitted native pipeline until exhaustion and publish one run.
-
-    All T5 record kinds and native transition bytes are retained. The recorder
-    deliberately does not claim per-child ancestry: native tag/src_id identify
-    the submitted root, while reflected and refracted children share that tag.
-    Incomplete, timed-out or failed runs never receive a published manifest.
-    """
-    receipt = _receipt(receipt)
-    roots = np.asarray(root_rows, np.float32)
-    if roots.ndim != 2 or roots.shape[1] != 12 or not len(roots) or not np.isfinite(roots).all():
-        raise ValueError("archive needs the actual submitted SourceRec12 roots")
+    """Drain a submitted native pipeline until exhaustion and publish one run."""
     if not isinstance(timeout_s, (int, float)) or not np.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError("archive timeout must be positive and finite")
     if type(drain_rows) is not int or not 1 <= drain_rows <= 65536:
         raise ValueError("archive drain size must be 1..65536")
-    root = Path(output_root).resolve() / receipt["object_digest"] / "runs"
-    root.mkdir(parents=True, exist_ok=True)
+    writer = NativeRunArchive(output_root, receipt, root_rows, tracer.studio_transition_layout(),
+                              drain_rows=drain_rows)
     deadline = time.monotonic() + timeout_s
-    with tempfile.TemporaryDirectory(prefix=".recording-", dir=root) as staging:
-        folder = Path(staging)
-        layout = dict(tracer.studio_transition_layout())
-        if layout.get("version") != 1 or layout.get("stride", 0) <= 0:
-            raise ValueError("unknown native Studio transition record layout")
-        chunks = [_save_chunk(folder, "roots", 0, {"source_rec12": roots})]
-        counts = {"roots": len(roots), "records": 0, "transitions": 0}
-        index = {"records": 0, "transitions": 0}
+    try:
         while True:
             records = tracer.drain_records(drain_rows)
-            transitions = np.asarray(tracer.drain_studio_transitions(drain_rows))
-            n_records = len(records["kind"])
-            n_transitions = len(transitions)
-            if n_records:
-                if set(records) != set(_RECORD_KEYS):
-                    raise ValueError("native ray record columns changed")
-                arrays = {key: np.asarray(records[key]) for key in _RECORD_KEYS}
-                if any(array.shape[0] != n_records for array in arrays.values()):
-                    raise ValueError("native ray record columns have inconsistent lengths")
-                chunks.append(_save_chunk(folder, "records", index["records"], arrays))
-                index["records"] += 1
-                counts["records"] += n_records
-            if n_transitions:
-                if transitions.dtype != np.uint8 or transitions.shape != (n_transitions, layout["stride"]):
-                    raise ValueError("native Studio transition byte layout changed")
-                chunks.append(_save_chunk(folder, "transitions", index["transitions"],
-                                          {"raw": transitions}))
-                index["transitions"] += 1
-                counts["transitions"] += n_transitions
-            in_flight = tracer.in_flight_count()
-            if not in_flight and not n_records and not n_transitions:
-                break
+            transitions = tracer.drain_studio_transitions(drain_rows)
+            n_records, n_transitions = writer.write(records, transitions)
+            if not tracer.in_flight_count() and not n_records and not n_transitions:
+                return writer.publish()
             if time.monotonic() >= deadline:
                 raise TimeoutError("native transport did not exhaust before archive deadline")
             if not n_records and not n_transitions:
                 time.sleep(.001)
-        manifest = {
-            "schema": "studio-object-native-history-v1",
-            "receipt": receipt,
-            "transition_layout": layout,
-            "counts": counts,
-            "chunks": chunks,
-            "branch_lineage": "root identity only; native child lineage is not exposed",
-        }
-        encoded = (json.dumps(manifest, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
-        (folder / "manifest.json").write_bytes(encoded)
-        name = f"{int(time.time() * 1000)}-{uuid.uuid4().hex}"
-        published = root / name
-        os.replace(folder, published)
-        return published
+    finally:
+        writer.abort()

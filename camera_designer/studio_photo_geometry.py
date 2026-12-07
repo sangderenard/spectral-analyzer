@@ -95,6 +95,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         scene, vertices, material_ids, pbr,
         scale_m=float(config.get("scale_m", .025)),
         center_m=config.get("object_center_m", [0, 0, .18]),
+        rotation=config.get("object_rotation"),
         wavelengths_um=wavelengths,
         spectral_emission_rgb=(transport == "fixed:3"),
         boundary_media=config.get("boundary_media"),
@@ -146,7 +147,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         pre_sphere_count = len(scene[0])
         scene, spheres = pack_sphere_regions(scene, original_indices, object_offset, regions,
             scale_m=float(config.get("scale_m", .025)), center_m=config.get("object_center_m", [0,0,.18]),
-            response_lineage_out=response_lineage)
+            rotation=config.get("object_rotation"),response_lineage_out=response_lineage)
         if fixtures is not None:
             fixture_triangle_offset -= pre_sphere_count - len(scene[0])
     if fixtures is not None and prepare_sources:

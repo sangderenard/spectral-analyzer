@@ -240,8 +240,10 @@ def native_boundary_graph_rows(run_folder):
         return path
 
     row_path = verified_file(transform)
-    columns = ("record_index", "tag", "orientation", "point_m", "direction",
-               "frequency_hz", "frequency_pdf_hz", "amp_re", "amp_im")
+    columns = ("record_index", "tag", "path_id", "parent_path_id", "bounce",
+               "orientation", "point_m", "direction", "path_len_m",
+               "segment_medium_mat_idx", "frequency_hz", "frequency_pdf_hz",
+               "amp_re", "amp_im")
     batches = {key: [] for key in columns}
     chunks = sorted((item for item in manifest["chunks"]
                      if item["file"].startswith("crossings-")),
@@ -276,6 +278,11 @@ def native_boundary_graph_rows(run_folder):
                 point_states.append({
                     "point_local_m": point,
                     "direction_local": samples["direction"][index] @ rotation,
+                    "path_len_m": samples["path_len_m"][index],
+                    "path_id": samples["path_id"][index],
+                    "parent_path_id": samples["parent_path_id"][index],
+                    "bounce": samples["bounce"][index],
+                    "segment_medium_mat_idx": samples["segment_medium_mat_idx"][index],
                     "frequency_hz": samples["frequency_hz"][index],
                     "frequency_pdf_hz": samples["frequency_pdf_hz"][index],
                     "amplitude": samples["amp_re"][index] + 1j * samples["amp_im"][index],

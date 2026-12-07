@@ -105,6 +105,9 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
                                    rotation=config.get('object_rotation'))
         boundary['non_object_triangle_start'] = int(stats['fixture_triangle_offset'])
         boundary['measurement'] = 'native-t1-complex-v1'
+        if (config.get('sphere_coverage') == 'exact' and len(spheres) == 1
+                and np.allclose(spheres[0, :3], config['object_center_m'], atol=1e-8)):
+            boundary['exact_sphere_radius_m'] = float(spheres[0, 3])
         digest = hashlib.sha256()
         digest.update(payload.read_bytes())
         digest.update(config_path.read_bytes())

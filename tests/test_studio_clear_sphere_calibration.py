@@ -1,9 +1,11 @@
 """A native clear sphere scan determines its spectral index and exit geometry."""
+import json
+import sys
 import numpy as np
 import pytest
 
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
-from camera_designer.studio_clear_sphere_calibration import fit_clear_sphere_index
+from camera_designer.studio_clear_sphere_calibration import fit_clear_sphere_index, main
 from camera_designer.studio_transport_archive import archive_completed_native_run
 
 
@@ -11,7 +13,7 @@ native = pytest.importorskip("_spectral_kernels")
 C = 299792458.
 
 
-def test_native_clear_sphere_graph_fits_index_from_exterior_points(tmp_path):
+def test_native_clear_sphere_graph_fits_index_from_exterior_points(tmp_path, monkeypatch, capsys):
     knots_nm = np.array([450., 550., 650.])
     band_frequency = C / (knots_nm * 1e-9)
     zeros = np.zeros((1, 3))
@@ -72,6 +74,14 @@ def test_native_clear_sphere_graph_fits_index_from_exterior_points(tmp_path):
         assert record["schema"] == "studio-clear-sphere-index-v1"
         assert record["source_runs"][0]["run"] == folder.name
         assert record["source_runs"][0]["gimbal_pose"] == {"yaw_deg": 0., "pitch_deg": 0.}
+        request = tmp_path / "fit-request.json"
+        request.write_text(json.dumps({"run_folders": [str(folder)],
+                                       "knot_wavelengths_nm": knots_nm.tolist()}))
+        monkeypatch.setattr(sys, "argv", ["studio_clear_sphere_calibration", str(request)])
+        assert main() == 0
+        response = json.loads(capsys.readouterr().out)
+        assert response["ok"] is True
+        np.testing.assert_allclose(response["record"]["n_real"], fit.n_real)
         with pytest.raises(ValueError, match="does not cover every spectral knot"):
             fit_clear_sphere_index([folder], sphere_radius_m=.01,
                                    knot_wavelengths_nm=[405., 450., 550., 650., 700.])

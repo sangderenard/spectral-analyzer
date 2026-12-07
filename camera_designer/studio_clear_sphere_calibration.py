@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 
@@ -214,3 +215,27 @@ def fit_clear_sphere_index(run_folders, *, sphere_radius_m=None, knot_wavelength
         float(np.sqrt(np.mean(point_error ** 2))),
         float(np.sqrt(np.mean(angle_error ** 2))), identity, radius, shell,
         tuple(source_runs))
+
+
+def main() -> int:
+    """Bounded subprocess entry for the Studio gimbal's saved scan fitter."""
+    try:
+        if len(sys.argv) != 2:
+            raise ValueError("clear sphere fit needs one request file")
+        request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+        if not isinstance(request, dict):
+            raise ValueError("clear sphere fit request must be an object")
+        runs = request.get("run_folders")
+        if not isinstance(runs, list) or not 1 <= len(runs) <= 64:
+            raise ValueError("clear sphere fit needs 1..64 native runs")
+        result = fit_clear_sphere_index(
+            runs, knot_wavelengths_nm=request.get("knot_wavelengths_nm"))
+        print(json.dumps({"ok": True, "record": result.to_record()}, allow_nan=False))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, np.linalg.LinAlgError) as error:
+        print(json.dumps({"ok": False, "error": str(error)}))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

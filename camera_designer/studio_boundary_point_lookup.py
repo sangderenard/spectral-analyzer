@@ -442,6 +442,7 @@ class BoundaryPointKernel:
         etendue = []
         rms = []
         provenance = []
+        fitted = {}
         for q, group in enumerate(groups):
             if group < len(self.keys) and np.isfinite(distances[q]):
                 edges = self.edge_order[self.group_offsets[group]:
@@ -450,8 +451,17 @@ class BoundaryPointKernel:
                     if not np.isclose(self.lookup.frequency_hz[edge], frequency[q],
                                       rtol=1e-12, atol=0.):
                         continue
+                    anchor = int(edge)
+                    if anchor not in fitted:
+                        try:
+                            fitted[anchor] = self.local_differential(
+                                anchor, neighbors=max(16, self.neighbors))
+                        except ValueError:
+                            fitted[anchor] = None
+                    local = fitted[anchor]
+                    if local is None:
+                        continue
                     try:
-                        local = self.local_differential(int(edge), neighbors=max(16, self.neighbors))
                         out_point, out_direction = local.evaluate(
                             point[q], direction[q], frequency[q])
                     except ValueError:

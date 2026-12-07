@@ -1,5 +1,6 @@
 """Held-out native rays bound the measured point kernel's geometric error."""
 import json
+from unittest import mock
 import numpy as np
 import pytest
 
@@ -186,6 +187,17 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
         np.stack([edge["entrance_point_local_m"] for edge in measured]),
         np.stack([edge["entrance_direction_local"] for edge in measured]),
         np.array([edge["frequency_hz"] for edge in measured]))
+    repeated = measured[0]
+    with mock.patch.object(kernel, "local_differential",
+                           wraps=kernel.local_differential) as fit:
+        repeated_batch = kernel.predict(
+            np.repeat([repeated["entrance_point_local_m"]], 8, axis=0),
+            np.repeat([repeated["entrance_direction_local"]], 8, axis=0),
+            np.repeat([repeated["frequency_hz"]], 8))
+    anchors = [call.args[0] for call in fit.call_args_list]
+    assert repeated_batch["offsets"][-1] > 0
+    assert len(anchors) == len(set(anchors))
+    assert len(anchors) < repeated_batch["offsets"][-1]
     predicted_errors = []
     for i, edge in enumerate(measured):
         start, stop = forward_batch["offsets"][i:i + 2]

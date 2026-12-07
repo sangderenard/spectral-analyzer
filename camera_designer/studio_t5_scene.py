@@ -232,7 +232,8 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                               aperture_graph=None, participating_medium=None,
                               max_bounces=8, top_k_per_bounce=32,
                               source_groups=None, seed=42, timeout_s=20.,
-                              archive_output_root=None, archive_receipt=None):
+                              archive_output_root=None, archive_receipt=None,
+                              root_pdf_hz=None):
     """Select visible paths from actual native Studio T5 emitter transport.
 
     The caller supplies roots from native_emissive_sources, filtered to its
@@ -258,7 +259,15 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
             or type(seed) is not int or not 0 <= seed <= 2147483647
             or not np.isfinite(timeout_s) or not 0 < timeout_s <= 60):
         raise ValueError('invalid native Studio beam preview request')
-    active = roots[roots[:, 10] > 0]
+    active_mask = roots[:, 10] > 0
+    active = roots[active_mask]
+    pdf = None
+    if root_pdf_hz is not None:
+        all_pdf = np.asarray(root_pdf_hz, np.float64)
+        if (all_pdf.shape != (len(roots),) or not np.isfinite(all_pdf).all()
+                or np.any(all_pdf < 0.)):
+            raise ValueError('native Studio root PDFs must be finite nonnegative per-root values')
+        pdf = all_pdf[active_mask]
     if source_groups is not None and (not isinstance(source_groups, dict) or
             any(type(key) is not int or not isinstance(group, str) or not group
                 for key, group in source_groups.items())):
@@ -271,11 +280,24 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
         return {'segments': [], 'roots': 0, 'records': 0,
                 'selection': 'native T5 amplitude top-k per bounce'}
     frequency = 299792458. / (wavelengths * 1e-6)
-    lane = np.argmin(np.abs(active[:, 8, None] - frequency[None, :]), axis=1)
-    if not np.allclose(active[:, 8], frequency[lane], rtol=2e-6, atol=0.):
-        raise ValueError('native Studio beam root frequency differs from its optical lane')
+    if pdf is None:
+        lane = np.argmin(np.abs(active[:, 8, None] - frequency[None, :]), axis=1)
+        if not np.allclose(active[:, 8], frequency[lane], rtol=2e-6, atol=0.):
+            raise ValueError('native Studio beam root frequency differs from its optical lane')
+    else:
+        from .studio_named_emitters import transport_band_edges
+        order, edges = transport_band_edges(wavelengths)
+        root_nm = 299792458. / active[:, 8].astype(np.float64) * 1e9
+        slot = np.searchsorted(edges, root_nm, side='right') - 1
+        if np.any(slot < 0) or np.any(slot >= len(order)):
+            raise ValueError('continuous root wavelength is outside its transport bands')
+        lane = order[slot]
+        fixed = pdf == 0.
+        if not np.allclose(active[fixed, 8], frequency[lane[fixed]], rtol=2e-6, atol=0.):
+            raise ValueError('fixed-line root differs from its transport lane')
     amplitudes = np.zeros((len(active), len(wavelengths)), np.complex128)
-    amplitudes[np.arange(len(active)), lane] = active[:, 10].astype(np.float64)
+    # SourceRec12 beta is power. Native photon amplitudes square to that power.
+    amplitudes[np.arange(len(active)), lane] = np.sqrt(active[:, 10].astype(np.float64))
     tracer = create_native_t5_tracer(
         scene, wavelengths, spheres, placed_lenses=placed_lenses,
         placed_prisms=placed_prisms, aperture_graph=aperture_graph)
@@ -285,7 +307,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     if archive_output_root is not None:
         from .studio_transport_archive import NativeRunArchive
         writer = NativeRunArchive(archive_output_root, archive_receipt, active,
-                                  tracer.studio_transition_layout())
+                                  tracer.studio_transition_layout(), root_pdf_hz=pdf)
     heaps = {}
     records_seen = 0
     sequence = 0
@@ -300,10 +322,13 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                 participating_medium.extinction.bounds_m)
         tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
                                wave_cohort_lanes=len(wavelengths), seed=seed)
+        resolved = (dict(resolved_frequencies_hz=np.where(pdf > 0., active[:, 8], 0.).astype(np.float64),
+                         resolved_pdfs_hz=pdf)
+                    if pdf is not None else {})
         tracer.submit_rays(native_replay_origins(active),
                            active[:, 4:7].astype(np.float64), amplitudes,
                            max_bounces=max_bounces, min_amplitude=1e-12,
-                           max_children=2, seed=seed)
+                           max_children=2, seed=seed, **resolved)
         deadline = time.monotonic() + timeout_s
         while True:
             records = tracer.drain_records(65536)

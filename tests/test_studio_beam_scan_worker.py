@@ -64,7 +64,11 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     root_chunks = [chunk for chunk in manifest["chunks"] if chunk["file"].startswith("roots-")]
     roots = np.concatenate([np.load(folder / chunk["file"])["source_rec12"]
                             for chunk in root_chunks])
+    root_pdf = np.concatenate([np.load(folder / chunk["file"])["frequency_pdf_hz"]
+                               for chunk in root_chunks])
     grid = 299792458. / (np.array(scan_nm) * 1e-9)
+    assert manifest['receipt']['spectrum']['mode'] == 'mixed-continuous:8'
+    assert np.all(root_pdf == 0.)  # this authored table light has no sampled SPD
     assert np.all(np.min(abs(roots[:, 8, None] - grid), axis=1) / roots[:, 8] < 2e-6)
 
     from camera_designer.studio_named_emitters import named_emitter
@@ -85,6 +89,10 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
         manifest = json.loads((folder / 'manifest.json').read_text())
         assert manifest['receipt']['source']['profiles']['p1'] == {
             'profile': key, 'revision': profile['revision']}
-        roots = np.concatenate([np.load(folder / chunk['file'])['source_rec12']
-                                for chunk in manifest['chunks'] if chunk['file'].startswith('roots-')])
-        assert np.allclose(roots[:, 8], grid[band], rtol=2e-6), key
+        root_files = [folder / chunk['file'] for chunk in manifest['chunks']
+                      if chunk['file'].startswith('roots-')]
+        roots = np.concatenate([np.load(path)['source_rec12'] for path in root_files])
+        pdf = np.concatenate([np.load(path)['frequency_pdf_hz'] for path in root_files])
+        nm = 299792458. / roots[:, 8].astype(float) * 1e9
+        assert np.all(pdf > 0.) and np.isfinite(pdf).all(), key
+        assert abs(nm.mean() - scan_nm[band]) < 1. and np.all(abs(nm - scan_nm[band]) < 10.), key

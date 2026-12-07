@@ -59,13 +59,18 @@ def _save_chunk(folder: Path, prefix: str, index: int, arrays: dict) -> dict:
 
 class NativeRunArchive:
     """Collect complete native drain chunks and publish only on exhaustion."""
-    def __init__(self, output_root, receipt, root_rows, transition_layout, drain_rows=16384):
+    def __init__(self, output_root, receipt, root_rows, transition_layout, drain_rows=16384,
+                 root_pdf_hz=None):
         if type(drain_rows) is not int or not 1 <= drain_rows <= 65536:
             raise ValueError("archive drain size must be 1..65536")
         self.receipt = _receipt(receipt)
         roots = np.asarray(root_rows, np.float32)
         if roots.ndim != 2 or roots.shape[1] != 12 or not len(roots) or not np.isfinite(roots).all():
             raise ValueError("archive needs the actual submitted SourceRec12 roots")
+        pdf = None if root_pdf_hz is None else np.asarray(root_pdf_hz, np.float64)
+        if pdf is not None and (pdf.shape != (len(roots),) or not np.isfinite(pdf).all()
+                                or np.any(pdf < 0.)):
+            raise ValueError("archive needs one finite source frequency PDF per root")
         from .studio_boundary_observer import PassiveSphereObserver
         self.observer = (PassiveSphereObserver(self.receipt["boundary"])
                          if "boundary" in self.receipt else None)
@@ -82,7 +87,9 @@ class NativeRunArchive:
         else:
             self.rows = None
         self.chunks = [_save_chunk(self.folder, "roots", index // drain_rows,
-                                   {"source_rec12": roots[index:index + drain_rows]})
+                                   {"source_rec12": roots[index:index + drain_rows],
+                                    **({"frequency_pdf_hz": pdf[index:index + drain_rows]}
+                                       if pdf is not None else {})})
                        for index in range(0, len(roots), drain_rows)]
         self.counts = {"roots": len(roots), "records": 0, "transitions": 0}
         self.index = {"records": 0, "transitions": 0}

@@ -66,6 +66,12 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
         launch_scene, wavelengths,
         ray_budget=int(sampling.get('ray_budget', 2048)),
         seed=int(sampling.get('seed', 42)))
+    root_pdf_hz = None
+    if archive_root is not None and len(roots):
+        from camera_designer.studio_native_emitters import continuous_root_frequencies
+        roots, root_pdf_hz = continuous_root_frequencies(
+            roots, launch_scene, wavelengths,
+            seed=int(sampling.get('seed', 42)), return_pdf=True)
     if len(roots):
         roots[:, 7] = native_ids[roots[:, 7].astype(np.int32) - 1] + 1
     elif archive_root is not None:
@@ -109,7 +115,10 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
                    'source': {'groups': {str(key): value for key, value in native_to_laser.items()},
                               'profiles': profiles, 'sampling': sampling, 'root_count': len(roots)},
                    'gimbal_pose': config['gimbal_pose'], 'boundary': boundary,
-                   'spectrum': {'mode': 'explicit:8', 'wavelengths_um': list(wavelengths)},
+                   'spectrum': {'mode': 'mixed-continuous:8', 'wavelengths_um': list(wavelengths),
+                                'resolved_roots': int(np.count_nonzero(root_pdf_hz)),
+                                'fixed_line_roots': int(np.count_nonzero(root_pdf_hz == 0.)),
+                                'density_measure': 'per-Hz; zero PDF marks a fixed line'},
                    'transport': {'kernel': 'native-t5', 'max_bounces': int(config.get('max_bounces', 8)),
                                  'max_children': 2, 'min_amplitude': 1e-12}}
     result = trace_native_studio_beams(
@@ -122,7 +131,8 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
         source_groups=native_to_laser,
         seed=int((config.get('emitter_sampling') or {}).get('seed', 42)),
         timeout_s=60. if archive_root is not None else 20.,
-        archive_output_root=archive_root, archive_receipt=receipt)
+        archive_output_root=archive_root, archive_receipt=receipt,
+        root_pdf_hz=root_pdf_hz)
     if archive_root is None:
         for segment in result['segments']:
             segment['laser_id'] = native_to_laser[segment['source_triangle']]

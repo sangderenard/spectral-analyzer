@@ -97,6 +97,7 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
         boundary = object_boundary(vertices, scale_m=float(config.get('scale_m', .025)),
                                    center_m=config['object_center_m'],
                                    rotation=config.get('object_rotation'))
+        boundary['non_object_triangle_start'] = int(stats['fixture_triangle_offset'])
         digest = hashlib.sha256()
         digest.update(payload.read_bytes())
         digest.update(config_path.read_bytes())

@@ -32,9 +32,9 @@ polarization:
   - 0.0
   degree_of_polarization: 0.95
 display_tint:
+- 1.00
 - 0.65
-- 0.1
-- 1.0
+- 0.05
 label: 594 nm collimated amber DPSS module
 notes: 594 nm DPSS calibration model; beam waist, linewidth and coherence length are provisional.
 

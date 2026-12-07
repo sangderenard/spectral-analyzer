@@ -80,7 +80,7 @@ def test_clear_marble_keeps_entrance_interior_exit_and_exhaustion(tmp_path):
         after_n = raw[:, offset:offset + 8].copy().view("<f8").reshape(-1)
         assert np.any(np.isclose(before_n, 1.) & np.isclose(after_n, 1.5))
         assert np.any(np.isclose(before_n, 1.5) & np.isclose(after_n, 1.))
-        assert manifest["branch_lineage"].startswith("root identity only")
+        assert manifest["association"].startswith("one native root entrance")
     finally:
         tracer.stop_pipeline()
 

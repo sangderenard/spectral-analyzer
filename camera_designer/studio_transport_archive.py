@@ -76,6 +76,11 @@ class NativeRunArchive:
         self.root.mkdir(parents=True, exist_ok=True)
         self.temporary = tempfile.TemporaryDirectory(prefix=".recording-", dir=self.root)
         self.folder = Path(self.temporary.name)
+        if self.observer is not None:
+            from .studio_transform_rows import TransformRows
+            self.rows = TransformRows(self.folder, roots, self.receipt["boundary"])
+        else:
+            self.rows = None
         self.chunks = [_save_chunk(self.folder, "roots", index // drain_rows,
                                    {"source_rec12": roots[index:index + drain_rows]})
                        for index in range(0, len(roots), drain_rows)]
@@ -98,6 +103,8 @@ class NativeRunArchive:
             self.chunks.append(_save_chunk(self.folder, "records", self.index["records"], arrays))
             if self.observer is not None:
                 crossings = self.observer.crossings(arrays, self.counts["records"])
+                self.rows.add(crossings)
+                self.rows.exclude_native_fixture_hits(arrays)
                 if len(crossings["record_index"]):
                     self.chunks.append(_save_chunk(self.folder, "crossings",
                                                    self.index["crossings"], crossings))
@@ -114,10 +121,12 @@ class NativeRunArchive:
         return n_records, n_transitions
 
     def publish(self):
+        transform = self.rows.publish() if self.rows is not None else None
         manifest = {"schema": "studio-object-native-history-v1", "receipt": self.receipt,
                     "transition_layout": self.layout, "counts": self.counts,
                     "chunks": self.chunks,
-                    "branch_lineage": "root identity only; native child lineage is not exposed"}
+                    **({"transform": transform} if transform is not None else {}),
+                    "association": "one native root entrance to its observed exit_points; ambiguous reentries excluded"}
         encoded = (json.dumps(manifest, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
         (self.folder / "manifest.json").write_bytes(encoded)
         published = self.root / f"{int(time.time() * 1000)}-{uuid.uuid4().hex}"
@@ -126,6 +135,8 @@ class NativeRunArchive:
         return published
 
     def abort(self):
+        if self.rows is not None:
+            self.rows.abort()
         self.temporary.cleanup()
 
 

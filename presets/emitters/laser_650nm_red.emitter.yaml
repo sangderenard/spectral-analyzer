@@ -32,9 +32,9 @@ polarization:
   - 0.0
   degree_of_polarization: 0.95
 display_tint:
-- 0.65
-- 0.1
-- 1.0
+- 1.00
+- 0.04
+- 0.02
 label: 650 nm collimated red diode module
 notes: 650 nm diode calibration model; beam waist, linewidth and coherence length are provisional.
 

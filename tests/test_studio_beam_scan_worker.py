@@ -54,6 +54,11 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     assert len(crossings) == result['archive_counts']['crossings']
     assert np.allclose(np.linalg.norm(crossings - boundary['center_m'], axis=1),
                        boundary['radius_m'], atol=1e-6)
+    transform = manifest['transform']
+    rows = [json.loads(line) for line in (folder / transform['file']).read_text().splitlines()]
+    assert len(rows) == transform['rows'] > 0
+    assert all(row['exit_points'] for row in rows)
+    assert sum(len(row['exit_points']) for row in rows) == transform['exit_points']
     scan_nm = [405., 450., 488., 532., 550., 594., 632.8, 650.]
     assert manifest["receipt"]["spectrum"]["wavelengths_um"] == pytest.approx([nm / 1000 for nm in scan_nm])
     root_chunks = [chunk for chunk in manifest["chunks"] if chunk["file"].startswith("roots-")]

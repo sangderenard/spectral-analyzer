@@ -1855,7 +1855,8 @@ int ray_pipeline_submit_sensor_sweep(RayPipelineState* ps,
                                      double shutter_center_u,
                                      double shutter_center_v,
                                      double shutter_softness,
-                                     double exposure_weight);
+                                     double exposure_weight,
+                                     std::vector<RayIntent>* sampled_roots = nullptr);
 
 /* Sensor-batching: call begin before multi-pass sensor sweeps on the same
  * flash, end (or frame reset) when done.  begin clears any stash; end clears

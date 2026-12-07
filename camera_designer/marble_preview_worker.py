@@ -1151,7 +1151,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     sensor_resolution=native_resolution, film_response=film_response,
                     max_bounces=max_bounces, exposure_weight=dt, seed=seed,
                     participating_medium=participating_medium,
-                    scatter_kernel_radius_m=scatter_kernel_radius_m)
+                    scatter_kernel_radius_m=scatter_kernel_radius_m,
+                    calibrated_boundary=config.get('calibrated_point_boundary'))
                 image += slice_image.astype(np.float64)
                 if not np.isfinite(image).all():
                     raise RuntimeError('native T5 shutter integration became nonfinite')

@@ -490,6 +490,7 @@ class BoundaryPointKernel:
         optical_path_rms = []
         phase_fit_cycles = []
         transfers = []
+        sample_weights = []
         provenance = []
         fitted = self._differentials
         for q, group in enumerate(groups):
@@ -529,6 +530,7 @@ class BoundaryPointKernel:
                     phase_delta = 2. * np.pi * frequency[q] * (
                         path_delta - local.optical_path_delta_m) / 299792458.
                     transfers.append(measured_transfer * np.exp(1j * phase_delta))
+                    sample_weights.append(1. / self.group_replicates[group])
                     provenance.append(int(edge))
             offsets.append(len(exits))
         return {"offsets": np.asarray(offsets, np.int64),
@@ -541,6 +543,7 @@ class BoundaryPointKernel:
                 "optical_path_fit_rms_m": np.asarray(optical_path_rms, np.float64),
                 "phase_fit_rms_cycles": np.asarray(phase_fit_cycles, np.float64),
                 "complex_transfer": np.asarray(transfers, np.complex128),
+                "sample_weight": np.asarray(sample_weights, np.float64),
                 "source_edge_index": np.asarray(provenance, np.int64)}
 
     def map_camera_rays(self, origin_local_m, direction_local, frequency_hz):
@@ -590,6 +593,7 @@ class BoundaryPointKernel:
         keys = ("exit_point_local_m", "exit_direction_local", "phase_space_jacobian",
                 "etendue_ratio", "fit_rms", "optical_path_delta_m",
                 "optical_path_fit_rms_m", "phase_fit_rms_cycles", "complex_transfer",
+                "sample_weight",
                 "source_edge_index")
         return {"shell_hit": hit, "entrance_point_local_m": points,
                 "offsets": offsets,

@@ -2049,7 +2049,8 @@ struct PyRayTracer
         py::object           launch_times    = py::none(),
         py::object           resolved_frequencies_hz = py::none(),
         py::object           resolved_pdfs_hz = py::none(),
-        py::object           sensor_origin_yz = py::none())
+        py::object           sensor_origin_yz = py::none(),
+        py::object           initial_path_len_m = py::none())
     {
         auto io = origins   .request();
         auto id = directions.request();
@@ -2104,6 +2105,16 @@ struct PyRayTracer
                     !std::isfinite(static_cast<float>(yz[2*i])) ||
                     !std::isfinite(static_cast<float>(yz[2*i+1])))
                     throw std::invalid_argument("sensor_origin_yz requires finite sensor rays");
+        }
+        py::array_t<double, py::array::c_style | py::array::forcecast> initial_path_arr;
+        const bool has_initial_path = !initial_path_len_m.is_none();
+        if (has_initial_path) {
+            initial_path_arr = initial_path_len_m.cast<decltype(initial_path_arr)>();
+            if (initial_path_arr.ndim() != 1 || initial_path_arr.shape(0) != n_rays)
+                throw std::invalid_argument("initial_path_len_m must have one value per ray");
+            for (int i = 0; i < n_rays; ++i)
+                if (!std::isfinite(initial_path_arr.data()[i]) || initial_path_arr.data()[i] < 0.)
+                    throw std::invalid_argument("initial_path_len_m must be finite and nonnegative");
         }
         py::array_t<double> ltime_arr;
         bool has_ltime = !launch_times.is_none();
@@ -2181,6 +2192,7 @@ struct PyRayTracer
             ri.tag           = tp ? tp[i] : static_cast<uint64_t>(i);
             ri.color_flag    = cp ? cp[i] : 0u;
             ri.launch_time   = ltp ? ltp[i] : 0.0;
+            ri.path_len      = has_initial_path ? initial_path_arr.data()[i] : 0.0;
             const uint8_t film_channel = static_cast<uint8_t>((ri.tag >> 60) & 0x3u);
             if (((ri.color_flag & 1u) != 0u) && film_channel == 1u)
                 ri.priority = 1.0e9f;
@@ -3677,6 +3689,65 @@ struct PyRayTracer
             pix_offset, aperture_samples, static_cast<uint64_t>(static_cast<unsigned int>(seed)),
             shutter_mode, shutter_open, shutter_center_u, shutter_center_v,
             shutter_softness, exposure_weight);
+    }
+
+    py::dict sample_sensor_sweep(int max_bounces = 8,
+                                 double min_amplitude = 1e-6,
+                                 int max_rays = 0,
+                                 int pix_offset = 0,
+                                 int max_children = 2,
+                                 int aperture_samples = 1,
+                                 int seed = 0,
+                                 int shutter_mode = 0,
+                                 double shutter_open = 1.0,
+                                 double shutter_center_u = 0.5,
+                                 double shutter_center_v = 0.5,
+                                 double shutter_softness = 0.0,
+                                 double exposure_weight = 1.0) {
+        RayPipelineState* ps = _get_pipeline(max_children, seed);
+        std::vector<RayIntent> roots;
+        {
+            py::gil_scoped_release release;
+            ray_pipeline_submit_sensor_sweep(
+                ps, max_bounces, min_amplitude, max_rays,
+                pix_offset, aperture_samples, static_cast<uint64_t>(static_cast<unsigned int>(seed)),
+                shutter_mode, shutter_open, shutter_center_u, shutter_center_v,
+                shutter_softness, exposure_weight, &roots);
+        }
+        const py::ssize_t n = static_cast<py::ssize_t>(roots.size());
+        py::array_t<double> origins({n, py::ssize_t(3)});
+        py::array_t<double> directions({n, py::ssize_t(3)});
+        py::array_t<double> film_yz({n, py::ssize_t(2)});
+        py::array_t<std::complex<double>> amplitudes({n, py::ssize_t(_n_bands)});
+        py::array_t<int32_t> pixels(n);
+        py::array_t<uint64_t> tags(n);
+        auto* op = origins.mutable_data();
+        auto* dp = directions.mutable_data();
+        auto* fp = film_yz.mutable_data();
+        auto* ap = amplitudes.mutable_data();
+        auto* pp = pixels.mutable_data();
+        auto* tp = tags.mutable_data();
+        for (py::ssize_t i = 0; i < n; ++i) {
+            const RayIntent& ray = roots[static_cast<size_t>(i)];
+            for (int axis = 0; axis < 3; ++axis) {
+                op[i*3 + axis] = ray.pos[axis];
+                dp[i*3 + axis] = ray.dir[axis];
+            }
+            fp[i*2] = ray.sensor_origin_y;
+            fp[i*2 + 1] = ray.sensor_origin_z;
+            for (int band = 0; band < _n_bands; ++band)
+                ap[i*_n_bands + band] = ray.amp[band];
+            pp[i] = ray.src_id;
+            tp[i] = ray.tag;
+        }
+        py::dict output;
+        output["origins"] = origins;
+        output["directions"] = directions;
+        output["film_yz"] = film_yz;
+        output["amplitudes"] = amplitudes;
+        output["pixels"] = pixels;
+        output["tags"] = tags;
+        return output;
     }
 
     void begin_sensor_batching() {
@@ -7636,6 +7707,7 @@ Returns dict with:
              py::arg("resolved_frequencies_hz") = py::none(),
              py::arg("resolved_pdfs_hz") = py::none(),
              py::arg("sensor_origin_yz") = py::none(),
+             py::arg("initial_path_len_m") = py::none(),
 R"doc(Non-blocking submit: push ray intents into the persistent pipeline.
 Returns immediately; the pipeline processes them concurrently.
 launch_times: optional per-ray launch time in seconds (float64, shape (N,)).
@@ -7648,6 +7720,8 @@ nonzero amplitude band identifies the lane; every child keeps frequency/PDF.
 sensor_origin_yz optionally preserves each sensor ray's original film-plane
 coordinates when its world origin has been moved by a calibrated optical
 boundary. It requires color_flags with the sensor bit set for every row.
+initial_path_len_m carries the optical length already traversed before the
+submitted origin, including a calibrated boundary transfer.
 Call drain_records() to collect output records.)doc")
         .def("submit_emissive_triangles", &PyRayTracer::submit_emissive_triangles,
              py::arg("tri_ids"),
@@ -8094,6 +8168,24 @@ aperture_samples: deterministic pupil placements interleaved per film sample.
 seed: 0 = all rays aim at aperture center (backward compat);
       N > 0 = Fibonacci-spiral aperture sample for batch N (golden-angle quasi-random disk).
 shutter_mode: 0=open, 1=closed, 2=iris, 3=sliding_x, 4=sliding_y.)doc")
+        .def("sample_sensor_sweep", &PyRayTracer::sample_sensor_sweep,
+             py::arg("max_bounces") = 8,
+             py::arg("min_amplitude") = 1e-6,
+             py::arg("max_rays") = 0,
+             py::arg("pix_offset") = 0,
+             py::arg("max_children") = 2,
+             py::arg("aperture_samples") = 1,
+             py::arg("seed") = 0,
+             py::arg("shutter_mode") = 0,
+             py::arg("shutter_open") = 1.0,
+             py::arg("shutter_center_u") = 0.5,
+             py::arg("shutter_center_v") = 0.5,
+             py::arg("shutter_softness") = 0.0,
+             py::arg("exposure_weight") = 1.0,
+R"doc(Return the exact native film/pupil sensor roots without submitting them.
+The caller may map selected roots through a measured optical boundary, then
+resubmit all roots with their original film_yz, pixel ids and tags. Sampling
+does not advance sensor epochs or signal a T5 sensor dispatch.)doc")
         .def("signal_flash_dispatched",
              &PyRayTracer::signal_flash_dispatched,
 R"doc(Signal that all emissive-triangle (flash) rays for the current exposure

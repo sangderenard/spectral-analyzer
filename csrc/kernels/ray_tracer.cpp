@@ -23593,7 +23593,8 @@ int ray_pipeline_submit_sensor_sweep(RayPipelineState* ps,
                                       double shutter_center_u,
                                       double shutter_center_v,
                                       double shutter_softness,
-                                      double exposure_weight)
+                                      double exposure_weight,
+                                      std::vector<RayIntent>* sampled_roots)
 {
     if (!ps || !ps->st || ps->sensor_res <= 0 || ps->sensor_half_w <= 0.0f || ps->sensor_half_h <= 0.0f)
         return 0;
@@ -23830,6 +23831,11 @@ int ray_pipeline_submit_sensor_sweep(RayPipelineState* ps,
     }
 
     if (intents.empty()) return 0;
+    if (sampled_roots) {
+        const int sampled = static_cast<int>(intents.size());
+        *sampled_roots = std::move(intents);
+        return sampled;
+    }
     {
         std::lock_guard<std::mutex> lk(ps->sensor_epoch_mu);
         for (int pix : sampled_epoch_pixels) {

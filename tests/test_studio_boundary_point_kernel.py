@@ -180,6 +180,29 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
     assert len(point_errors) >= 12
     assert np.sqrt(np.mean(np.square(point_errors))) < .0002
     assert np.sqrt(np.mean(np.square(direction_errors))) < .02
+    measured = [edge for edge in native_boundary_point_edges(held)
+                if edge["exit_bounce"] == 2]
+    forward_batch = kernel.predict(
+        np.stack([edge["entrance_point_local_m"] for edge in measured]),
+        np.stack([edge["entrance_direction_local"] for edge in measured]),
+        np.array([edge["frequency_hz"] for edge in measured]))
+    predicted_errors = []
+    for i, edge in enumerate(measured):
+        start, stop = forward_batch["offsets"][i:i + 2]
+        candidates = forward_batch["exit_point_local_m"][start:stop]
+        candidates = candidates[candidates[:, 2] > 0]
+        if len(candidates):
+            predicted_errors.append(np.min(np.linalg.norm(
+                candidates - edge["exit_point_local_m"], axis=1)))
+    assert len(predicted_errors) == len(measured)
+    assert np.sqrt(np.mean(np.square(predicted_errors))) < .0003
+    assert np.isfinite(forward_batch["phase_space_jacobian"]).all()
+    serial = query_boundary_point_record(record, [train],
+        point_local_m=[measured[0]["entrance_point_local_m"]],
+        direction_local=[measured[0]["entrance_direction_local"]],
+        frequency_hz=[measured[0]["frequency_hz"]], differential=True)
+    assert serial["offsets"][-1] >= 1
+    assert len(serial["phase_space_jacobian"][0]) == 4
     view = BoundaryPointKernel(lookup, point_width_m=.004,
                                 direction_width_rad=.12, relative_frequency_width=.02,
                                 neighbors=64, support_radius=3., side="exit")
@@ -194,6 +217,20 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
         reverse_errors.append(np.linalg.norm(point - edge["entrance_point_local_m"]))
     assert len(reverse_errors) >= 12
     assert np.sqrt(np.mean(np.square(reverse_errors))) < .0003
+    reverse_batch = view.predict(
+        np.stack([edge["exit_point_local_m"] for edge in measured]),
+        -np.stack([edge["exit_direction_local"] for edge in measured]),
+        np.array([edge["frequency_hz"] for edge in measured]))
+    reverse_batch_errors = []
+    for i, edge in enumerate(measured):
+        start, stop = reverse_batch["offsets"][i:i + 2]
+        candidates = reverse_batch["exit_point_local_m"][start:stop]
+        candidates = candidates[candidates[:, 2] < 0]
+        if len(candidates):
+            reverse_batch_errors.append(np.min(np.linalg.norm(
+            candidates - edge["entrance_point_local_m"], axis=1)))
+    assert len(reverse_batch_errors) == len(measured)
+    assert np.sqrt(np.mean(np.square(reverse_batch_errors))) < .0001
     with pytest.raises(ValueError, match="wavelength"):
         differential.evaluate(lookup.entrance_point_local_m[anchor],
                               lookup.entrance_direction_local[anchor],

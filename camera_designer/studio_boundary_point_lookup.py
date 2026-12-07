@@ -422,6 +422,55 @@ class BoundaryPointKernel:
             float(lookup.frequency_hz[anchor_edge]), self.point_width_m,
             self.direction_chord_width, self.support_radius)
 
+    def predict(self, point_local_m, direction_local, frequency_hz):
+        """Batch locally fitted exit branches, with no invented path outside support."""
+        point = np.asarray(point_local_m, np.float64)
+        direction = np.asarray(direction_local, np.float64)
+        frequency = np.asarray(frequency_hz, np.float64)
+        if point.ndim != 2 or point.shape[1:] != (3,) or not 1 <= len(point) <= 256:
+            raise ValueError("differential query needs 1..256 shell rays")
+        features = self._features(point, direction, frequency)
+        if not np.allclose(np.linalg.norm(point, axis=1), self.lookup.boundary_radius_m,
+                           rtol=0., atol=1e-8):
+            raise ValueError("differential query points must lie on the measured shell")
+        distances, groups = self.tree.query(features, k=1,
+                                            distance_upper_bound=self.support_radius)
+        offsets = [0]
+        exits = []
+        directions = []
+        jacobians = []
+        etendue = []
+        rms = []
+        provenance = []
+        for q, group in enumerate(groups):
+            if group < len(self.keys) and np.isfinite(distances[q]):
+                edges = self.edge_order[self.group_offsets[group]:
+                                        self.group_offsets[group + 1]]
+                for edge in edges:
+                    if not np.isclose(self.lookup.frequency_hz[edge], frequency[q],
+                                      rtol=1e-12, atol=0.):
+                        continue
+                    try:
+                        local = self.local_differential(int(edge), neighbors=max(16, self.neighbors))
+                        out_point, out_direction = local.evaluate(
+                            point[q], direction[q], frequency[q])
+                    except ValueError:
+                        continue
+                    exits.append(out_point)
+                    directions.append(out_direction)
+                    jacobians.append(local.jacobian)
+                    etendue.append(local.etendue_ratio)
+                    rms.append(local.fit_rms)
+                    provenance.append(int(edge))
+            offsets.append(len(exits))
+        return {"offsets": np.asarray(offsets, np.int64),
+                "exit_point_local_m": np.asarray(exits, np.float64).reshape(-1, 3),
+                "exit_direction_local": np.asarray(directions, np.float64).reshape(-1, 3),
+                "phase_space_jacobian": np.asarray(jacobians, np.float64).reshape(-1, 4, 4),
+                "etendue_ratio": np.asarray(etendue, np.float64),
+                "fit_rms": np.asarray(rms, np.float64),
+                "source_edge_index": np.asarray(provenance, np.int64)}
+
 
 def _record_for_lookup(lookup, folders, kernel, direction_width_rad,
                        relative_frequency_width, neighbors, probe=None):
@@ -513,7 +562,8 @@ def load_boundary_point_record(record, run_folders, *, side="entrance"):
 
 
 def query_boundary_point_record(record, run_folders, *, point_local_m,
-                                direction_local, frequency_hz, side="entrance"):
+                                direction_local, frequency_hz, side="entrance",
+                                differential=False):
     """One bounded batch of measured point branches from a verified record."""
     points = np.asarray(point_local_m, np.float64)
     directions = np.asarray(direction_local, np.float64)
@@ -523,7 +573,8 @@ def query_boundary_point_record(record, run_folders, *, point_local_m,
             frequencies.shape != (len(points),) or side not in ("entrance", "exit")):
         raise ValueError("point model query needs 1..256 paired shell points, directions and frequencies")
     kernel = load_boundary_point_record(record, run_folders, side=side)
-    result = kernel.query(points, directions, frequencies)
+    result = (kernel.predict if differential else kernel.query)(
+        points, directions, frequencies)
     if int(result["offsets"][-1]) > 100000:
         raise ValueError("point model query has too many measured branches")
     output = {}
@@ -543,13 +594,14 @@ def main() -> int:
         request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
         if not isinstance(request, dict):
             raise ValueError("point transport request must be an object")
-        if request.get("action", "build") == "query":
+        if request.get("action", "build") in ("query", "predict"):
             result = query_boundary_point_record(
                 request.get("record"), request.get("run_folders", []),
                 point_local_m=request.get("point_local_m"),
                 direction_local=request.get("direction_local"),
                 frequency_hz=request.get("frequency_hz"),
-                side=request.get("side", "entrance"))
+                side=request.get("side", "entrance"),
+                differential=request["action"] == "predict")
             print(json.dumps({"ok": True, "result": result}, allow_nan=False))
         elif request.get("action", "build") == "build":
             record = build_boundary_point_record(

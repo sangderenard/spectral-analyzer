@@ -39,10 +39,15 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
         vertices = np.asarray(saved['vertices'], np.float32)
         material_ids = np.asarray(saved['material_ids'], np.int32)
         pbr = np.asarray(saved['pbr'], np.float32)
+    # The three existing physical laser identities are 405, 532 and 632.8 nm.
+    # A saved calibration run builds its material and optical lanes at those
+    # actual lines; the normal live preview keeps the camera's RGB lanes.
+    wavelengths = (.405, .532, .6328) if archive_root is not None else (.45, .55, .65)
     retained = []
     scene, spheres, stats, _ = prepare_photo_geometry(
         config, vertices, material_ids, pbr, prepare_sources=False,
-        fixture_index_map_out=retained)
+        fixture_index_map_out=retained,
+        wavelengths_override=wavelengths if archive_root is not None else None)
     original_ids = np.asarray(fixture['material_ids'], np.int32)
     native_to_laser = {stats['fixture_triangle_offset'] + i:
                        laser_materials[int(original_ids[original])]
@@ -53,7 +58,6 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
         return {'segments': [], 'roots': 0, 'records': 0,
                 'selection': 'native T5 amplitude top-k per bounce'}
     from camera_designer.studio_native_emitters import native_emissive_sources
-    wavelengths = (.45, .55, .65)
     sampling = config.get('emitter_sampling') or {}
     launch_scene = (scene[0][native_ids], scene[1][native_ids],
                     scene[2], scene[3][native_ids])
@@ -91,9 +95,13 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
         digest = hashlib.sha256()
         digest.update(payload.read_bytes())
         digest.update(config_path.read_bytes())
+        declared = {int(item['material']): {'profile': item['profile'], 'revision': item['revision']}
+                    for item in (fixture.get('emitter_profiles') or {}).get('records', [])}
+        profiles = {identity: declared.get(material)
+                    for material, identity in laser_materials.items()}
         receipt = {'object_digest': config['object_digest'], 'scene_digest': digest.hexdigest(),
                    'source': {'groups': {str(key): value for key, value in native_to_laser.items()},
-                              'sampling': sampling, 'root_count': len(roots)},
+                              'profiles': profiles, 'sampling': sampling, 'root_count': len(roots)},
                    'gimbal_pose': config['gimbal_pose'],
                    'spectrum': {'mode': config['transport'], 'wavelengths_um': list(wavelengths)},
                    'transport': {'kernel': 'native-t5', 'max_bounces': int(config.get('max_bounces', 8)),

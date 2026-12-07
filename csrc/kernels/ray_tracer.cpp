@@ -1320,6 +1320,13 @@ static inline bool apply_parametric_surface_point(
         return false;
 
     const Triangle& tri = st.tris[static_cast<size_t>(tri_id)];
+    for (const auto& sphere : st.studio_spheres) {
+        if (sphere.owner_triangle == tri_id) {
+            const V3d radial = hit_pos - sphere.center;
+            out_normal = radial.normalized();
+            return false;
+        }
+    }
     out_normal = tri.normal;
 
     if (tri_id >= static_cast<int>(st.tri_param_group_of_tri.size()))
@@ -21254,7 +21261,14 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         child_batch.reserve(static_cast<size_t>(n) * static_cast<size_t>(std::max(1, ps.cfg.max_children)));
         finish_batch.reserve(static_cast<size_t>(n));
 
+        auto above_child_floor = [](const VXcd& amplitudes, double floor) {
+            double max_abs = 0.0;
+            for (int band = 0; band < amplitudes.size(); ++band)
+                max_abs = std::max(max_abs, std::abs(amplitudes[band]));
+            return max_abs >= floor;
+        };
         auto enqueue_child = [&](RayIntent child) {
+            if (!above_child_floor(child.amp, child.min_amplitude)) return;
             const uint8_t cf = child.color_flag;
             ++ps.in_flight;
             bdpt_family_spawn(ps, cf);
@@ -21436,7 +21450,8 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         auto emit_scatter = [&](const V3d& dir_out, const VXcd& child_amp,
                                 uint8_t domain, float pdf_fwd, float pdf_rev,
                                 uint32_t extra_flags = 0u) {
-            if (hr.ray.bdpt_subpath_id == 0u) return;
+            if (hr.ray.bdpt_subpath_id == 0u ||
+                !above_child_floor(child_amp, hr.ray.min_amplitude)) return;
             /* Geometry term at this vertex. */
             const double cos_in  = std::max(0.0, -in_dir.dot(hit_n));
             const double cos_out_v = std::max(0.0, dir_out.dot(hit_n));

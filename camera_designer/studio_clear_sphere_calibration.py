@@ -1,7 +1,7 @@
 """Infer a clear sphere's visible index from native boundary point graphs.
 
 The entrance and primary transmitted exit are exterior observations. Their
-angular deflection determines the glass index by Snell's law. The model is
+measured positions determine the glass chord and index by Snell's law. The model is
 limited to a clear, concentric sphere; other gimbal objects require their own
 measured branch transport, not this analytic shortcut.
 """

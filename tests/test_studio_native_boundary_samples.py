@@ -157,14 +157,12 @@ def test_clear_glass_sphere_samples_multiple_native_exit_points(tmp_path):
             if not len(records["kind"]) and not len(samples):
                 time.sleep(.001)
         transform = writer.publish()
-        row, = [json.loads(line) for line in
+        rows = [json.loads(line) for line in
                 (tmp_path / transform["file"]).read_text().splitlines()]
-        assert len(row["entrance_points"]) == 1
-        assert len(row["exit_points"]) >= 2
-        assert len(row["edges"]) >= 2
-        assert all(edge[0] == 0 for edge in row["edges"])
-        assert any(point[2] < 0 for point in row["exit_points"])
-        assert any(point[2] > 0 for point in row["exit_points"])
+        assert len(rows) >= 2
+        assert len({row["entrance_observation"] for row in rows}) == 1
+        assert any(row["exit_point_local_m"][2] < 0 for row in rows)
+        assert any(row["exit_point_local_m"][2] > 0 for row in rows)
         amplitude = np.concatenate([item["amp_re"][:, 0] +
                                     1j * item["amp_im"][:, 0] for item in observed])
         assert np.isfinite(amplitude).all() and np.all(np.abs(amplitude) > 0.)

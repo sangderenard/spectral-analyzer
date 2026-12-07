@@ -8,6 +8,7 @@ native passive shell sample and versioned Studio transition as pickle-free chunk
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -162,7 +163,7 @@ class NativeRunArchive:
                        if self.native_boundary else {}),
                     "chunks": self.chunks,
                     **({"transform": transform} if transform is not None else {}),
-                    "association": ("native branch lineage links entrance_points to exit_points by graph edges"
+                    "association": ("native branch lineage yields complete entrance and exit point edges"
                                     if transform is not None else "raw native records; no passive boundary graph")}
         encoded = (json.dumps(manifest, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
         (self.folder / "manifest.json").write_bytes(encoded)
@@ -209,9 +210,10 @@ def archive_completed_native_run(tracer, output_root, receipt: dict, root_rows, 
 def native_boundary_graph_rows(run_folder):
     """Read measured endpoint states through the saved point graph.
 
-    Each yielded row retains every entrance and exit, including nodes without
-    an edge. The native sample index joins a point to its complex amplitude,
-    direction and resolved frequency; no interior T5 action is inferred.
+    Native sample indices join points to complex amplitude, direction and
+    resolved frequency. New per-edge files are grouped by source root for
+    callers of this reader; old grouped archives remain readable. Unpaired
+    observations remain in the raw archive.
     """
     folder = Path(run_folder)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
@@ -219,7 +221,8 @@ def native_boundary_graph_rows(run_folder):
     transform = manifest["transform"]
     if (manifest.get("schema") != "studio-object-native-history-v1"
             or boundary.get("measurement") != "native-t1-complex-v1"
-            or transform.get("schema") != "studio-boundary-points-graph-v2"):
+            or transform.get("schema") not in ("studio-boundary-points-graph-v2",
+                                                "studio-boundary-point-edges-v3")):
         raise ValueError("run has no native boundary point graph")
     from .studio_boundary_observer import PassiveSphereObserver
     observer = PassiveSphereObserver(boundary)
@@ -269,9 +272,33 @@ def native_boundary_graph_rows(run_folder):
                       (np.arange(32)[None, :] < samples["n_bands"][:, None]))):
         raise ValueError("native boundary observation indices are incomplete")
 
+    def graph_rows(stream):
+        if transform["schema"] == "studio-boundary-points-graph-v2":
+            for line in stream:
+                yield json.loads(line)
+            return
+        for tag, group in itertools.groupby((json.loads(line) for line in stream),
+                                             key=lambda edge: edge["source_root"]):
+            ingress, egress, links = {}, {}, []
+            for edge in group:
+                a, b = int(edge["entrance_observation"]), int(edge["exit_observation"])
+                p, q = edge["entrance_point_local_m"], edge["exit_point_local_m"]
+                if ((a in ingress and ingress[a] != p) or
+                        (b in egress and egress[b] != q)):
+                    raise ValueError("native boundary point edge changes a measured point")
+                ingress[a], egress[b] = p, q
+                links.append((a, b))
+            a_index = {observation: i for i, observation in enumerate(ingress)}
+            b_index = {observation: i for i, observation in enumerate(egress)}
+            yield {"source_root": tag,
+                   "entrance_points": list(ingress.values()),
+                   "entrance_observations": list(ingress),
+                   "exit_points": list(egress.values()),
+                   "exit_observations": list(egress),
+                   "edges": [[a_index[a], b_index[b]] for a, b in links]}
+
     with row_path.open("r", encoding="utf-8") as stream:
-        for line in stream:
-            row = json.loads(line)
+        for row in graph_rows(stream):
             point_states = []
             for prefix, orientation in (("entrance", -1), ("exit", 1)):
                 point = np.asarray(row[f"{prefix}_points"], np.float64).reshape(-1, 3)
@@ -313,7 +340,7 @@ def native_boundary_point_edges(run_folder):
     A branched entrance produces several rows sharing its native observation
     index. Each active spectral lane is its own row with both complex states;
     empty endpoints never become transport records. Unpaired observations stay
-    in the graph and raw archive for coverage and provenance inspection.
+    in the raw archive and coverage counts for provenance inspection.
     """
     for graph in native_boundary_graph_rows(run_folder):
         entrance, exit_ = graph["entrance"], graph["exit"]

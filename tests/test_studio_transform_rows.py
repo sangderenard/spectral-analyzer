@@ -47,20 +47,17 @@ def test_one_entrance_branches_to_multiple_exit_points(tmp_path):
     writer.add(_crossings([1, 2, 3], [-1, 1, 1],
                           [[-1, 0, 0], [1, 0, 0], [0, 1, 0]]))
     result = writer.publish()
-    assert result["rows"] == 1
+    assert result["rows"] == 2
     assert result["entrance_points"] == 1
     assert result["exit_points"] == result["edges"] == 2
-    row, = _row(tmp_path, result)
-    assert row["wavelength_nm"] == pytest.approx(532.)
-    assert row["entrance_points"] == [[-1., 0., 0.]]
-    assert row["entrance_observations"] == [0]
-    assert row["exit_points"] == [[1., 0., 0.], [0., 1., 0.]]
-    assert row["exit_observations"] == [1, 2]
-    assert row["edges"] == [[0, 0], [0, 1]]
-    assert set(row) == {"entrance_angles_rad", "incidence_angles_rad",
-                        "wavelength_nm", "entrance_points", "exit_points",
-                        "entrance_observations", "exit_observations",
-                        "edges", "source_root"}
+    rows = _row(tmp_path, result)
+    assert [row["entrance_point_local_m"] for row in rows] == [[-1., 0., 0.]] * 2
+    assert [row["entrance_observation"] for row in rows] == [0, 0]
+    assert [row["exit_point_local_m"] for row in rows] == [[1., 0., 0.], [0., 1., 0.]]
+    assert [row["exit_observation"] for row in rows] == [1, 2]
+    assert all(set(row) == {"entrance_point_local_m", "exit_point_local_m",
+                            "entrance_observation", "exit_observation", "source_root"}
+               for row in rows)
 
 
 def test_reentry_has_two_entrance_points_and_two_graph_edges(tmp_path):
@@ -69,14 +66,13 @@ def test_reentry_has_two_entrance_points_and_two_graph_edges(tmp_path):
     writer.add(_crossings([1, 2, 3, 4], [-1, 1, -1, 1],
                           [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0]]))
     result = writer.publish()
-    assert result["rows"] == 1
+    assert result["rows"] == 2
     assert result["entrance_points"] == 2
-    row, = _row(tmp_path, result)
-    assert row["entrance_points"] == [[-1., 0., 0.], [0., -1., 0.]]
-    assert row["entrance_observations"] == [0, 2]
-    assert row["exit_points"] == [[1., 0., 0.], [0., 1., 0.]]
-    assert row["exit_observations"] == [1, 3]
-    assert row["edges"] == [[0, 0], [1, 1]]
+    rows = _row(tmp_path, result)
+    assert [row["entrance_point_local_m"] for row in rows] == [[-1., 0., 0.], [0., -1., 0.]]
+    assert [row["entrance_observation"] for row in rows] == [0, 2]
+    assert [row["exit_point_local_m"] for row in rows] == [[1., 0., 0.], [0., 1., 0.]]
+    assert [row["exit_observation"] for row in rows] == [1, 3]
 
 
 def test_fixture_hit_blocks_only_its_descendant_exit(tmp_path):
@@ -93,9 +89,8 @@ def test_fixture_hit_blocks_only_its_descendant_exit(tmp_path):
     assert result["rows"] == 1
     assert result["occluded_roots"] == 1
     row, = _row(tmp_path, result)
-    assert row["entrance_points"] == [[-1., 0., 0.]]
-    assert row["exit_points"] == [[0., 1., 0.]]
-    assert row["edges"] == [[0, 0]]
+    assert row["entrance_point_local_m"] == [-1., 0., 0.]
+    assert row["exit_point_local_m"] == [0., 1., 0.]
 
 
 def test_fixture_before_shell_counts_unobserved_root_without_inventing_points(tmp_path):
@@ -119,13 +114,9 @@ def test_absorbed_root_keeps_entrance_point_without_an_exit(tmp_path):
     _paths(writer, [1], [0])
     writer.add(_crossings([1], [-1], [[-1, 0, 0]]))
     result = writer.publish()
-    row, = _row(tmp_path, result)
     assert result["no_exit_roots"] == 1
-    assert row["entrance_points"] == [[-1., 0., 0.]]
-    assert row["entrance_observations"] == [0]
-    assert row["exit_points"] == []
-    assert row["exit_observations"] == []
-    assert row["edges"] == []
+    assert result["entrance_points"] == result["unpaired_entrance_points"] == 1
+    assert _row(tmp_path, result) == []
 
 
 def test_unpaired_exit_point_is_kept_without_inventing_an_edge(tmp_path):
@@ -133,10 +124,6 @@ def test_unpaired_exit_point_is_kept_without_inventing_an_edge(tmp_path):
     _paths(writer, [1], [0])
     writer.add(_crossings([1], [1], [[1, 0, 0]]))
     result = writer.publish()
-    row, = _row(tmp_path, result)
     assert result["unpaired_exit_points"] == 1
-    assert row["entrance_points"] == []
-    assert row["entrance_observations"] == []
-    assert row["exit_points"] == [[1., 0., 0.]]
-    assert row["exit_observations"] == [0]
-    assert row["edges"] == []
+    assert result["exit_points"] == 1
+    assert _row(tmp_path, result) == []

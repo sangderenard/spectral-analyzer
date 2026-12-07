@@ -1,8 +1,8 @@
-"""Compact native boundary graph: entrance points, exit points, and edges.
+"""Compact native boundary graph: one complete entrance-to-exit edge per row.
 
-Each completed source root contributes the observed points on a passive shell.
-Native child path ancestry, rather than spatial guesswork, associates exits
-with their entrance. Interior actions remain only in the raw T5 archive.
+Native child path ancestry, rather than spatial guesswork, associates measured
+exit points with entrance points. Unpaired observations and interior actions
+remain in the native archive; a graph row never has a missing endpoint.
 """
 from __future__ import annotations
 
@@ -86,20 +86,6 @@ class TransformRows:
     def _local_point(self, xyz):
         return (self.rotation.T @ (np.asarray(xyz, np.float64) - self.center)).tolist()
 
-    def _angles(self, point, direction):
-        local = self.rotation.T @ (np.asarray(point, np.float64) - self.center)
-        normal = local / self.radius
-        polar = float(np.arccos(np.clip(normal[2], -1, 1)))
-        azimuth = float(np.arctan2(normal[1], normal[0]))
-        local_dir = self.rotation.T @ np.asarray(direction, np.float64)
-        inclination = float(np.arccos(np.clip(-np.dot(local_dir, normal), -1, 1)))
-        tangent = local_dir - np.dot(local_dir, normal) * normal
-        east = np.array([-np.sin(azimuth), np.cos(azimuth), 0.])
-        north = np.cross(normal, east)
-        incidence_azimuth = float(np.arctan2(np.dot(tangent, north),
-                                            np.dot(tangent, east)))
-        return [polar, azimuth], [inclination, incidence_azimuth]
-
     def publish(self):
         self.db.execute("CREATE INDEX crossing_tag_path ON crossing(tag,path_id)")
         self.db.execute("CREATE INDEX path_tag ON path(tag)")
@@ -108,7 +94,7 @@ class TransformRows:
         counts = {"rows": 0, "entrance_points": 0, "exit_points": 0, "edges": 0,
                   "ambiguous_roots": 0, "no_exit_roots": 0, "unknown_root_tags": 0,
                   "occluded_roots": 0, "preentry_occluded_roots": 0,
-                  "unpaired_exit_points": 0}
+                  "unpaired_entrance_points": 0, "unpaired_exit_points": 0}
         counts["preentry_occluded_roots"] = self.db.execute(
             "SELECT COUNT(*) FROM preentry_occluded WHERE NOT EXISTS "
             "(SELECT 1 FROM crossing WHERE crossing.tag=preentry_occluded.tag)"
@@ -139,8 +125,6 @@ class TransformRows:
                     continue
                 entrances = []
                 entrance_observations = []
-                entrance_angles = []
-                incidence_angles = []
                 exits = []
                 exit_observations = []
                 edges = []
@@ -167,9 +151,6 @@ class TransformRows:
                             active = len(entrances)
                             entrances.append(self._local_point(point))
                             entrance_observations.append(int(observation))
-                            angles, incidence = self._angles(point, (dx, dy, dz))
-                            entrance_angles.append(angles)
-                            incidence_angles.append(incidence)
                             blocked = False
                         elif active is not None:
                             if not blocked:
@@ -195,32 +176,26 @@ class TransformRows:
                     continue
                 if not exits:
                     counts["no_exit_roots"] += 1
-                if not entrances and not exits:
-                    continue
-                row = {
-                    "entrance_points": entrances,
-                    "entrance_observations": entrance_observations,
-                    "exit_points": exits,
-                    "exit_observations": exit_observations,
-                    "edges": edges,
-                    "entrance_angles_rad": entrance_angles,
-                    "incidence_angles_rad": incidence_angles,
-                    "wavelength_nm": 299792458. / frequency * 1e9,
-                    "source_root": tag,
-                }
-                encoded = (json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n").encode()
-                stream.write(encoded)
-                digest.update(encoded)
-                counts["rows"] += 1
-                counts["entrance_points"] += len(row["entrance_points"])
+                counts["entrance_points"] += len(entrances)
                 counts["exit_points"] += len(exits)
                 counts["edges"] += len(edges)
+                counts["unpaired_entrance_points"] += len(entrances) - len({i for i, _ in edges})
+                for ingress, egress in edges:
+                    row = {"entrance_point_local_m": entrances[ingress],
+                           "exit_point_local_m": exits[egress],
+                           "entrance_observation": entrance_observations[ingress],
+                           "exit_observation": exit_observations[egress],
+                           "source_root": tag}
+                    encoded = (json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n").encode()
+                    stream.write(encoded)
+                    digest.update(encoded)
+                    counts["rows"] += 1
                 if blocked_paths:
                     counts["occluded_roots"] += 1
         self.db.close()
         self.db = None
         (self.folder / ".crossings.sqlite").unlink()
-        return {"schema": "studio-boundary-points-graph-v2",
+        return {"schema": "studio-boundary-point-edges-v3",
                 "file": path.name, "sha256": digest.hexdigest(),
                 "bytes": path.stat().st_size, **counts}
 

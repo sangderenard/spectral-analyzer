@@ -66,18 +66,12 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     transform = manifest['transform']
     rows = [json.loads(line) for line in (folder / transform['file']).read_text().splitlines()]
     assert len(rows) == transform['rows'] > 0
-    assert any(row['edges'] for row in rows)
-    assert all(row['entrance_points'] or row['exit_points'] for row in rows)
-    assert all(all(0 <= entrance < len(row['entrance_points'])
-                   and 0 <= exit_ < len(row['exit_points'])
-                   for entrance, exit_ in row['edges']) for row in rows)
-    assert all(all(len(point) == 3 for point in row['entrance_points'] + row['exit_points'])
-               for row in rows)
-    assert sum(len(row['exit_points']) for row in rows) == transform['exit_points']
+    assert transform['schema'] == 'studio-boundary-point-edges-v3'
+    assert all(len(row['entrance_point_local_m']) == len(row['exit_point_local_m']) == 3
+               and row['entrance_observation'] != row['exit_observation'] for row in rows)
+    assert len(rows) == transform['edges']
     measured = list(native_boundary_graph_rows(folder))
-    assert len(measured) == len(rows)
-    assert sum(len(row['entrance']['point_local_m']) for row in measured) == transform['entrance_points']
-    assert sum(len(row['exit']['point_local_m']) for row in measured) == transform['exit_points']
+    assert len(measured) <= len(rows)
     assert sum(len(row['edges']) for row in measured) == transform['edges']
     assert all(np.isfinite(row['entrance']['amplitude']).all() and
                np.isfinite(row['exit']['amplitude']).all() for row in measured)

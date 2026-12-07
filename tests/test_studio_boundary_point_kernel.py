@@ -16,7 +16,7 @@ native = pytest.importorskip("_spectral_kernels")
 C = 299792458.
 
 
-def _scan(tmp_path, x, tilt, name):
+def _scan(tmp_path, x, tilt, name, *, y=(0.,), tilt_y=(0.,)):
     frequency = C / 550e-9
     zeros = np.zeros((1, 1))
     ids, materials, count = per_tri_spectral_to_mat_buf(
@@ -26,10 +26,10 @@ def _scan(tmp_path, x, tilt, name):
     tracer = native.RayTracer(
         1, np.zeros((1, 9)), np.array([[0., 0., 1.]]),
         ids, materials, count, np.array([frequency]), C, np.zeros(1))
-    x, tilt = np.meshgrid(x, tilt)
+    x, y, tilt, tilt_y = np.meshgrid(x, y, tilt, tilt_y, indexing="ij")
     n = x.size
-    origin = np.column_stack((x.ravel(), np.zeros(n), np.full(n, -.03)))
-    direction = np.column_stack((tilt.ravel(), np.zeros(n), np.ones(n)))
+    origin = np.column_stack((x.ravel(), y.ravel(), np.full(n, -.03)))
+    direction = np.column_stack((tilt.ravel(), tilt_y.ravel(), np.ones(n)))
     direction /= np.linalg.norm(direction, axis=1)[:, None]
     roots = np.zeros((n, 12), np.float32)
     roots[:, :3] = origin
@@ -133,5 +133,63 @@ def test_kernel_exit_candidates_cover_held_out_native_transmissions(tmp_path):
     assert np.any(np.all(np.isclose(
         viewed["exit_point_local_m"], edge["entrance_point_local_m"]), axis=1))
     assert "transfer_re_im" not in viewed
+    rank_deficient = BoundaryPointKernel(model.lookup, point_width_m=.006,
+        direction_width_rad=.1, relative_frequency_width=.02,
+        neighbors=64, support_radius=4.)
+    center = next(i for i in range(len(model.lookup.frequency_hz))
+                  if model.lookup.exit_bounce[i] == 2
+                  and np.linalg.norm(model.lookup.entrance_point_local_m[i, :2]) < 1e-8
+                  and np.linalg.norm(model.lookup.entrance_direction_local[i, :2]) < 1e-8)
+    with pytest.raises(ValueError, match="four local phase-space axes"):
+        rank_deficient.local_differential(center, neighbors=64)
     with pytest.raises(ValueError, match="no longer matches"):
         load_boundary_point_record({**record, "measured_edges": 0}, [train])
+
+
+def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_path):
+    train = _scan(tmp_path, [-.004, 0., .004], [-.12, 0., .12], "four-axis-train",
+                  y=[-.004, 0., .004], tilt_y=[-.12, 0., .12])
+    held = _scan(tmp_path, [-.002, .002], [-.06, .06], "four-axis-held",
+                 y=[-.002, .002], tilt_y=[-.06, .06])
+    lookup = BoundaryPointLookup.from_runs([train])
+    kernel = BoundaryPointKernel(lookup, point_width_m=.004,
+                                 direction_width_rad=.12, relative_frequency_width=.02,
+                                 neighbors=64, support_radius=2.)
+    anchor = next(i for i in range(len(lookup.frequency_hz))
+                  if lookup.exit_bounce[i] == 2
+                  and np.linalg.norm(lookup.entrance_point_local_m[i, :2]) < 1e-8
+                  and np.linalg.norm(lookup.entrance_direction_local[i, :2]) < 1e-8)
+    differential = kernel.local_differential(anchor, neighbors=64)
+    assert differential.measured_neighbors >= 25
+    assert abs(differential.etendue_ratio - 1.) < .1
+    point_errors = []
+    direction_errors = []
+    for edge in native_boundary_point_edges(held):
+        if edge["exit_bounce"] != 2:
+            continue
+        point, direction = differential.evaluate(edge["entrance_point_local_m"],
+                                                 edge["entrance_direction_local"],
+                                                 edge["frequency_hz"])
+        point_errors.append(np.linalg.norm(point - edge["exit_point_local_m"]))
+        direction_errors.append(np.linalg.norm(direction - edge["exit_direction_local"]))
+    assert len(point_errors) >= 12
+    assert np.sqrt(np.mean(np.square(point_errors))) < .0002
+    assert np.sqrt(np.mean(np.square(direction_errors))) < .02
+    view = BoundaryPointKernel(lookup, point_width_m=.004,
+                                direction_width_rad=.12, relative_frequency_width=.02,
+                                neighbors=64, support_radius=3., side="exit")
+    reverse = view.local_differential(anchor, neighbors=64)
+    assert abs(reverse.etendue_ratio - 1.) < .1
+    reverse_errors = []
+    for edge in native_boundary_point_edges(held):
+        if edge["exit_bounce"] != 2:
+            continue
+        point, _ = reverse.evaluate(edge["exit_point_local_m"],
+                                    -edge["exit_direction_local"], edge["frequency_hz"])
+        reverse_errors.append(np.linalg.norm(point - edge["entrance_point_local_m"]))
+    assert len(reverse_errors) >= 12
+    assert np.sqrt(np.mean(np.square(reverse_errors))) < .0003
+    with pytest.raises(ValueError, match="wavelength"):
+        differential.evaluate(lookup.entrance_point_local_m[anchor],
+                              lookup.entrance_direction_local[anchor],
+                              lookup.frequency_hz[anchor] * 1.01)

@@ -33,6 +33,60 @@ def _keys(point, direction, frequency):
     return np.ascontiguousarray(state).view("V56").reshape(-1)
 
 
+def _tangent_basis(unit_vector):
+    axis = np.eye(3)[np.argmin(np.abs(unit_vector))]
+    first = np.cross(unit_vector, axis)
+    first /= np.linalg.norm(first)
+    return np.stack((first, np.cross(unit_vector, first)))
+
+
+@dataclass(frozen=True)
+class BoundaryPointDifferential:
+    """One measured branch's local 4D exterior-to-exterior phase-space map."""
+
+    entrance_point_local_m: np.ndarray
+    entrance_direction_local: np.ndarray
+    exit_point_local_m: np.ndarray
+    exit_direction_local: np.ndarray
+    entrance_point_basis: np.ndarray
+    entrance_direction_basis: np.ndarray
+    exit_point_basis: np.ndarray
+    exit_direction_basis: np.ndarray
+    jacobian: np.ndarray
+    phase_space_jacobian: float
+    etendue_ratio: float
+    fit_rms: float
+    measured_neighbors: int
+    boundary_radius_m: float
+    frequency_hz: float
+    point_width_m: float
+    direction_chord_width: float
+    support_radius: float
+
+    def evaluate(self, point_local_m, direction_local, frequency_hz):
+        """Project the local differential onto the measured exterior shell."""
+        point = np.asarray(point_local_m, np.float64)
+        direction = np.asarray(direction_local, np.float64)
+        if (point.shape != (3,) or direction.shape != (3,) or
+                not np.isfinite([*point, *direction, frequency_hz]).all() or
+                not np.isclose(np.linalg.norm(point), self.boundary_radius_m, atol=1e-8, rtol=0.) or
+                not np.isclose(np.linalg.norm(direction), 1., atol=1e-8) or
+                not np.isclose(frequency_hz, self.frequency_hz, rtol=1e-12, atol=0.)):
+            raise ValueError("local point map needs a measured shell state and wavelength")
+        distance = np.linalg.norm(np.r_[(point - self.entrance_point_local_m) / self.point_width_m,
+                                         (direction - self.entrance_direction_local) / self.direction_chord_width])
+        if distance > self.support_radius:
+            raise ValueError("local point map query exceeds measured support")
+        chart = np.r_[self.entrance_point_basis @ (point - self.entrance_point_local_m),
+                      self.entrance_direction_basis @ (direction - self.entrance_direction_local)]
+        mapped = chart @ self.jacobian
+        exit_point = self.exit_point_local_m + mapped[:2] @ self.exit_point_basis
+        exit_point *= self.boundary_radius_m / np.linalg.norm(exit_point)
+        exit_direction = self.exit_direction_local + mapped[2:] @ self.exit_direction_basis
+        exit_direction /= np.linalg.norm(exit_direction)
+        return exit_point, exit_direction
+
+
 @dataclass(frozen=True)
 class BoundaryPointLookup:
     """CSR index over complete point edges from one saved object."""
@@ -276,6 +330,97 @@ class BoundaryPointKernel:
                 "exit_observation": lookup.exit_observation[edge],
                 "entrance_bounce": lookup.entrance_bounce[edge],
                 "exit_bounce": lookup.exit_bounce[edge]}
+
+    def local_differential(self, anchor_edge: int, *, neighbors: int = 64,
+                           max_condition: float = 500.,
+                           max_etendue_error: float = .25):
+        """Fit one measured branch; refuse sparse, ambiguous or nonphysical support.
+
+        The four coordinates are two tangent shell-point coordinates and two
+        tangent direction coordinates. Optical path length distinguishes
+        geometrically coincident exits without exposing internal path actions.
+        Frequency is fixed at the anchor lane for this differential.
+        """
+        lookup = self.lookup
+        if type(anchor_edge) is not int or not 0 <= anchor_edge < len(lookup.frequency_hz):
+            raise ValueError("invalid measured boundary edge")
+        if type(neighbors) is not int or neighbors < 12 or not np.isfinite(max_condition):
+            raise ValueError("local differential needs at least twelve neighbors")
+        if self.side == "entrance":
+            input_point, input_direction = lookup.entrance_point_local_m, lookup.entrance_direction_local
+            output_point, output_direction = lookup.exit_point_local_m, lookup.exit_direction_local
+        else:
+            input_point, input_direction = lookup.exit_point_local_m, -lookup.exit_direction_local
+            output_point, output_direction = lookup.entrance_point_local_m, -lookup.entrance_direction_local
+        radius = lookup.boundary_radius_m
+        anchor_in_p, anchor_in_d = input_point[anchor_edge], input_direction[anchor_edge]
+        anchor_out_p, anchor_out_d = output_point[anchor_edge], output_direction[anchor_edge]
+        input_point_basis = _tangent_basis(anchor_in_p / radius)
+        input_direction_basis = _tangent_basis(anchor_in_d)
+        output_point_basis = _tangent_basis(anchor_out_p / radius)
+        output_direction_basis = _tangent_basis(anchor_out_d)
+        feature = self._features(anchor_in_p[None, :], anchor_in_d[None, :],
+                                 lookup.frequency_hz[anchor_edge:anchor_edge + 1])[0]
+        distances, groups = self.tree.query(
+            feature, k=min(neighbors, len(self.keys)),
+            distance_upper_bound=self.support_radius)
+        distances = np.atleast_1d(distances)
+        groups = np.atleast_1d(groups)
+        path = lookup.exit_path_len_m - lookup.entrance_path_len_m
+        chosen = []
+        for distance, group in zip(distances, groups):
+            if group >= len(self.keys) or not np.isfinite(distance):
+                continue
+            edges = self.edge_order[self.group_offsets[group]:self.group_offsets[group + 1]]
+            edges = edges[np.isclose(lookup.frequency_hz[edges],
+                                    lookup.frequency_hz[anchor_edge], rtol=1e-12, atol=0.)]
+            if not len(edges):
+                continue
+            output_distance = np.sqrt(
+                np.sum(((output_point[edges] - anchor_out_p) / radius) ** 2, axis=1)
+                + np.sum((output_direction[edges] - anchor_out_d) ** 2, axis=1)
+                + ((path[edges] - path[anchor_edge]) / radius) ** 2)
+            ordered = np.sort(output_distance)
+            if (len(ordered) > 1 and ordered[1] > 1e-6
+                    and ordered[1] <= 1.25 * max(ordered[0], 1e-6)):
+                raise ValueError("neighboring measured exit branches are ambiguous")
+            candidate = int(edges[np.argmin(output_distance)])
+            if anchor_edge in edges:
+                candidate = anchor_edge
+            chosen.append((candidate, float(distance)))
+        if len(chosen) < 12:
+            raise ValueError("measured branch has insufficient local point support")
+        edges = np.asarray([edge for edge, _ in chosen], np.int64)
+        weights = np.exp(-.5 * np.square([distance for _, distance in chosen]))
+        x = np.column_stack(((input_point[edges] - anchor_in_p) @ input_point_basis.T,
+                             (input_direction[edges] - anchor_in_d) @ input_direction_basis.T))
+        y = np.column_stack(((output_point[edges] - anchor_out_p) @ output_point_basis.T,
+                             (output_direction[edges] - anchor_out_d) @ output_direction_basis.T))
+        scales = np.array([self.point_width_m, self.point_width_m,
+                           self.direction_chord_width, self.direction_chord_width])
+        weighted_x = x / scales * np.sqrt(weights)[:, None]
+        weighted_y = y * np.sqrt(weights)[:, None]
+        singular = np.linalg.svd(weighted_x, compute_uv=False)
+        if singular[-1] <= 0 or singular[0] / singular[-1] > max_condition:
+            raise ValueError("measured branch does not span four local phase-space axes")
+        coefficient = np.linalg.lstsq(weighted_x, weighted_y, rcond=None)[0]
+        jacobian = coefficient / scales[:, None]
+        determinant = float(np.linalg.det(jacobian))
+        cosine_in = abs(float(np.dot(anchor_in_d, anchor_in_p / radius)))
+        cosine_out = abs(float(np.dot(anchor_out_d, anchor_out_p / radius)))
+        if cosine_in < .05 or cosine_out < .05 or not np.isfinite(determinant):
+            raise ValueError("measured branch approaches a grazing shell crossing")
+        etendue_ratio = abs(determinant) * cosine_out / cosine_in
+        if abs(etendue_ratio - 1.) > max_etendue_error:
+            raise ValueError("measured branch fails exterior etendue preservation")
+        residual = (x @ jacobian - y) / np.array([radius, radius, 1., 1.])
+        fit_rms = float(np.sqrt(np.average(np.sum(residual ** 2, axis=1), weights=weights)))
+        return BoundaryPointDifferential(
+            anchor_in_p.copy(), anchor_in_d.copy(), anchor_out_p.copy(), anchor_out_d.copy(),
+            input_point_basis, input_direction_basis, output_point_basis, output_direction_basis,
+            jacobian, determinant, etendue_ratio, fit_rms, len(chosen), radius,
+            float(lookup.frequency_hz[anchor_edge]), self.point_width_m,
+            self.direction_chord_width, self.support_radius)
 
 
 def _record_for_lookup(lookup, folders, kernel, direction_width_rad,

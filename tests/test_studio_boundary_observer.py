@@ -48,6 +48,14 @@ def test_unbounded_native_miss_exits_and_tangent_is_not_counted():
     assert len(observer.crossings(tangent)["record_index"]) == 0
 
 
+def test_wave_field_line_is_not_treated_as_a_ray_through_the_shell():
+    observer = PassiveSphereObserver({"kind": "passive-sphere-observer-v1",
+                                      "center_m": [0, 0, 0], "radius_m": 1.})
+    with pytest.raises(ValueError, match="T4 field crosses"):
+        observer.crossings(_records([-2, 0, 0], [2, 0, 0], kind=3))
+    assert len(observer.crossings(_records([-.5, 0, 0], [.5, 0, 0], kind=3))["record_index"]) == 0
+
+
 def test_object_boundary_encloses_rotated_saved_mesh():
     mesh = np.array([[[1, 0, 0], [0, 2, 0], [0, 0, 1]]], np.float32)
     rotation = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]

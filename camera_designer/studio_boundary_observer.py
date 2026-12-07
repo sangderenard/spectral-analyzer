@@ -71,9 +71,16 @@ class PassiveSphereObserver:
         half_b = np.sum(relative * unit, axis=1)
         c = np.sum(relative * relative, axis=1) - self.radius ** 2
         disc = half_b ** 2 - c
-        # TERMINAL is a T3 outcome of an already reported segment, not a
-        # second flight across the shell.
-        eligible = (finite | unbounded) & (kind != 1) & np.isfinite(disc) & (disc > 0)
+        # TERMINAL duplicates an already reported segment. FIELD joins a
+        # wave entry to an exit but is not a geometrical ray through the
+        # T4 interior. A field crossing the shell means the enclosing
+        # boundary is too small to observe its transport honestly.
+        field_line = finite & (kind == 3) & np.isfinite(disc) & (disc > 0)
+        field_roots = -half_b - np.sqrt(np.maximum(disc, 0)), -half_b + np.sqrt(np.maximum(disc, 0))
+        if any(np.any(field_line & (root > 1e-7) & (root <= segment_len + 1e-7))
+               for root in field_roots):
+            raise ValueError("T4 field crosses the passive shell; enlarge the object boundary")
+        eligible = (finite | unbounded) & (kind != 1) & (kind != 3) & np.isfinite(disc) & (disc > 0)
         threshold = max(1e-7, self.radius * 1e-6)
         indices = []
         distances = []

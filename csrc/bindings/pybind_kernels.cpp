@@ -2041,7 +2041,9 @@ struct PyRayTracer
         bool                 use_gpu_compute = false,
         bool                 gpu_all_stages  = false,
         std::string          shader_dir      = "",
-        py::object           launch_times    = py::none())
+        py::object           launch_times    = py::none(),
+        py::object           resolved_frequencies_hz = py::none(),
+        py::object           resolved_pdfs_hz = py::none())
     {
         auto io = origins   .request();
         auto id = directions.request();
@@ -2086,6 +2088,18 @@ struct PyRayTracer
             if (ltime_arr.request().size != n_rays)
                 throw std::invalid_argument("launch_times length must match origins");
         }
+        const bool resolved = !resolved_frequencies_hz.is_none();
+        if (resolved != !resolved_pdfs_hz.is_none())
+            throw std::invalid_argument("resolved frequencies and PDFs must be supplied together");
+        py::array_t<double, py::array::c_style | py::array::forcecast> resolved_freq_arr;
+        py::array_t<double, py::array::c_style | py::array::forcecast> resolved_pdf_arr;
+        if (resolved) {
+            resolved_freq_arr = resolved_frequencies_hz.cast<decltype(resolved_freq_arr)>();
+            resolved_pdf_arr = resolved_pdfs_hz.cast<decltype(resolved_pdf_arr)>();
+            if (resolved_freq_arr.ndim() != 1 || resolved_pdf_arr.ndim() != 1
+                    || resolved_freq_arr.size() != n_rays || resolved_pdf_arr.size() != n_rays)
+                throw std::invalid_argument("resolved frequencies and PDFs must be one per ray");
+        }
 
         const double* op = static_cast<const double*>(io.ptr);
         const double* dp = static_cast<const double*>(id.ptr);
@@ -2101,6 +2115,8 @@ struct PyRayTracer
             ? static_cast<const uint8_t*>(cflag_arr.request().ptr) : nullptr;
         const double*   ltp = has_ltime
             ? static_cast<const double*>(ltime_arr.request().ptr) : nullptr;
+        const double* resolved_frequency = resolved ? resolved_freq_arr.data() : nullptr;
+        const double* resolved_pdf = resolved ? resolved_pdf_arr.data() : nullptr;
 
         std::vector<RayIntent> intents(n_rays);
         for (int i = 0; i < n_rays; ++i) {
@@ -2113,6 +2129,29 @@ struct PyRayTracer
                     ri.amp[b] = ap[i*amp_bands + b];
             } else {
                 ri.amp.setOnes();
+            }
+            if (resolved) {
+                if (!std::isfinite(resolved_frequency[i]) || resolved_frequency[i] <= 0.0
+                        || !std::isfinite(resolved_pdf[i]) || resolved_pdf[i] <= 0.0)
+                    throw std::invalid_argument("resolved ray frequency and PDF must be finite and positive");
+                if (amp_bands != _n_bands)
+                    throw std::invalid_argument("resolved ray amplitudes must match the tracer bands");
+                int active_lane = -1;
+                for (int b = 0; b < amp_bands; ++b) {
+                    if (std::norm(ri.amp[b]) == 0.0) continue;
+                    if (active_lane >= 0)
+                        throw std::invalid_argument("resolved ray must have exactly one active spectral lane");
+                    active_lane = b;
+                }
+                if (active_lane < 0)
+                    throw std::invalid_argument("resolved ray must have one active spectral lane");
+                const float pdf = static_cast<float>(resolved_pdf[i]);
+                if (!std::isfinite(pdf) || pdf <= 0.0f)
+                    throw std::invalid_argument("resolved ray PDF is outside native float range");
+                ri.spectral_frequency_hz = resolved_frequency[i];
+                ri.spectral_pdf = pdf;
+                ri.spectral_lane_id = static_cast<uint8_t>(active_lane);
+                ri.spectral_resolved = 1u;
             }
             ri.src_id        = sp ? sp[i] : i;
             ri.tag           = tp ? tp[i] : static_cast<uint64_t>(i);
@@ -7505,11 +7544,16 @@ Returns dict with:
              py::arg("gpu_all_stages")  = false,
              py::arg("shader_dir")      = "",
              py::arg("launch_times")    = py::none(),
+             py::arg("resolved_frequencies_hz") = py::none(),
+             py::arg("resolved_pdfs_hz") = py::none(),
 R"doc(Non-blocking submit: push ray intents into the persistent pipeline.
 Returns immediately; the pipeline processes them concurrently.
 launch_times: optional per-ray launch time in seconds (float64, shape (N,)).
 Defaults to 0.0 for every ray. Propagated unchanged through every child
 bounce; local_time at any later crossing = launch_time + path_len/speed_m_s.
+resolved_frequencies_hz and resolved_pdfs_hz are paired per-ray arrays for
+an already sampled continuous-wavelength root. The single nonzero amplitude
+band identifies its transport lane; every child keeps its exact frequency/PDF.
 Call drain_records() to collect output records.)doc")
         .def("submit_emissive_triangles", &PyRayTracer::submit_emissive_triangles,
              py::arg("tri_ids"),

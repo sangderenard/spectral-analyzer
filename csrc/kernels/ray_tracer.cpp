@@ -2362,9 +2362,10 @@ RayTracerState* ray_tracer_create(
 static inline double mat_field_at_frequency(
     const RayTracerState& st, int mat_idx, int lane, double frequency_hz, int field)
 {
-    if (!st.spectral_lut_cache.enabled || !(frequency_hz > 0.0))
+    if (!(frequency_hz > 0.0))
         return static_cast<double>(mat_band_record(st, mat_idx, lane)[field]);
-    /* MatBuf's 32 rows are the cached material LUT in continuous mode. */
+    /* Resolve a sampled root at its own frequency even when no global spectral
+     * LUT is installed. Fixed-band roots evaluate at their band centres. */
     int last = 0;
     while (last + 1 < MAX_SPECTRAL_BANDS
            && mat_band_record(st, mat_idx, last + 1)[0] > 0.0f)

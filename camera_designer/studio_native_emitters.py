@@ -189,7 +189,7 @@ def emitter_spectrum(material_id):
 CONTINUOUS_ROOT_STEP_NM = 0.05
 
 
-def continuous_root_frequencies(rows, scene, wavelengths_um, *, seed):
+def continuous_root_frequencies(rows, scene, wavelengths_um, *, seed, return_pdf=False):
     """Give each root its own wavelength, drawn from its source's spectrum inside
     the transport bin its band integrates (studio_named_emitters
     .transport_band_edges).  The root's beta is that bin's power, so band
@@ -197,10 +197,13 @@ def continuous_root_frequencies(rows, scene, wavelengths_um, *, seed):
     (dispersion, spectral surfaces) now see the photon's true wavelength.
     Strata of the bin's CDF are shuffled over the roots so the wavelength is
     independent of the (low-discrepancy) position/direction index.  Roots
-    whose source has no sampled spectrum keep their band-centre line."""
+    whose source has no sampled spectrum keep their band-centre line.
+    With return_pdf, also return the per-root density per Hz. Zero marks a
+    fixed line, whose frequency must stay in the native transport lane."""
     from .studio_named_emitters import transport_band_edges
     rows=np.array(rows,np.float32,copy=True)
-    if not len(rows):return rows
+    pdf=np.zeros(len(rows),np.float64)
+    if not len(rows):return (rows,pdf) if return_pdf else rows
     c=299792458.;grid=c/(np.asarray(wavelengths_um,np.float64)*1e-6)
     order,edges=transport_band_edges(wavelengths_um)
     band=np.argmin(np.abs(np.log(rows[:,8,None].astype(np.float64)/grid)),axis=1)
@@ -218,8 +221,14 @@ def continuous_root_frequencies(rows, scene, wavelengths_um, *, seed):
             cdf=np.r_[0.,np.cumsum(.5*(density[1:]+density[:-1])*np.diff(fine))]
             if not cdf[-1]>0:continue
             u=(rng.permutation(len(pick))+rng.random(len(pick)))/len(pick)*cdf[-1]
-            rows[pick,8]=c/(np.interp(u,cdf,fine)*1e-9)
-    return rows
+            sampled_nm=np.interp(u,cdf,fine)
+            frequency=c/(sampled_nm*1e-9)
+            rows[pick,8]=frequency
+            # Change of variables: p(f) = p(lambda_nm) * |d lambda_nm / df|.
+            pdf[pick]=(np.interp(sampled_nm,fine,density)/cdf[-1])*(c*1e9/frequency**2)
+            if not np.isfinite(pdf[pick]).all() or np.any(pdf[pick]<=0):
+                raise ValueError('sampled source spectrum has no finite frequency PDF')
+    return (rows,pdf) if return_pdf else rows
 
 
 def reweight_native_sources(roots, shade, baseline_materials, current_materials):

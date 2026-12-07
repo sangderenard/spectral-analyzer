@@ -26,14 +26,14 @@ def test_resolved_frequency_changes_clear_sphere_refraction_within_one_lane():
         count, frequencies, C, np.zeros(3))
     try:
         tracer.set_studio_spheres(np.array([[0., 0., 0., radius, 0.]]))
-        amplitude = np.zeros((2, 3), np.complex128)
+        amplitude = np.zeros((3, 3), np.complex128)
         amplitude[:, 1] = 1.
         tracer.submit_rays(
-            np.tile([x, 0., -.03], (2, 1)),
-            np.tile([0., 0., 1.], (2, 1)),
+            np.tile([x, 0., -.03], (3, 1)),
+            np.tile([0., 0., 1.], (3, 1)),
             amplitude, max_bounces=2, max_children=2,
-            resolved_frequencies_hz=np.array([C / 500e-9, C / 600e-9]),
-            resolved_pdfs_hz=np.array([.3, .7]))
+            resolved_frequencies_hz=np.array([C / 500e-9, C / 600e-9, 0.]),
+            resolved_pdfs_hz=np.array([.3, .7, 0.]))
         second_hits = {}
         deadline = time.monotonic() + 5.
         while True:
@@ -48,9 +48,10 @@ def test_resolved_frequency_changes_clear_sphere_refraction_within_one_lane():
                 raise TimeoutError("resolved native sphere trace did not exhaust")
             if not len(records["kind"]):
                 time.sleep(.001)
-        assert set(second_hits) == {0, 1}
-        # The two roots share the same active 550 nm lane and launch geometry.
-        # Their distinct sampled wavelengths must refract to distinct points.
+        assert set(second_hits) == {0, 1, 2}
+        # All roots share the 550 nm lane and launch geometry. The two resolved
+        # wavelengths bracket the fixed-line root in refracted exit position.
+        assert second_hits[0][0] > second_hits[2][0] > second_hits[1][0]
         assert second_hits[0][0] - second_hits[1][0] > 5e-4
     finally:
         tracer.stop_pipeline()

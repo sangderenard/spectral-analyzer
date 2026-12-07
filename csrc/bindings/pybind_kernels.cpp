@@ -2130,7 +2130,7 @@ struct PyRayTracer
             } else {
                 ri.amp.setOnes();
             }
-            if (resolved) {
+            if (resolved && (resolved_frequency[i] != 0.0 || resolved_pdf[i] != 0.0)) {
                 if (!std::isfinite(resolved_frequency[i]) || resolved_frequency[i] <= 0.0
                         || !std::isfinite(resolved_pdf[i]) || resolved_pdf[i] <= 0.0)
                     throw std::invalid_argument("resolved ray frequency and PDF must be finite and positive");
@@ -7552,8 +7552,9 @@ launch_times: optional per-ray launch time in seconds (float64, shape (N,)).
 Defaults to 0.0 for every ray. Propagated unchanged through every child
 bounce; local_time at any later crossing = launch_time + path_len/speed_m_s.
 resolved_frequencies_hz and resolved_pdfs_hz are paired per-ray arrays for
-an already sampled continuous-wavelength root. The single nonzero amplitude
-band identifies its transport lane; every child keeps its exact frequency/PDF.
+an already sampled continuous-wavelength root. A paired (0,0) leaves a
+fixed-line root in its original transport lane. For resolved roots the single
+nonzero amplitude band identifies the lane; every child keeps frequency/PDF.
 Call drain_records() to collect output records.)doc")
         .def("submit_emissive_triangles", &PyRayTracer::submit_emissive_triangles,
              py::arg("tri_ids"),

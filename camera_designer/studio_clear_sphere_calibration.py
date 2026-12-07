@@ -15,7 +15,7 @@ import sys
 
 import numpy as np
 
-from .studio_transport_archive import native_boundary_graph_rows
+from .studio_transport_archive import native_boundary_point_edges
 
 
 C = 299792458.
@@ -263,8 +263,8 @@ def fit_clear_sphere_index(run_folders, *, sphere_radius_m=None, knot_wavelength
                             "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
                             "scene_digest": manifest["receipt"]["scene_digest"],
                             "gimbal_pose": manifest["receipt"]["gimbal_pose"]})
-        for row in native_boundary_graph_rows(folder):
-            receipt = row["receipt"]
+        for edge in native_boundary_point_edges(folder):
+            receipt = edge["receipt"]
             boundary = receipt["boundary"]
             current = receipt["object_digest"]
             outer = float(boundary["radius_m"])
@@ -282,31 +282,25 @@ def fit_clear_sphere_index(run_folders, *, sphere_radius_m=None, knot_wavelength
                 raise ValueError("clear sphere runs differ in held object or shell radius")
             if radius >= outer:
                 raise ValueError("clear sphere must lie inside its passive shell")
-            entrance = row["entrance"]
-            exit_ = row["exit"]
-            for i, j in row["edges"]:
-                if entrance["bounce"][i] != 0 or exit_["bounce"][j] != 2:
-                    continue
-                incoming_amp = entrance["amplitude"][i]
-                lane = int(np.argmax(np.abs(incoming_amp)))
-                frequency = float(entrance["frequency_hz"][i, lane])
-                if (frequency < knots[0] or frequency > knots[-1]
-                        or not np.isclose(frequency, exit_["frequency_hz"][j, lane], rtol=1e-10)
-                        or abs(incoming_amp[lane]) <= 0):
-                    continue
-                point = entrance["point_local_m"][i]
-                direction = entrance["direction_local"][i]
-                exit_point = exit_["point_local_m"][j]
-                other = exit_["direction_local"][j]
-                impact = np.linalg.norm(np.cross(point, direction)) / radius
-                if not .1 <= impact <= .9:
-                    continue
-                index = _index_from_boundary_points(point, direction,
-                                                    exit_point, other, radius)
-                if not np.isfinite(index) or not 1. < index < 3.:
-                    continue
-                measured.append((frequency, index, point, direction,
-                                 exit_point, other))
+            if edge["entrance_bounce"] != 0 or edge["exit_bounce"] != 2:
+                continue
+            frequency = edge["frequency_hz"]
+            if (frequency < knots[0] or frequency > knots[-1]
+                    or abs(edge["entrance_amplitude"]) <= 0):
+                continue
+            point = edge["entrance_point_local_m"]
+            direction = edge["entrance_direction_local"]
+            exit_point = edge["exit_point_local_m"]
+            other = edge["exit_direction_local"]
+            impact = np.linalg.norm(np.cross(point, direction)) / radius
+            if not .1 <= impact <= .9:
+                continue
+            index = _index_from_boundary_points(point, direction,
+                                                exit_point, other, radius)
+            if not np.isfinite(index) or not 1. < index < 3.:
+                continue
+            measured.append((frequency, index, point, direction,
+                             exit_point, other))
     if identity is None or len(measured) < max(20, len(knots) * 5):
         raise ValueError("clear sphere scan has too few linked primary transmissions")
     frequency = np.asarray([item[0] for item in measured])

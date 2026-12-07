@@ -11,7 +11,8 @@ from camera_designer.studio_clear_sphere_calibration import (ClearSphereIndexFit
                                                              fit_clear_sphere_index, main)
 from camera_designer.studio_photo_geometry import prepare_photo_geometry
 from camera_designer.studio_transport_archive import (archive_completed_native_run,
-                                                      native_boundary_graph_rows)
+                                                      native_boundary_graph_rows,
+                                                      native_boundary_point_edges)
 
 
 native = pytest.importorskip("_spectral_kernels")
@@ -92,6 +93,17 @@ def test_native_clear_sphere_graph_fits_index_from_exterior_points(tmp_path, mon
         assert fit.holdout_index_rms < 2e-4
         assert fit.holdout_exit_point_rms_m < 2e-5
         assert fit.holdout_exit_angle_rms_rad < 2e-3
+        point_edges = list(native_boundary_point_edges(folder))
+        assert len(point_edges) >= fit.measurements
+        assert all(edge["entrance_point_local_m"].shape == (3,)
+                   and edge["exit_point_local_m"].shape == (3,)
+                   and edge["frequency_hz"] > 0
+                   and np.isfinite(edge["entrance_amplitude"])
+                   and np.isfinite(edge["exit_amplitude"])
+                   for edge in point_edges)
+        assert any(first["entrance_observation"] == second["entrance_observation"]
+                   and first["exit_observation"] != second["exit_observation"]
+                   for first, second in zip(point_edges, point_edges[1:]))
         samples = []
         for graph in native_boundary_graph_rows(folder):
             for i, j in graph["edges"]:

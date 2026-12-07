@@ -305,3 +305,43 @@ def native_boundary_graph_rows(run_folder):
             yield {"entrance": point_states[0], "exit": point_states[1],
                    "edges": edges, "source_root": row["source_root"],
                    "receipt": manifest["receipt"]}
+
+
+def native_boundary_point_edges(run_folder):
+    """Yield complete measured entrance-point to exit-point edges.
+
+    A branched entrance produces several rows sharing its native observation
+    index. Each active spectral lane is its own row with both complex states;
+    empty endpoints never become transport records. Unpaired observations stay
+    in the graph and raw archive for coverage and provenance inspection.
+    """
+    for graph in native_boundary_graph_rows(run_folder):
+        entrance, exit_ = graph["entrance"], graph["exit"]
+        for ingress, egress in graph["edges"]:
+            ingress, egress = int(ingress), int(egress)
+            bands = int(entrance["n_bands"][ingress])
+            if bands != int(exit_["n_bands"][egress]):
+                raise ValueError("linked boundary points disagree on active spectral bands")
+            for lane in range(bands):
+                frequency = float(entrance["frequency_hz"][ingress, lane])
+                other = float(exit_["frequency_hz"][egress, lane])
+                if not np.isclose(frequency, other, rtol=1e-10, atol=0.):
+                    raise ValueError("linked boundary points disagree on wavelength")
+                yield {
+                    "entrance_point_local_m": entrance["point_local_m"][ingress].copy(),
+                    "exit_point_local_m": exit_["point_local_m"][egress].copy(),
+                    "entrance_direction_local": entrance["direction_local"][ingress].copy(),
+                    "exit_direction_local": exit_["direction_local"][egress].copy(),
+                    "entrance_amplitude": complex(entrance["amplitude"][ingress, lane]),
+                    "exit_amplitude": complex(exit_["amplitude"][egress, lane]),
+                    "entrance_path_len_m": float(entrance["path_len_m"][ingress]),
+                    "exit_path_len_m": float(exit_["path_len_m"][egress]),
+                    "frequency_hz": frequency,
+                    "frequency_pdf_hz": float(entrance["frequency_pdf_hz"][ingress]),
+                    "entrance_observation": int(entrance["observation_index"][ingress]),
+                    "exit_observation": int(exit_["observation_index"][egress]),
+                    "entrance_bounce": int(entrance["bounce"][ingress]),
+                    "exit_bounce": int(exit_["bounce"][egress]),
+                    "source_root": graph["source_root"],
+                    "receipt": graph["receipt"],
+                }

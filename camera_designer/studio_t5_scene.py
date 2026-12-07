@@ -231,7 +231,8 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                               bounds_m, placed_lenses=(), placed_prisms=(),
                               aperture_graph=None, participating_medium=None,
                               max_bounces=8, top_k_per_bounce=32,
-                              source_groups=None, seed=42, timeout_s=20.):
+                              source_groups=None, seed=42, timeout_s=20.,
+                              archive_output_root=None, archive_receipt=None):
     """Select visible paths from actual native Studio T5 emitter transport.
 
     The caller supplies roots from native_emissive_sources, filtered to its
@@ -278,6 +279,13 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     tracer = create_native_t5_tracer(
         scene, wavelengths, spheres, placed_lenses=placed_lenses,
         placed_prisms=placed_prisms, aperture_graph=aperture_graph)
+    if (archive_output_root is None) != (archive_receipt is None):
+        raise ValueError('native Studio archive needs output root and receipt together')
+    writer = None
+    if archive_output_root is not None:
+        from .studio_transport_archive import NativeRunArchive
+        writer = NativeRunArchive(archive_output_root, archive_receipt, active,
+                                  tracer.studio_transition_layout())
     heaps = {}
     records_seen = 0
     sequence = 0
@@ -299,7 +307,9 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
         deadline = time.monotonic() + timeout_s
         while True:
             records = tracer.drain_records(65536)
+            transitions = tracer.drain_studio_transitions(65536) if writer else ()
             count = len(records['kind'])
+            if writer: writer.write(records, transitions)
             records_seen += count
             for i in range(count):
                 kind = int(records['kind'][i])
@@ -353,7 +363,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                     heapq.heappush(heap, item)
                 elif strength > heap[0][0]:
                     heapq.heapreplace(heap, item)
-            if not tracer.in_flight_count() and not count:
+            if not tracer.in_flight_count() and not count and not len(transitions):
                 break
             if time.monotonic() >= deadline:
                 raise TimeoutError('native Studio beam preview exceeded transport deadline')
@@ -361,11 +371,14 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                 time.sleep(.001)
         chosen = [item[2] for bucket in sorted(heaps)
                   for item in sorted(heaps[bucket], key=lambda item: (-item[0], item[1]))]
+        archive = writer.publish() if writer else None
         return {'segments': chosen, 'roots': len(active), 'records': records_seen,
                 'selection': 'native T5 amplitude top-k per laser per bounce' if source_groups is not None
-                             else 'native T5 amplitude top-k per bounce'}
+                             else 'native T5 amplitude top-k per bounce',
+                **({'archive_run': archive.name, 'archive_counts': writer.counts} if archive else {})}
     finally:
         tracer.stop_pipeline()
+        if writer: writer.abort()
 
 def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
                             placed_lenses=(), placed_prisms=(), aperture_graph=None,

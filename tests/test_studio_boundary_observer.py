@@ -49,6 +49,7 @@ def test_object_boundary_encloses_rotated_saved_mesh():
     rotation = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
     boundary = object_boundary(mesh, scale_m=.01, center_m=[1, 2, 3],
                                rotation=rotation)
-    assert boundary["radius_m"] == pytest.approx(.0202)
+    assert boundary["radius_m"] == pytest.approx(.0203)
+    assert boundary["padding_m"] > 2e-4
     assert boundary["center_m"] == [1., 2., 3.]
     assert boundary["object_rotation"] == rotation

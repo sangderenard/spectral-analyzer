@@ -25,7 +25,9 @@ def object_boundary(vertices, *, scale_m, center_m, rotation=None):
     extent = float(np.max(np.linalg.norm(mesh.reshape(-1, 3) @ frame.T * scale_m, axis=1)))
     if extent <= 0:
         raise ValueError("passive boundary needs a nonzero object extent")
-    padding = max(1e-4, extent * .01)
+    # T3 advances child origins by 0.2 mm when no Studio regions are authored.
+    # Observe beyond that native skip so an outgoing child can cross the shell.
+    padding = max(3e-4, extent * .01)
     return {"kind": "passive-sphere-observer-v1",
             "center_m": center.tolist(), "radius_m": extent + padding,
             "padding_m": padding, "object_rotation": frame.tolist(),

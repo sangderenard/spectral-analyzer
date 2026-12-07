@@ -1320,6 +1320,13 @@ static inline bool apply_parametric_surface_point(
         return false;
 
     const Triangle& tri = st.tris[static_cast<size_t>(tri_id)];
+    for (const auto& sphere : st.studio_spheres) {
+        if (sphere.owner_triangle == tri_id) {
+            const V3d radial = hit_pos - sphere.center;
+            out_normal = radial.normalized();
+            return false;
+        }
+    }
     out_normal = tri.normal;
 
     if (tri_id >= static_cast<int>(st.tri_param_group_of_tri.size()))

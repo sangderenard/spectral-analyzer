@@ -10,7 +10,7 @@ from ray_tracer_bridge import per_tri_spectral_to_mat_buf
 native = pytest.importorskip("_spectral_kernels")
 
 
-def _clear_sphere_history(min_amplitude):
+def _clear_sphere_history(min_amplitude, owner_normal=(0., 0., 1.)):
     frequency = np.array([299792458. / 550e-9], np.float64)
     zeros = np.zeros((1, 1), np.float64)
     ids, materials, count = per_tri_spectral_to_mat_buf(
@@ -20,7 +20,7 @@ def _clear_sphere_history(min_amplitude):
     )
     tracer = native.RayTracer(
         1, np.zeros((1, 9), np.float64),
-        np.array([[0., 0., 1.]], np.float64), ids, materials,
+        np.array([owner_normal], np.float64), ids, materials,
         count, frequency, 299792458., np.zeros(1, np.float64),
     )
     try:
@@ -67,3 +67,10 @@ def test_studio_glass_fresnel_children_obey_amplitude_floor():
     # keep bouncing down to zero after that hit.
     assert np.all(coarse_amplitudes > 0)
     assert np.all(fine_amplitudes > 0)
+
+
+def test_exact_sphere_transport_ignores_owner_mesh_normal():
+    reference, _ = _clear_sphere_history(1e-4, (0., 0., 1.))
+    for normal in ((1., 0., 0.), (0.577, 0.577, 0.577)):
+        observed, _ = _clear_sphere_history(1e-4, normal)
+        assert sorted(observed.tolist()) == sorted(reference.tolist())

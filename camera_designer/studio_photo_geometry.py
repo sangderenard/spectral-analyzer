@@ -48,6 +48,24 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     regions = None
     if policy == "exact":
         regions = validate_sphere_regions(config.get("analytic_spheres"), vertices, material_ids, pbr)
+    calibrated_sphere = None
+    calibrated_material_id = None
+    if config.get("calibrated_sphere_index") is not None:
+        from .studio_clear_sphere_calibration import ClearSphereIndexFit
+        fit = ClearSphereIndexFit.from_record(config["calibrated_sphere_index"])
+        if fit.object_digest != config.get("object_digest") or regions is None or len(regions["spheres"]) != 1:
+            raise ValueError("calibrated sphere needs its saved exact-sphere object")
+        sphere = regions["spheres"][0]
+        if (not np.allclose(sphere["center"], 0., rtol=0., atol=1e-8)
+                or not np.isclose(float(config.get("scale_m", .025)) * sphere["radius"],
+                                  fit.sphere_radius_m, rtol=0., atol=1e-8)):
+            raise ValueError("calibrated sphere differs from the measured object geometry")
+        calibrated_sphere = fit
+        calibrated_material_id = int(material_ids[sphere["start"]])
+        outside = np.ones(len(material_ids), dtype=bool)
+        outside[sphere["start"]:sphere["start"] + sphere["count"]] = False
+        if np.any(np.asarray(material_ids)[outside] == calibrated_material_id):
+            raise ValueError("calibrated sphere material is shared with other object geometry")
     camera = config.get("camera", {})
     camera_visible = config.get("camera_visible", True)
     if type(camera_visible) is not bool:
@@ -111,6 +129,8 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         region_media=config.get("region_media"),
         material_authoring=config.get("material_authoring"),
         canonical_volume_optics=config.get("canonical_volume_optics"),
+        calibrated_sphere_index=calibrated_sphere,
+        calibrated_material_id=calibrated_material_id,
         return_index_map=True,
         material_lineage_out=material_lineage_out,
         response_lineage_out=response_lineage,

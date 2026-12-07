@@ -1,12 +1,14 @@
 """A native clear sphere scan determines its spectral index and exit geometry."""
 import json
 import sys
+import time
 import numpy as np
 import pytest
 
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
 from camera_designer.studio_clear_sphere_calibration import (ClearSphereIndexFit,
                                                              fit_clear_sphere_index, main)
+from camera_designer.studio_photo_geometry import prepare_photo_geometry
 from camera_designer.studio_transport_archive import (archive_completed_native_run,
                                                       native_boundary_graph_rows)
 
@@ -136,3 +138,86 @@ def test_native_clear_sphere_graph_fits_index_from_exterior_points(tmp_path, mon
                                    knot_wavelengths_nm=[405., 450., 550., 650., 700.])
     finally:
         tracer.stop_pipeline()
+
+
+def test_saved_sphere_fit_changes_its_native_spectral_material_only():
+    points = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0],
+                       [0, 0, 1], [0, 0, -1]], np.float32)
+    faces = []
+    for x in (0, 1):
+        for y in (2, 3):
+            for z in (4, 5):
+                triangle = points[[x, y, z]].copy()
+                if np.dot(np.cross(triangle[1] - triangle[0],
+                                   triangle[2] - triangle[0]), triangle[0]) < 0:
+                    triangle = triangle[[0, 2, 1]]
+                faces.append(triangle)
+    vertices = np.asarray(faces)
+    ids = np.zeros(8, np.int32)
+    pbr = np.zeros((1, 16), np.float32)
+    pbr[0, :3] = 1.
+    pbr[0, 5:8] = [1., 1.5, 0.]
+    digest = "a" * 64
+    frequencies = np.sort(C / (np.array([450., 550., 650.]) * 1e-9))
+    fit = ClearSphereIndexFit(frequencies, np.array([1.48, 1.50, 1.52]),
+                              100, 20, 0., 0., 0., digest, .01, .011,
+                              ({"run": "native-scan", "manifest_sha256": "b" * 64,
+                                "gimbal_pose": {"yaw_deg": 0., "pitch_deg": 0.}},))
+    config = {"transport": "fixed:3", "object_digest": digest,
+              "object_center_m": [0., 0., .18], "scale_m": .01,
+              "sphere_coverage": "exact", "camera_visible": False,
+              "analytic_spheres": {"version": 1, "spheres": [{"start": 0,
+                 "count": 8, "center": [0, 0, 0], "radius": 1}]}}
+    baseline, *_ = prepare_photo_geometry(config, vertices, ids, pbr)
+    calibrated, spheres, _, _ = prepare_photo_geometry(
+        {**config, "calibrated_sphere_index": fit.to_record()}, vertices, ids, pbr)
+    assert len(spheres) == 1
+    for band, expected in enumerate([1.52, 1.50, 1.48]):
+        owner = int(calibrated[1][-1, 14].view(np.int32))
+        native_material = calibrated[2].reshape(-1, 32, 12)
+        assert native_material[owner, band, 7] == pytest.approx(expected, abs=.003)
+    original_owner = int(baseline[1][-1, 14].view(np.int32))
+    original_material = baseline[2].reshape(-1, 32, 12)
+    np.testing.assert_allclose(original_material[original_owner, :3, 7], 1.5,
+                               atol=.003)
+    def transmitted_exit(scene):
+        tracer = native.RayTracer(
+            len(scene[3]), np.ascontiguousarray(scene[3].reshape(-1, 9), np.float64),
+            np.ascontiguousarray(scene[0][:, 12:15], np.float64),
+            np.ascontiguousarray(scene[1][:, 14].view(np.int32)),
+            np.ascontiguousarray(scene[2]), len(scene[2]) // 32,
+            C / (np.array([.450, .550, .650]) * 1e-6), C, np.zeros(3))
+        try:
+            tracer.set_studio_spheres(np.ascontiguousarray(spheres[:, :5], np.float64))
+            amplitude = np.zeros((1, 3), np.complex128)
+            amplitude[0, 2] = 1.
+            tracer.submit_rays(np.array([[.004, 0., .15]]),
+                               np.array([[0., 0., 1.]]), amplitude,
+                               max_bounces=2, max_children=2, min_amplitude=1e-8)
+            hits = []
+            deadline = time.monotonic() + 5.
+            while True:
+                records = tracer.drain_records(256)
+                hits.extend(np.asarray(records['pos'][i], np.float64)
+                    for i in range(len(records['kind']))
+                    if records['kind'][i] == 0 and records['bounce'][i] == 1
+                    and records['pos'][i, 2] > .18)
+                if not tracer.in_flight_count() and not len(records['kind']):
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('native sphere material did not exhaust')
+                if not len(records['kind']):
+                    time.sleep(.001)
+            assert hits
+            return hits[0]
+        finally:
+            tracer.stop_pipeline()
+    authored_exit = transmitted_exit(baseline)
+    measured_exit = transmitted_exit(calibrated)
+    assert measured_exit[0] > authored_exit[0] + 1e-5
+    with pytest.raises(ValueError, match="measured object geometry"):
+        prepare_photo_geometry({**config, "scale_m": .02,
+            "calibrated_sphere_index": fit.to_record()}, vertices, ids, pbr)
+    with pytest.raises(ValueError, match="saved exact-sphere object"):
+        prepare_photo_geometry({**config, "object_digest": "c" * 64,
+            "calibrated_sphere_index": fit.to_record()}, vertices, ids, pbr)

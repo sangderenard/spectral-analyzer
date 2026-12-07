@@ -1851,6 +1851,8 @@ def append_saved_studio_mesh_to_gpu_scene(
     region_media: dict | None = None,
     material_authoring: dict | None = None,
     canonical_volume_optics: dict | None = None,
+    calibrated_sphere_index=None,
+    calibrated_material_id: int | None = None,
     return_index_map: bool = False,
     advanced_surface_mask=None,
     emitter_profiles=None,
@@ -1896,6 +1898,9 @@ def append_saved_studio_mesh_to_gpu_scene(
         raise ValueError("Studio scene scale and center must be finite and positive")
     if len(ids) and (ids.min() < 0 or ids.max() >= len(pbr)):
         raise ValueError("Studio material ID is outside the supplied PBR table")
+    if calibrated_sphere_index is not None and (type(calibrated_material_id) is not int
+            or calibrated_material_id not in ids):
+        raise ValueError("calibrated sphere needs its owned subject material")
     if not len(verts):
         return (scene, np.zeros(0, np.int64)) if return_index_map else scene
     pairs = (validate_boundary_ranges(boundary_media, len(verts), len(pbr))
@@ -1948,6 +1953,9 @@ def append_saved_studio_mesh_to_gpu_scene(
         canonical = compile_scene_authoring(material_authoring, len(pbr), ep_db, native_volume=canonical_volume_optics is not None)
         if canonical and (optical_media is not None or region_media is not None) and canonical_volume_optics is None:
             raise ValueError("canonical source and optical/region media need an explicit composition adapter")
+    if (calibrated_sphere_index is not None and
+            (calibrated_material_id in canonical or calibrated_material_id in named_emitters)):
+        raise ValueError("clear sphere calibration requires its authored PBR dielectric material")
     if canonical_volume_optics is not None:
         if pairs is None:
             raise ValueError("canonical volume optics require explicit boundary or region ownership")
@@ -1987,6 +1995,13 @@ def append_saved_studio_mesh_to_gpu_scene(
         key = ("saved_studio_medium_v1:" if pairs is not None else "saved_studio_pbr:") + hashlib.sha256(
             row.tobytes() + wavelengths.tobytes() +
             (repr(optics[int(old_id)]).encode() if optics is not None and int(old_id) in optics else b'')).hexdigest()
+        calibrated = calibrated_sphere_index if int(old_id) == calibrated_material_id else None
+        if calibrated is not None:
+            if row[4] != 0 or row[5] <= 0 or row[7] >= .999 or row[6] <= 1 or np.any(row[8:11] != 0):
+                raise ValueError("calibrated sphere material must be a nonemissive transmissive dielectric")
+            key += ":clear-sphere:" + hashlib.sha256(
+                calibrated.object_digest.encode("ascii") + calibrated.frequency_hz.tobytes()
+                + calibrated.n_real.tobytes()).hexdigest()
         artistic_reflector = int(old_id) in advanced_materials and row[4] == 1 and row[5] == 0 and row[7] == 1 and not np.any(row[8:11])
         if artistic_reflector: key += ":spectral-reflector-v1"
         if key not in db:
@@ -2032,12 +2047,22 @@ def append_saved_studio_mesh_to_gpu_scene(
             if row[5] > 0.0 and row[7] < 0.999:
                 # Match the existing optical-lens band's Fresnel contract at
                 # the preview wavelength, while retaining edited PBR IOR.
-                n = max(1.0, float(row[6]))
-                fresnel = float(_fresnel_reflectance(1.0, n))
                 def optical_band(wl):
+                    frequency = float(_C_LIGHT / (wl * 1e-6))
+                    n = max(1.0, float(row[6]))
+                    measured = (calibrated is not None and
+                                (frequency >= calibrated.frequency_hz[0] or
+                                 np.isclose(frequency, calibrated.frequency_hz[0], rtol=1e-12)) and
+                                (frequency <= calibrated.frequency_hz[-1] or
+                                 np.isclose(frequency, calibrated.frequency_hz[-1], rtol=1e-12)))
+                    if measured:
+                        n = float(calibrated.index_at(np.clip(
+                            frequency, calibrated.frequency_hz[0], calibrated.frequency_hz[-1])))
+                    fresnel = float(_fresnel_reflectance(1.0, n))
                     record=optics.get(int(old_id)) if optics is not None else None
                     outside=(record is not None and not record['wavelengths_nm'][0]<=wl*1000<=record['wavelengths_nm'][-1])
-                    if outside and optical_outside_policy=="game-transparent-outside-authored-v1":
+                    if (outside and optical_outside_policy=="game-transparent-outside-authored-v1"
+                            and not measured):
                         # No measured response means no game-material boundary
                         # at this frequency, including its Fresnel interface.
                         return {"center_hz":float(_C_LIGHT/(wl*1e-6)),
@@ -2053,7 +2078,16 @@ def append_saved_studio_mesh_to_gpu_scene(
                             "ior_imag":(optical_extinction(record,wl,outside_policy=optical_outside_policy)
                                          if record is not None else studio_medium_extinction(row,wl)
                                          if pairs is not None and int(old_id) in pairs else 0.)}
-                material["spectral_bands"]=[optical_band(wl) for wl in wavelengths]
+                band_wavelengths = list(wavelengths)
+                if calibrated is not None:
+                    band_wavelengths.extend((_C_LIGHT / frequency * 1e6)
+                                            for frequency in calibrated.frequency_hz
+                                            if not any(np.isclose(_C_LIGHT / frequency * 1e6, wl,
+                                                                  rtol=1e-10, atol=0.)
+                                                       for wl in wavelengths))
+                    if len(band_wavelengths) > 32:
+                        raise ValueError("calibrated sphere exceeds native spectral row capacity")
+                material["spectral_bands"]=[optical_band(wl) for wl in band_wavelengths]
             if artistic_reflector:
                 from .studio_spectral_reflector import authored_reflector_bands
                 material["spectral_bands"] = authored_reflector_bands(row,wavelengths)

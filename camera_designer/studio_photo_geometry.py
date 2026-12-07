@@ -38,10 +38,10 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
                    [.650, .550, .450, .850] if transport == "fixed:4" else [.450, .550, .650])
     if wavelengths_override is not None:
         selected = np.asarray(wavelengths_override, np.float64)
-        if (transport != 'fixed:3' or selected.shape != (3,) or
+        if (transport != 'fixed:3' or selected.shape != (8,) or
                 not np.isfinite(selected).all() or np.any(selected < .38) or
-                np.any(selected > .75) or len(set(selected.tolist())) != 3):
-            raise ValueError('native scan wavelength override needs three distinct visible lanes')
+                np.any(selected > .75) or len(set(selected.tolist())) != 8):
+            raise ValueError('native scan wavelength override needs eight distinct visible lanes')
         wavelengths = selected.tolist()
     policy = config.get("sphere_coverage", "mesh")
     budget = config.get("triangle_budget", 250000)

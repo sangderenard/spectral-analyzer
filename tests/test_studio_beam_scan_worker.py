@@ -45,26 +45,32 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     manifest = json.loads((folder / "manifest.json").read_text())
     assert manifest["receipt"]["source"]["root_count"] == result["roots"]
     assert "table-light:1" in manifest["receipt"]["source"]["groups"].values()
-    assert manifest["receipt"]["spectrum"]["wavelengths_um"] == [.405, .532, .6328]
+    scan_nm = [405., 450., 488., 532., 550., 594., 632.8, 650.]
+    assert manifest["receipt"]["spectrum"]["wavelengths_um"] == pytest.approx([nm / 1000 for nm in scan_nm])
     root_chunks = [chunk for chunk in manifest["chunks"] if chunk["file"].startswith("roots-")]
     roots = np.concatenate([np.load(folder / chunk["file"])["source_rec12"]
                             for chunk in root_chunks])
-    grid = 299792458. / (np.array([.405, .532, .6328]) * 1e-6)
+    grid = 299792458. / (np.array(scan_nm) * 1e-9)
     assert np.all(np.min(abs(roots[:, 8, None] - grid), axis=1) / roots[:, 8] < 2e-6)
 
     from camera_designer.studio_named_emitters import named_emitter
-    profile = named_emitter('laser_405nm_violet')[0]
     config['fixtures']['optics_receiver_candidates'] = [{'material': 0, 'receiver': 'laser:p1'}]
     config['fixtures']['table_light_material_ids'] = []
-    config['fixtures']['emitter_profiles'] = {'version': 1, 'records': [{
-        'material': 0, 'profile': profile['key'], 'revision': profile['revision'],
-        'gain': 1., 'filter': None}]}
-    config_path.write_text(json.dumps(config))
-    laser = render(payload, config_path, tmp_path / 'laser-archive')
-    folder = tmp_path / 'laser-archive' / ('a' * 64) / 'runs' / laser['archive_run']
-    manifest = json.loads((folder / 'manifest.json').read_text())
-    assert manifest['receipt']['source']['profiles']['p1'] == {
-        'profile': 'laser_405nm_violet', 'revision': profile['revision']}
-    roots = np.concatenate([np.load(folder / chunk['file'])['source_rec12']
-                            for chunk in manifest['chunks'] if chunk['file'].startswith('roots-')])
-    assert np.allclose(roots[:, 8], grid[0], rtol=2e-6)
+    for key, band in [('laser_405nm_violet', 0), ('laser_450nm_blue', 1),
+                      ('laser_488nm_cyan', 2), ('laser_532nm_green', 3),
+                      ('laser_594nm_amber', 5), ('laser_633nm_HeNe', 6),
+                      ('laser_650nm_red', 7)]:
+        profile = named_emitter(key)[0]
+        config['fixtures']['emitter_profiles'] = {'version': 1, 'records': [{
+            'material': 0, 'profile': profile['key'], 'revision': profile['revision'],
+            'gain': 1., 'filter': None}]}
+        config_path.write_text(json.dumps(config))
+        archive_root = tmp_path / f'laser-archive-{band}'
+        laser = render(payload, config_path, archive_root)
+        folder = archive_root / ('a' * 64) / 'runs' / laser['archive_run']
+        manifest = json.loads((folder / 'manifest.json').read_text())
+        assert manifest['receipt']['source']['profiles']['p1'] == {
+            'profile': key, 'revision': profile['revision']}
+        roots = np.concatenate([np.load(folder / chunk['file'])['source_rec12']
+                                for chunk in manifest['chunks'] if chunk['file'].startswith('roots-')])
+        assert np.allclose(roots[:, 8], grid[band], rtol=2e-6), key

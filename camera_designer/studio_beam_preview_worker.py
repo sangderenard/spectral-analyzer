@@ -39,10 +39,11 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
         vertices = np.asarray(saved['vertices'], np.float32)
         material_ids = np.asarray(saved['material_ids'], np.int32)
         pbr = np.asarray(saved['pbr'], np.float32)
-    # The three existing physical laser identities are 405, 532 and 632.8 nm.
-    # A saved calibration run builds its material and optical lanes at those
-    # actual lines; the normal live preview keeps the camera's RGB lanes.
-    wavelengths = (.405, .532, .6328) if archive_root is not None else (.45, .55, .65)
+    # Seven named fixed laser lines plus a 550 nm broadband table-light probe.
+    # Each archived lane builds the native source and optical materials at
+    # that wavelength. The normal live preview retains the camera RGB grid.
+    wavelengths = ((.405, .450, .488, .532, .550, .594, .6328, .650)
+                   if archive_root is not None else (.45, .55, .65))
     retained = []
     scene, spheres, stats, _ = prepare_photo_geometry(
         config, vertices, material_ids, pbr, prepare_sources=False,

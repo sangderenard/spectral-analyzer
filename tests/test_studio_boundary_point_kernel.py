@@ -5,7 +5,8 @@ import pytest
 
 from camera_designer.studio_boundary_point_lookup import (
     BoundaryPointKernel, BoundaryPointLookup,
-    build_boundary_point_record, load_boundary_point_record)
+    build_boundary_point_record, load_boundary_point_record,
+    query_boundary_point_record)
 from camera_designer.studio_transport_archive import (archive_completed_native_run,
                                                       native_boundary_point_edges)
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
@@ -116,5 +117,21 @@ def test_kernel_exit_candidates_cover_held_out_native_transmissions(tmp_path):
     assert len(json.dumps(record)) < 2048
     restored = load_boundary_point_record(record, [train])
     assert restored.lookup.object_digest == model.lookup.object_digest
+    edge = next(native_boundary_point_edges(train))
+    queried = query_boundary_point_record(record, [train],
+        point_local_m=[edge["entrance_point_local_m"]],
+        direction_local=[edge["entrance_direction_local"]],
+        frequency_hz=[edge["frequency_hz"]])
+    assert queried["offsets"][-1] >= 1
+    assert np.any(np.all(np.isclose(
+        queried["exit_point_local_m"], edge["exit_point_local_m"]), axis=1))
+    assert len(queried["transfer_re_im"]) == queried["offsets"][-1]
+    viewed = query_boundary_point_record(record, [train],
+        point_local_m=[edge["exit_point_local_m"]],
+        direction_local=[[-v for v in edge["exit_direction_local"]]],
+        frequency_hz=[edge["frequency_hz"]], side="exit")
+    assert np.any(np.all(np.isclose(
+        viewed["exit_point_local_m"], edge["entrance_point_local_m"]), axis=1))
+    assert "transfer_re_im" not in viewed
     with pytest.raises(ValueError, match="no longer matches"):
         load_boundary_point_record({**record, "measured_edges": 0}, [train])

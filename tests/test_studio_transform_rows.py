@@ -29,9 +29,10 @@ def test_one_entrance_has_multiple_exit_points(tmp_path):
     rows = [json.loads(line) for line in (tmp_path / result["file"]).read_text().splitlines()]
     assert len(rows) == 1
     assert rows[0]["wavelength_nm"] == pytest.approx(532.)
+    assert rows[0]["entrance_point"] == [-1., 0., 0.]
     assert rows[0]["exit_points"] == [[1., 0., 0.], [-1., 0., 0.]]
     assert set(rows[0]) == {"entrance_angles_rad", "incidence_angles_rad",
-                            "wavelength_nm", "exit_points", "source_root"}
+                            "wavelength_nm", "entrance_point", "exit_points", "source_root"}
 
 
 def test_fixture_hit_inside_shell_excludes_the_root(tmp_path):

@@ -108,6 +108,7 @@ class TransformRows:
                     "entrance_angles_rad": [polar, azimuth],
                     "incidence_angles_rad": [inclination, incidence_azimuth],
                     "wavelength_nm": 299792458. / frequency * 1e9,
+                    "entrance_point": local.tolist(),
                     "exit_points": exits,
                     "source_root": tag,
                 }

@@ -489,6 +489,7 @@ class BoundaryPointKernel:
         optical_paths = []
         optical_path_rms = []
         phase_fit_cycles = []
+        transfers = []
         provenance = []
         fitted = self._differentials
         for q, group in enumerate(groups):
@@ -522,6 +523,12 @@ class BoundaryPointKernel:
                     optical_paths.append(path_delta)
                     optical_path_rms.append(local.optical_path_fit_rms_m)
                     phase_fit_cycles.append(local.optical_path_fit_rms_m * frequency[q] / 299792458.)
+                    incoming = self.lookup.entrance_amplitude[anchor]
+                    measured_transfer = (self.lookup.exit_amplitude[anchor] / incoming
+                                         if abs(incoming) > 0 else 0j)
+                    phase_delta = 2. * np.pi * frequency[q] * (
+                        path_delta - local.optical_path_delta_m) / 299792458.
+                    transfers.append(measured_transfer * np.exp(1j * phase_delta))
                     provenance.append(int(edge))
             offsets.append(len(exits))
         return {"offsets": np.asarray(offsets, np.int64),
@@ -533,6 +540,7 @@ class BoundaryPointKernel:
                 "optical_path_delta_m": np.asarray(optical_paths, np.float64),
                 "optical_path_fit_rms_m": np.asarray(optical_path_rms, np.float64),
                 "phase_fit_rms_cycles": np.asarray(phase_fit_cycles, np.float64),
+                "complex_transfer": np.asarray(transfers, np.complex128),
                 "source_edge_index": np.asarray(provenance, np.int64)}
 
     def map_camera_rays(self, origin_local_m, direction_local, frequency_hz):
@@ -581,13 +589,15 @@ class BoundaryPointKernel:
         np.cumsum(offsets, out=offsets)
         keys = ("exit_point_local_m", "exit_direction_local", "phase_space_jacobian",
                 "etendue_ratio", "fit_rms", "optical_path_delta_m",
-                "optical_path_fit_rms_m", "phase_fit_rms_cycles", "source_edge_index")
+                "optical_path_fit_rms_m", "phase_fit_rms_cycles", "complex_transfer",
+                "source_edge_index")
         return {"shell_hit": hit, "entrance_point_local_m": points,
                 "offsets": offsets,
                 **{key: np.concatenate([chunk[key] for chunk in chunks], axis=0)
                    if chunks else np.empty((0,) + ((3,) if key in ("exit_point_local_m", "exit_direction_local")
                                                  else (4, 4) if key == "phase_space_jacobian" else ()),
-                                          dtype=np.int64 if key == "source_edge_index" else np.float64)
+                                          dtype=np.int64 if key == "source_edge_index" else
+                                          np.complex128 if key == "complex_transfer" else np.float64)
                    for key in keys}}
 
 
@@ -719,7 +729,10 @@ def map_boundary_camera_record(record, run_folders, *, origin_local_m,
     result = kernel.map_camera_rays(origin_local_m, direction_local, frequency_hz)
     if int(result["offsets"][-1]) > 100000:
         raise ValueError("camera map has too many measured branches")
-    return {key: values.tolist() for key, values in result.items()}
+    return {("transfer_re_im" if key == "complex_transfer" else key):
+            (np.column_stack((values.real, values.imag)).tolist()
+             if key == "complex_transfer" else values.tolist())
+            for key, values in result.items()}
 
 
 def validate_boundary_point_record(record, run_folders, holdout_folder, *, sample_limit=256):

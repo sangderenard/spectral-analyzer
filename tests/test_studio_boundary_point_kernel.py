@@ -7,7 +7,8 @@ import pytest
 from camera_designer.studio_boundary_point_lookup import (
     BoundaryPointKernel, BoundaryPointLookup,
     build_boundary_point_record, load_boundary_point_record,
-    query_boundary_point_record, validate_boundary_point_record)
+    query_boundary_point_record, map_boundary_camera_record,
+    validate_boundary_point_record)
 from camera_designer.studio_transport_archive import (archive_completed_native_run,
                                                       native_boundary_point_edges)
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
@@ -215,6 +216,21 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
     assert np.max(np.linalg.norm(
         camera_map["exit_point_local_m"] -
         forward_batch["exit_point_local_m"][:camera_map["offsets"][1]], axis=1)) < .00005
+    assert np.allclose(camera_map["complex_transfer"],
+                       forward_batch["complex_transfer"][:camera_map["offsets"][1]])
+    for branch, edge_index in enumerate(camera_map["source_edge_index"]):
+        measured_transfer = (lookup.exit_amplitude[edge_index] /
+                             lookup.entrance_amplitude[edge_index])
+        assert np.isclose(abs(camera_map["complex_transfer"][branch]),
+                          abs(measured_transfer), rtol=1e-10)
+    serial_camera = map_boundary_camera_record(
+        record, [train], origin_local_m=camera_origin.tolist(),
+        direction_local=[camera_direction.tolist()],
+        frequency_hz=[camera_edge["frequency_hz"]])
+    assert len(serial_camera["transfer_re_im"]) == serial_camera["offsets"][-1]
+    assert np.allclose(serial_camera["transfer_re_im"],
+                       np.column_stack((camera_map["complex_transfer"].real,
+                                        camera_map["complex_transfer"].imag)))
     repeated = measured[0]
     with mock.patch.object(kernel, "local_differential",
                            wraps=kernel.local_differential) as fit:
@@ -245,6 +261,7 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
         frequency_hz=[measured[0]["frequency_hz"]], differential=True)
     assert serial["offsets"][-1] >= 1
     assert len(serial["phase_space_jacobian"][0]) == 4
+    assert len(serial["transfer_re_im"]) == serial["offsets"][-1]
     view = BoundaryPointKernel(lookup, point_width_m=.004,
                                 direction_width_rad=.12, relative_frequency_width=.02,
                                 neighbors=64, support_radius=3., side="exit")

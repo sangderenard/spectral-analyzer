@@ -153,28 +153,48 @@ class BoundaryPointKernel:
 
     def __init__(self, lookup: BoundaryPointLookup, *, point_width_m: float,
                  direction_width_rad: float, relative_frequency_width: float,
-                 neighbors: int = 16, support_radius: float = 3.):
+                 neighbors: int = 16, support_radius: float = 3.,
+                 side: str = "entrance"):
         widths = (point_width_m, direction_width_rad, relative_frequency_width,
                   support_radius)
         if (any(not np.isfinite(value) or value <= 0 for value in widths)
                 or direction_width_rad >= np.pi
                 or type(neighbors) is not int or neighbors < 1):
             raise ValueError("boundary kernel needs positive finite support and widths")
+        if side not in ("entrance", "exit"):
+            raise ValueError("boundary kernel side must be entrance or exit")
         self.lookup = lookup
+        self.side = side
         self.point_width_m = float(point_width_m)
         self.direction_chord_width = 2. * np.sin(direction_width_rad / 2.)
         self.log_frequency_width = float(np.log1p(relative_frequency_width))
-        self.neighbors = min(neighbors, len(lookup.keys))
         self.support_radius = float(support_radius)
-        group_edges = lookup.edge_order[lookup.group_offsets[:-1]]
+        if side == "entrance":
+            self.keys = lookup.keys
+            self.group_offsets = lookup.group_offsets
+            self.edge_order = lookup.edge_order
+            input_point = lookup.entrance_point_local_m
+            input_direction = lookup.entrance_direction_local
+            observation = lookup.entrance_observation
+        else:
+            input_point = lookup.exit_point_local_m
+            input_direction = -lookup.exit_direction_local
+            observation = lookup.exit_observation
+            self.keys, inverse = np.unique(
+                _keys(input_point, input_direction, lookup.frequency_hz),
+                return_inverse=True)
+            self.edge_order = np.argsort(inverse, kind="stable")
+            self.group_offsets = np.r_[0, np.cumsum(
+                np.bincount(inverse, minlength=len(self.keys)))].astype(np.int64)
+        self.neighbors = min(neighbors, len(self.keys))
+        group_edges = self.edge_order[self.group_offsets[:-1]]
         self.group_replicates = np.asarray([
-            len({(int(lookup.run_index[edge]), int(lookup.entrance_observation[edge]))
-                 for edge in lookup.edge_order[lookup.group_offsets[group]:
-                                                lookup.group_offsets[group + 1]]})
-            for group in range(len(lookup.keys))], np.int32)
+            len({(int(lookup.run_index[edge]), int(observation[edge]))
+                 for edge in self.edge_order[self.group_offsets[group]:
+                                             self.group_offsets[group + 1]]})
+            for group in range(len(self.keys))], np.int32)
         self.features = self._features(
-            lookup.entrance_point_local_m[group_edges],
-            lookup.entrance_direction_local[group_edges],
+            input_point[group_edges], input_direction[group_edges],
             lookup.frequency_hz[group_edges])
         self.tree = cKDTree(self.features)
 
@@ -195,7 +215,7 @@ class BoundaryPointKernel:
             features, k=self.neighbors, distance_upper_bound=self.support_radius)
         distances = np.asarray(distances).reshape(len(features), self.neighbors)
         groups = np.asarray(groups).reshape(len(features), self.neighbors)
-        valid = (groups < len(self.lookup.keys)) & np.isfinite(distances)
+        valid = (groups < len(self.keys)) & np.isfinite(distances)
         # Exact observations reproduce the saved graph rather than borrowing
         # adjacent branches merely because the kernel has nonzero width.
         exact = np.any(valid & (distances <= 1e-12), axis=1)
@@ -207,7 +227,7 @@ class BoundaryPointKernel:
         totals = np.bincount(qid, weights=unnormalized, minlength=len(features))
         group_weight = unnormalized / totals[qid]
         lookup = self.lookup
-        branch_counts = lookup.group_offsets[selected_groups + 1] - lookup.group_offsets[selected_groups]
+        branch_counts = self.group_offsets[selected_groups + 1] - self.group_offsets[selected_groups]
         output_counts = np.bincount(qid, weights=branch_counts, minlength=len(features)).astype(np.int64)
         offsets = np.r_[0, np.cumsum(output_counts)]
         repeated_group = np.repeat(selected_groups, branch_counts)
@@ -217,7 +237,19 @@ class BoundaryPointKernel:
         repeated_distance = np.repeat(selected_distances, branch_counts)
         local = np.arange(offsets[-1]) - np.repeat(
             np.cumsum(branch_counts) - branch_counts, branch_counts)
-        edge = lookup.edge_order[lookup.group_offsets[repeated_group] + local]
+        edge = self.edge_order[self.group_offsets[repeated_group] + local]
+        if self.side == "exit":
+            return {"offsets": offsets,
+                    "exit_point_local_m": lookup.entrance_point_local_m[edge],
+                    "exit_direction_local": -lookup.entrance_direction_local[edge],
+                    "sample_weight": repeated_weight,
+                    "support_distance": repeated_distance,
+                    "run_index": lookup.run_index[edge],
+                    "source_root": lookup.source_root[edge],
+                    "forward_entrance_observation": lookup.entrance_observation[edge],
+                    "forward_exit_observation": lookup.exit_observation[edge],
+                    "forward_entrance_bounce": lookup.entrance_bounce[edge],
+                    "forward_exit_bounce": lookup.exit_bounce[edge]}
         incoming = lookup.entrance_amplitude[edge]
         transfer = np.divide(lookup.exit_amplitude[edge], incoming,
                              out=np.zeros(len(edge), np.complex128), where=np.abs(incoming) > 0)

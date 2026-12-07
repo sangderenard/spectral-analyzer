@@ -49,6 +49,34 @@ scan density reduced current forward support because the local fit rejects
 branch changes around bubble boundaries. The first solver problem is branch
 continuity and adaptive support, not making a larger displacement texture.
 
+## Matched known-prescription baseline (2026-12-07)
+
+The 7,236-root, nine-direction bubbly training scan was repeated with the
+identical roots through the native clear sphere. Both scans used the same
+glass host, passive shell, wavelength, and bounce limits. The clear run had
+90,540 archived exit edges; the bubbly run had 181,542. Selecting the
+strongest forward branch solely for this target-plane diagnostic produced
+6,576 roots with a forward exit in both scans. Of those, 6,077 had under
+0.001 mm difference at the target plane and 499 differed by over 0.1 mm.
+The median and 90th-percentile residual were both zero. This measured
+sparsity supports treating the exact native clear-sphere transport as the
+known-prescription baseline, with adaptive correction where the bubble layout
+changes branches. It does not mean the other exits or phase can be discarded.
+
+For a separate compression probe, retaining only the four largest
+`|exit_amplitude / entrance_amplitude|^2` edges per exact entrance kept a
+median 99.996% and 10th-percentile 99.753% of archived branch power. It
+reduced stored edges from 181,542 to 24,672, but forward support on the
+804-root query moved from 297 to 290. Keeping only one or two branches was
+also worse. Power pruning alone therefore does not repair the current local
+fit. It is at most a tested radiance approximation with a measured power
+error; it is not a safe coherent-field or hologram compression rule.
+
+A 240-anchor failure audit found 209 branch-association ambiguities, 15
+etendue rejections, nine insufficient optical-path-chart spans, and seven
+accepted fits. This directly explains why more raw samples did not produce
+more supported output with the current single-nearest-anchor method.
+
 The side-by-side calibration-target image is an actual native ray result versus
 the recorded point model on a separate coarse training scan. It is not a
 Studio Phong frame or a photograph of a physical marble. The diagnostic target

@@ -170,6 +170,7 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
     assert abs(differential.etendue_ratio - 1.) < .1
     point_errors = []
     direction_errors = []
+    optical_path_errors = []
     for edge in native_boundary_point_edges(held):
         if edge["exit_bounce"] != 2:
             continue
@@ -178,9 +179,14 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
                                                  edge["frequency_hz"])
         point_errors.append(np.linalg.norm(point - edge["exit_point_local_m"]))
         direction_errors.append(np.linalg.norm(direction - edge["exit_direction_local"]))
+        optical_path_errors.append(abs(differential.evaluate_optical_path(
+            edge["entrance_point_local_m"], edge["entrance_direction_local"],
+            edge["frequency_hz"]) -
+            (edge["exit_path_len_m"] - edge["entrance_path_len_m"])))
     assert len(point_errors) >= 12
     assert np.sqrt(np.mean(np.square(point_errors))) < .0002
     assert np.sqrt(np.mean(np.square(direction_errors))) < .02
+    assert np.sqrt(np.mean(np.square(optical_path_errors))) < .00005
     measured = [edge for edge in native_boundary_point_edges(held)
                 if edge["exit_bounce"] == 2]
     forward_batch = kernel.predict(
@@ -209,6 +215,8 @@ def test_native_four_axis_point_scan_supports_reversible_local_differential(tmp_
     assert len(predicted_errors) == len(measured)
     assert np.sqrt(np.mean(np.square(predicted_errors))) < .0003
     assert np.isfinite(forward_batch["phase_space_jacobian"]).all()
+    assert len(forward_batch["optical_path_delta_m"]) == forward_batch["offsets"][-1]
+    assert np.all(forward_batch["optical_path_delta_m"] > 0)
     serial = query_boundary_point_record(record, [train],
         point_local_m=[measured[0]["entrance_point_local_m"]],
         direction_local=[measured[0]["entrance_direction_local"]],

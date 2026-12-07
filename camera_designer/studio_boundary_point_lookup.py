@@ -56,6 +56,10 @@ class BoundaryPointDifferential:
     phase_space_jacobian: float
     etendue_ratio: float
     fit_rms: float
+    optical_path_delta_m: float
+    optical_path_gradient: np.ndarray
+    optical_path_curvature: np.ndarray
+    optical_path_fit_rms_m: float
     measured_neighbors: int
     boundary_radius_m: float
     frequency_hz: float
@@ -63,8 +67,8 @@ class BoundaryPointDifferential:
     direction_chord_width: float
     support_radius: float
 
-    def evaluate(self, point_local_m, direction_local, frequency_hz):
-        """Project the local differential onto the measured exterior shell."""
+    def evaluate_transport(self, point_local_m, direction_local, frequency_hz):
+        """Project a supported shell ray and its optical path onto one branch."""
         point = np.asarray(point_local_m, np.float64)
         direction = np.asarray(direction_local, np.float64)
         if (point.shape != (3,) or direction.shape != (3,) or
@@ -84,7 +88,21 @@ class BoundaryPointDifferential:
         exit_point *= self.boundary_radius_m / np.linalg.norm(exit_point)
         exit_direction = self.exit_direction_local + mapped[2:] @ self.exit_direction_basis
         exit_direction /= np.linalg.norm(exit_direction)
-        return exit_point, exit_direction
+        optical_path = float(self.optical_path_delta_m + chart @ self.optical_path_gradient
+                             + .5 * chart @ self.optical_path_curvature @ chart)
+        if not np.isfinite(optical_path) or optical_path <= 0:
+            raise ValueError("local point map predicts a nonphysical optical path")
+        return exit_point, exit_direction, optical_path
+
+    def evaluate(self, point_local_m, direction_local, frequency_hz):
+        """Project the local differential onto the measured exterior shell."""
+        point, direction, _ = self.evaluate_transport(
+            point_local_m, direction_local, frequency_hz)
+        return point, direction
+
+    def evaluate_optical_path(self, point_local_m, direction_local, frequency_hz):
+        """Evaluate the measured branch's exterior-to-exterior optical distance."""
+        return self.evaluate_transport(point_local_m, direction_local, frequency_hz)[2]
 
 
 @dataclass(frozen=True)
@@ -415,10 +433,35 @@ class BoundaryPointKernel:
             raise ValueError("measured branch fails exterior etendue preservation")
         residual = (x @ jacobian - y) / np.array([radius, radius, 1., 1.])
         fit_rms = float(np.sqrt(np.average(np.sum(residual ** 2, axis=1), weights=weights)))
+        path_anchor = float(path[anchor_edge])
+        path_delta = path[edges] - path_anchor
+        normalized_x = x / scales
+        pairs = [(i, j) for i in range(4) for j in range(i, 4)]
+        path_design = np.column_stack((normalized_x,
+                                       *(normalized_x[:, i] * normalized_x[:, j]
+                                         for i, j in pairs)))
+        weighted_path_design = path_design * np.sqrt(weights)[:, None]
+        if np.linalg.matrix_rank(weighted_path_design) != path_design.shape[1]:
+            raise ValueError("measured branch does not span the curved optical-path chart")
+        path_coefficient = np.linalg.lstsq(weighted_path_design,
+                                           path_delta * np.sqrt(weights), rcond=None)[0]
+        path_gradient = path_coefficient[:4] / scales
+        path_curvature = np.zeros((4, 4), np.float64)
+        for coefficient, (i, j) in zip(path_coefficient[4:], pairs):
+            path_curvature[i, j] = coefficient / (scales[i] * scales[j])
+            path_curvature[j, i] = path_curvature[i, j]
+            if i == j:
+                path_curvature[i, i] *= 2.
+        path_fit_rms = float(np.sqrt(np.average(
+            np.square(path_design @ path_coefficient - path_delta), weights=weights)))
+        if not np.isfinite(path_anchor) or path_anchor <= 0 or not np.isfinite(path_fit_rms):
+            raise ValueError("measured branch has no finite optical path")
         return BoundaryPointDifferential(
             anchor_in_p.copy(), anchor_in_d.copy(), anchor_out_p.copy(), anchor_out_d.copy(),
             input_point_basis, input_direction_basis, output_point_basis, output_direction_basis,
-            jacobian, determinant, etendue_ratio, fit_rms, len(chosen), radius,
+            jacobian, determinant, etendue_ratio, fit_rms,
+            path_anchor, path_gradient, path_curvature, path_fit_rms,
+            len(chosen), radius,
             float(lookup.frequency_hz[anchor_edge]), self.point_width_m,
             self.direction_chord_width, self.support_radius)
 
@@ -441,6 +484,9 @@ class BoundaryPointKernel:
         jacobians = []
         etendue = []
         rms = []
+        optical_paths = []
+        optical_path_rms = []
+        phase_fit_cycles = []
         provenance = []
         fitted = {}
         for q, group in enumerate(groups):
@@ -462,7 +508,7 @@ class BoundaryPointKernel:
                     if local is None:
                         continue
                     try:
-                        out_point, out_direction = local.evaluate(
+                        out_point, out_direction, path_delta = local.evaluate_transport(
                             point[q], direction[q], frequency[q])
                     except ValueError:
                         continue
@@ -471,6 +517,9 @@ class BoundaryPointKernel:
                     jacobians.append(local.jacobian)
                     etendue.append(local.etendue_ratio)
                     rms.append(local.fit_rms)
+                    optical_paths.append(path_delta)
+                    optical_path_rms.append(local.optical_path_fit_rms_m)
+                    phase_fit_cycles.append(local.optical_path_fit_rms_m * frequency[q] / 299792458.)
                     provenance.append(int(edge))
             offsets.append(len(exits))
         return {"offsets": np.asarray(offsets, np.int64),
@@ -479,6 +528,9 @@ class BoundaryPointKernel:
                 "phase_space_jacobian": np.asarray(jacobians, np.float64).reshape(-1, 4, 4),
                 "etendue_ratio": np.asarray(etendue, np.float64),
                 "fit_rms": np.asarray(rms, np.float64),
+                "optical_path_delta_m": np.asarray(optical_paths, np.float64),
+                "optical_path_fit_rms_m": np.asarray(optical_path_rms, np.float64),
+                "phase_fit_rms_cycles": np.asarray(phase_fit_cycles, np.float64),
                 "source_edge_index": np.asarray(provenance, np.int64)}
 
 
@@ -497,17 +549,24 @@ def _record_for_lookup(lookup, folders, kernel, direction_width_rad,
         group_sample = np.unique(np.linspace(
             0, len(kernel.keys) - 1, min(32, len(kernel.keys)), dtype=np.int64))
         attempted = supported = 0
+        path_rms = []
+        phase_cycles = []
         for group in group_sample:
             edges = kernel.edge_order[kernel.group_offsets[group]:
                                       kernel.group_offsets[group + 1]][:4]
             for edge in edges:
                 attempted += 1
                 try:
-                    kernel.local_differential(int(edge), neighbors=64)
+                    fitted = kernel.local_differential(int(edge), neighbors=64)
                     supported += 1
+                    path_rms.append(fitted.optical_path_fit_rms_m)
+                    phase_cycles.append(fitted.optical_path_fit_rms_m *
+                                        fitted.frequency_hz / 299792458.)
                 except ValueError:
                     pass
-        probe = {"sampled_edges": attempted, "supported_edges": supported}
+        probe = {"sampled_edges": attempted, "supported_edges": supported,
+                 "path_fit_rms_m_max": max(path_rms, default=None),
+                 "phase_fit_rms_cycles_max": max(phase_cycles, default=None)}
     return {"schema": "studio-boundary-point-kernel-v1",
             "object_digest": lookup.object_digest,
             "boundary_radius_m": lookup.boundary_radius_m,

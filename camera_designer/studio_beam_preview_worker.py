@@ -7,12 +7,31 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import sys
 from pathlib import Path
 import numpy as np
 
 from camera_designer.studio_photo_geometry import prepare_photo_geometry
 from camera_designer.studio_t5_scene import trace_native_studio_beams
+
+
+def _measured_preview_edges(run_folder: Path, limit: int = 96) -> list[dict]:
+    """Reservoir sample published entrance/exit rows for the watched scan."""
+    chosen = []
+    rng = random.Random(0)
+    with (run_folder / 'transform-rows.jsonl').open(encoding='utf-8') as rows:
+        for index, line in enumerate(rows):
+            edge = json.loads(line)
+            pair = {'entrance_point_local_m': edge['entrance_point_local_m'],
+                    'exit_point_local_m': edge['exit_point_local_m']}
+            if len(chosen) < limit:
+                chosen.append(pair)
+            else:
+                slot = rng.randrange(index + 1)
+                if slot < limit:
+                    chosen[slot] = pair
+    return chosen
 
 
 def render(payload: Path, config_path: Path, archive_root: Path | None = None) -> dict:
@@ -143,6 +162,9 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
             segment['laser_id'] = native_to_laser[segment['source_triangle']]
     else:
         result['segments'] = []
+        run_folder = (Path(archive_root) / config['object_digest'] / 'runs' /
+                      result['archive_run'])
+        result['preview_edges'] = _measured_preview_edges(run_folder)
     result['scene_triangles'] = len(scene[3])
     result['laser_triangles'] = len(native_ids)
     return result

@@ -1,8 +1,8 @@
-"""Passive object-boundary observations from completed native T5 segments.
+"""Passive object-boundary observations from native T1 shell samples.
 
-The sphere is not inserted into the tracer scene. Intersections therefore
-cannot redirect, absorb, or terminate photons. These crossings remain
-unpaired evidence until native child branch lineage is exposed.
+The sphere is not inserted into the tracer scene. T1 measures complex state
+at its crossing without redirecting, absorbing, or terminating photons.
+The segment-intersection method remains for older completed T5 archives.
 """
 from __future__ import annotations
 
@@ -113,4 +113,67 @@ class PassiveSphereObserver:
             "normal": normal,
             "segment_medium_mat_idx": np.asarray(
                 records["segment_medium_mat_idx"], np.int32)[index],
+        }
+
+    def native_crossings(self, raw, layout, sample_offset=0):
+        """Decode T1's noninteracting, complex boundary samples without a ray guess."""
+        data = np.asarray(raw, np.uint8)
+        stride = int(layout["stride"])
+        if (layout.get("version") != 1 or data.ndim != 2 or data.shape[1] != stride
+                or stride <= 0 or layout.get("max_bands") != 32):
+            raise ValueError("unknown native passive shell sample layout")
+        n = len(data)
+
+        def column(key, dtype, width=1):
+            item = np.dtype(dtype)
+            offset = int(layout[key])
+            if offset < 0 or offset + width * item.itemsize > stride:
+                raise ValueError("native passive shell sample offset is outside its row")
+            shape = (n,) if width == 1 else (n, width)
+            strides = (stride,) if width == 1 else (stride, item.itemsize)
+            return np.ndarray(shape, dtype=item, buffer=data,
+                              offset=offset, strides=strides).copy()
+
+        orientation = column("orientation", "<i4")
+        point = column("point_m", "<f8", 3)
+        normal = column("normal", "<f8", 3)
+        bands = column("n_bands", "<u4")
+        path = column("path_id", "<u8")
+        direction = column("direction", "<f8", 3)
+        frequencies = column("frequency_hz", "<f8", 32)
+        pdf = column("frequency_pdf_hz", "<f8")
+        re = column("amp_re", "<f8", 32)
+        im = column("amp_im", "<f8", 32)
+        if (np.any((orientation != -1) & (orientation != 1))
+                or np.any((bands < 1) | (bands > 32))
+                or np.any(path == 0)
+                or not np.isfinite(point).all()
+                or not np.isfinite(normal).all()
+                or not np.isfinite(direction).all()
+                or not np.isfinite(frequencies).all()
+                or not np.isfinite(pdf).all() or np.any(pdf < 0)
+                or not np.isfinite(re).all() or not np.isfinite(im).all()
+                or np.any(frequencies[np.arange(32)[None, :] < bands[:, None]] <= 0)
+                or not np.allclose(np.linalg.norm(point - self.center, axis=1),
+                                   self.radius, atol=1e-9)):
+            raise ValueError("native passive shell sample violates boundary geometry")
+        return {
+            "record_index": np.arange(sample_offset, sample_offset + n, dtype=np.uint64),
+            "tag": column("tag", "<u8"),
+            "path_id": path,
+            "parent_path_id": column("parent_path_id", "<u8"),
+            "src_id": column("src_id", "<i4"),
+            "bounce": column("bounce", "<i4"),
+            "kind": np.full(n, 4, np.uint8),
+            "orientation": orientation.astype(np.int8),
+            "distance_from_seg_start_m": np.zeros(n, np.float64),
+            "point_m": point,
+            "direction": direction,
+            "normal": normal,
+            "path_len_m": column("path_len_m", "<f8"),
+            "segment_medium_mat_idx": column("segment_medium_mat_idx", "<i4"),
+            "frequency_hz": frequencies,
+            "frequency_pdf_hz": pdf,
+            "amp_re": re,
+            "amp_im": im,
         }

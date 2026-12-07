@@ -750,6 +750,8 @@ struct PyRayTracer
      * can enable the GPU backend.  Ignored after the pipeline is created. */
     bool        _use_gpu_compute = false;
     bool        _force_cpu_t5 = false;
+    std::array<double, 3> _observation_center_m{};
+    double      _observation_radius_m = 0.;
     int         _bdpt_connection_record_limit = 10000000;
     bool        _gpu_all_stages  = false;
     bool        _gpu_skip_record_readback = false;
@@ -789,6 +791,9 @@ struct PyRayTracer
             cfg.max_intent_queue    = _max_intent_queue;
             cfg.use_gpu_compute             = _use_gpu_compute;
             cfg.force_cpu_t5                = _force_cpu_t5;
+            std::copy(_observation_center_m.begin(), _observation_center_m.end(),
+                      cfg.observation_center_m);
+            cfg.observation_radius_m = _observation_radius_m;
             cfg.bdpt_max_connections        = _bdpt_connection_record_limit;
             cfg.gpu_all_stages              = _gpu_all_stages;
             cfg.gpu_skip_record_readback    = _gpu_skip_record_readback;
@@ -3029,6 +3034,61 @@ struct PyRayTracer
         if (!batch.empty())
             std::memcpy(arr.mutable_data(), batch.data(), batch.size()*sizeof(batch[0]));
         return arr;
+    }
+
+    void set_observation_sphere(
+        py::array_t<double, py::array::c_style | py::array::forcecast> center,
+        double radius)
+    {
+        if (_pipeline)
+            throw std::runtime_error("passive shell must be installed before pipeline creation");
+        auto c = center.request();
+        if (c.size != 3 || c.ndim != 1 || !std::isfinite(radius) || radius <= 0.)
+            throw std::invalid_argument("passive shell requires a finite center and positive radius");
+        const double* values = static_cast<const double*>(c.ptr);
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(values[i]))
+                throw std::invalid_argument("passive shell center must be finite");
+            _observation_center_m[static_cast<size_t>(i)] = values[i];
+        }
+        _observation_radius_m = radius;
+    }
+
+    py::array_t<uint8_t> drain_boundary_samples(int max_n = 256) {
+        constexpr py::ssize_t stride = sizeof(RayBoundarySampleV1);
+        if (!_pipeline || max_n <= 0)
+            return py::array_t<uint8_t>(std::vector<py::ssize_t>{0, stride});
+        std::vector<RayBoundarySampleV1> batch;
+        ray_pipeline_drain_boundary_samples(_pipeline, batch, max_n);
+        auto arr = py::array_t<uint8_t>(
+            std::vector<py::ssize_t>{static_cast<py::ssize_t>(batch.size()), stride});
+        if (!batch.empty())
+            std::memcpy(arr.mutable_data(), batch.data(), batch.size()*sizeof(batch[0]));
+        return arr;
+    }
+
+    py::dict boundary_sample_layout() const {
+        py::dict out;
+        out["version"] = 1;
+        out["stride"] = sizeof(RayBoundarySampleV1);
+        out["max_bands"] = RAY_RECORD_MAX_BANDS;
+        out["n_bands"] = offsetof(RayBoundarySampleV1, n_bands);
+        out["tag"] = offsetof(RayBoundarySampleV1, tag);
+        out["path_id"] = offsetof(RayBoundarySampleV1, path_id);
+        out["parent_path_id"] = offsetof(RayBoundarySampleV1, parent_path_id);
+        out["src_id"] = offsetof(RayBoundarySampleV1, src_id);
+        out["bounce"] = offsetof(RayBoundarySampleV1, bounce);
+        out["orientation"] = offsetof(RayBoundarySampleV1, orientation);
+        out["segment_medium_mat_idx"] = offsetof(RayBoundarySampleV1, segment_medium_mat_idx);
+        out["point_m"] = offsetof(RayBoundarySampleV1, point_m);
+        out["direction"] = offsetof(RayBoundarySampleV1, direction);
+        out["normal"] = offsetof(RayBoundarySampleV1, normal);
+        out["path_len_m"] = offsetof(RayBoundarySampleV1, path_len_m);
+        out["frequency_hz"] = offsetof(RayBoundarySampleV1, frequency_hz);
+        out["frequency_pdf_hz"] = offsetof(RayBoundarySampleV1, frequency_pdf_hz);
+        out["amp_re"] = offsetof(RayBoundarySampleV1, amp_re);
+        out["amp_im"] = offsetof(RayBoundarySampleV1, amp_im);
+        return out;
     }
 
     py::dict studio_transition_layout() const {
@@ -7899,6 +7959,14 @@ indices travel together. This does not consume the ordinary ray output.)doc")
         .def("studio_transition_layout",
              &PyRayTracer::studio_transition_layout,
 R"doc(Return byte offsets and stride of the native version-1 transition row.)doc")
+        .def("set_observation_sphere", &PyRayTracer::set_observation_sphere,
+             py::arg("center_m"), py::arg("radius_m"),
+             "Install a noninteracting native observation shell before transport.")
+        .def("drain_boundary_samples", &PyRayTracer::drain_boundary_samples,
+             py::arg("max_n") = 256,
+             "Drain complex native ray states exactly at the passive shell.")
+        .def("boundary_sample_layout", &PyRayTracer::boundary_sample_layout,
+             "Return byte offsets and stride of native boundary sample rows.")
         .def("submit_intents_flat",
              &PyRayTracer::submit_intents_flat,
              py::arg("buf"),

@@ -48,9 +48,15 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     assert "table-light:1" in manifest["receipt"]["source"]["groups"].values()
     boundary = manifest['receipt']['boundary']
     assert boundary['kind'] == 'passive-sphere-observer-v1'
+    assert boundary['measurement'] == 'native-t1-complex-v1'
+    assert manifest['boundary_sample_layout']['version'] == 1
     crossing_chunks = [chunk for chunk in manifest['chunks'] if chunk['file'].startswith('crossings-')]
     crossings = np.concatenate([np.load(folder / chunk['file'])['point_m']
                                 for chunk in crossing_chunks])
+    with np.load(folder / crossing_chunks[0]['file']) as first_crossings:
+        assert first_crossings['amp_re'].dtype == np.float64
+        assert first_crossings['frequency_hz'].shape[1] == 32
+        assert np.all(first_crossings['path_id'] > 0)
     assert len(crossings) == result['archive_counts']['crossings']
     assert np.allclose(np.linalg.norm(crossings - boundary['center_m'], axis=1),
                        boundary['radius_m'], atol=1e-6)

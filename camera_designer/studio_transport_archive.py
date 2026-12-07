@@ -2,8 +2,8 @@
 
 This recorder does not trace, resample, select top rays, or infer branch links.
 The caller installs and submits a native RayTracer and supplies the scene/object
-identity and source/pose receipt. A completed run stores every drained T5 record
-and every versioned Studio boundary transition as bounded pickle-free chunks.
+identity and source/pose receipt. A completed run stores every drained T5 record,
+native passive shell sample and versioned Studio transition as pickle-free chunks.
 """
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def _save_chunk(folder: Path, prefix: str, index: int, arrays: dict) -> dict:
 class NativeRunArchive:
     """Collect complete native drain chunks and publish only on exhaustion."""
     def __init__(self, output_root, receipt, root_rows, transition_layout, drain_rows=16384,
-                 root_pdf_hz=None):
+                 root_pdf_hz=None, boundary_layout=None):
         if type(drain_rows) is not int or not 1 <= drain_rows <= 65536:
             raise ValueError("archive drain size must be 1..65536")
         self.receipt = _receipt(receipt)
@@ -74,6 +74,14 @@ class NativeRunArchive:
         from .studio_boundary_observer import PassiveSphereObserver
         self.observer = (PassiveSphereObserver(self.receipt["boundary"])
                          if "boundary" in self.receipt else None)
+        self.native_boundary = (self.observer is not None and
+                                self.receipt["boundary"].get("measurement") == "native-t1-complex-v1")
+        self.boundary_layout = dict(boundary_layout) if boundary_layout is not None else None
+        if self.native_boundary and (self.boundary_layout is None or
+                self.boundary_layout.get("version") != 1 or
+                self.boundary_layout.get("max_bands") != 32 or
+                self.boundary_layout.get("stride", 0) <= 0):
+            raise ValueError("native passive shell needs its versioned sample layout")
         self.layout = dict(transition_layout)
         if self.layout.get("version") != 1 or self.layout.get("stride", 0) <= 0:
             raise ValueError("unknown native Studio transition record layout")
@@ -97,10 +105,12 @@ class NativeRunArchive:
             self.counts["crossings"] = 0
             self.index["crossings"] = 0
 
-    def write(self, records, transitions):
+    def write(self, records, transitions, boundary_samples=None):
         n_records = len(records["kind"])
         transitions = np.asarray(transitions)
         n_transitions = len(transitions)
+        samples = np.asarray(boundary_samples) if boundary_samples is not None else None
+        n_samples = 0 if samples is None else len(samples)
         if n_records:
             if set(records) != set(_RECORD_KEYS):
                 raise ValueError("native ray record columns changed")
@@ -109,15 +119,20 @@ class NativeRunArchive:
                 raise ValueError("native ray record columns have inconsistent lengths")
             self.chunks.append(_save_chunk(self.folder, "records", self.index["records"], arrays))
             if self.observer is not None:
-                crossings = self.observer.crossings(arrays, self.counts["records"])
                 self.rows.add_paths(arrays)
-                self.rows.add(crossings)
                 self.rows.exclude_native_fixture_hits(arrays)
-                if len(crossings["record_index"]):
-                    self.chunks.append(_save_chunk(self.folder, "crossings",
-                                                   self.index["crossings"], crossings))
-                    self.index["crossings"] += 1
-                    self.counts["crossings"] += len(crossings["record_index"])
+                if self.native_boundary and np.any(arrays["kind"] == 3):
+                    # The geometric observer rejects a T4 field that reaches
+                    # the shell; its FIELD span must never become a ray edge.
+                    self.observer.crossings(arrays, self.counts["records"])
+                if not self.native_boundary:
+                    crossings = self.observer.crossings(arrays, self.counts["records"])
+                    self.rows.add(crossings)
+                    if len(crossings["record_index"]):
+                        self.chunks.append(_save_chunk(self.folder, "crossings",
+                                                       self.index["crossings"], crossings))
+                        self.index["crossings"] += 1
+                        self.counts["crossings"] += len(crossings["record_index"])
             self.index["records"] += 1
             self.counts["records"] += n_records
         if n_transitions:
@@ -126,15 +141,29 @@ class NativeRunArchive:
             self.chunks.append(_save_chunk(self.folder, "transitions", self.index["transitions"], {"raw": transitions}))
             self.index["transitions"] += 1
             self.counts["transitions"] += n_transitions
-        return n_records, n_transitions
+        if n_samples:
+            if not self.native_boundary or samples.dtype != np.uint8 or samples.shape != (
+                    n_samples, self.boundary_layout["stride"]):
+                raise ValueError("native passive shell sample byte layout changed")
+            crossings = self.observer.native_crossings(
+                samples, self.boundary_layout, self.counts["crossings"])
+            self.rows.add(crossings)
+            self.chunks.append(_save_chunk(self.folder, "crossings",
+                                           self.index["crossings"], crossings))
+            self.index["crossings"] += 1
+            self.counts["crossings"] += n_samples
+        return n_records, n_transitions, n_samples
 
     def publish(self):
         transform = self.rows.publish() if self.rows is not None else None
         manifest = {"schema": "studio-object-native-history-v1", "receipt": self.receipt,
                     "transition_layout": self.layout, "counts": self.counts,
+                    **({"boundary_sample_layout": self.boundary_layout}
+                       if self.native_boundary else {}),
                     "chunks": self.chunks,
                     **({"transform": transform} if transform is not None else {}),
-                    "association": "native branch lineage links entrance_points to exit_points by graph edges"}
+                    "association": ("native branch lineage links entrance_points to exit_points by graph edges"
+                                    if transform is not None else "raw native records; no passive boundary graph")}
         encoded = (json.dumps(manifest, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
         (self.folder / "manifest.json").write_bytes(encoded)
         published = self.root / f"{int(time.time() * 1000)}-{uuid.uuid4().hex}"
@@ -155,15 +184,19 @@ def archive_completed_native_run(tracer, output_root, receipt: dict, root_rows, 
         raise ValueError("archive timeout must be positive and finite")
     if type(drain_rows) is not int or not 1 <= drain_rows <= 65536:
         raise ValueError("archive drain size must be 1..65536")
+    native_boundary = receipt.get("boundary", {}).get("measurement") == "native-t1-complex-v1"
     writer = NativeRunArchive(output_root, receipt, root_rows, tracer.studio_transition_layout(),
-                              drain_rows=drain_rows)
+                              drain_rows=drain_rows,
+                              boundary_layout=(tracer.boundary_sample_layout()
+                                               if native_boundary else None))
     deadline = time.monotonic() + timeout_s
     try:
         while True:
             records = tracer.drain_records(drain_rows)
             transitions = tracer.drain_studio_transitions(drain_rows)
-            n_records, n_transitions = writer.write(records, transitions)
-            if not tracer.in_flight_count() and not n_records and not n_transitions:
+            samples = tracer.drain_boundary_samples(drain_rows) if native_boundary else None
+            n_records, n_transitions, n_samples = writer.write(records, transitions, samples)
+            if not tracer.in_flight_count() and not n_records and not n_transitions and not n_samples:
                 return writer.publish()
             if time.monotonic() >= deadline:
                 raise TimeoutError("native transport did not exhaust before archive deadline")

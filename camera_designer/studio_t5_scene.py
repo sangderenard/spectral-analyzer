@@ -306,8 +306,15 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     writer = None
     if archive_output_root is not None:
         from .studio_transport_archive import NativeRunArchive
+        native_boundary = archive_receipt.get('boundary', {}).get('measurement') == 'native-t1-complex-v1'
+        if native_boundary:
+            boundary = archive_receipt['boundary']
+            tracer.set_observation_sphere(
+                np.asarray(boundary['center_m'], np.float64), float(boundary['radius_m']))
         writer = NativeRunArchive(archive_output_root, archive_receipt, active,
-                                  tracer.studio_transition_layout(), root_pdf_hz=pdf)
+                                  tracer.studio_transition_layout(), root_pdf_hz=pdf,
+                                  boundary_layout=(tracer.boundary_sample_layout()
+                                                   if native_boundary else None))
     heaps = {}
     records_seen = 0
     sequence = 0
@@ -333,8 +340,9 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
         while True:
             records = tracer.drain_records(65536)
             transitions = tracer.drain_studio_transitions(65536) if writer else ()
+            boundary_samples = tracer.drain_boundary_samples(65536) if writer and writer.native_boundary else None
             count = len(records['kind'])
-            if writer: writer.write(records, transitions)
+            if writer: writer.write(records, transitions, boundary_samples)
             records_seen += count
             for i in range(count):
                 kind = int(records['kind'][i])
@@ -388,7 +396,8 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                     heapq.heappush(heap, item)
                 elif strength > heap[0][0]:
                     heapq.heapreplace(heap, item)
-            if not tracer.in_flight_count() and not count and not len(transitions):
+            if (not tracer.in_flight_count() and not count and not len(transitions)
+                    and (boundary_samples is None or not len(boundary_samples))):
                 break
             if time.monotonic() >= deadline:
                 raise TimeoutError('native Studio beam preview exceeded transport deadline')

@@ -150,6 +150,7 @@ class TransformRows:
                                 edges.append([active, len(exits) - 1])
                             active = None
                         else:
+                            exits.append(self._local_point(point))
                             counts["unpaired_exit_points"] += 1
                     if pid in blocked_paths and active is not None:
                         blocked = True
@@ -163,19 +164,18 @@ class TransformRows:
                 except ValueError:
                     counts["ambiguous_roots"] += 1
                     continue
-                if not edges:
+                if not exits:
                     counts["no_exit_roots"] += 1
                     if blocked_paths:
                         counts["occluded_roots"] += 1
+                if not entrances and not exits:
                     continue
-                connected = sorted({edge[0] for edge in edges})
-                remap = {old: new for new, old in enumerate(connected)}
                 row = {
-                    "entrance_points": [entrances[i] for i in connected],
+                    "entrance_points": entrances,
                     "exit_points": exits,
-                    "edges": [[remap[i], j] for i, j in edges],
-                    "entrance_angles_rad": [entrance_angles[i] for i in connected],
-                    "incidence_angles_rad": [incidence_angles[i] for i in connected],
+                    "edges": edges,
+                    "entrance_angles_rad": entrance_angles,
+                    "incidence_angles_rad": incidence_angles,
                     "wavelength_nm": 299792458. / frequency * 1e9,
                     "source_root": tag,
                 }

@@ -90,3 +90,27 @@ def test_fixture_hit_blocks_only_its_descendant_exit(tmp_path):
     assert row["entrance_points"] == [[-1., 0., 0.]]
     assert row["exit_points"] == [[0., 1., 0.]]
     assert row["edges"] == [[0, 0]]
+
+
+def test_absorbed_root_keeps_entrance_point_without_an_exit(tmp_path):
+    writer = _writer(tmp_path)
+    _paths(writer, [1], [0])
+    writer.add(_crossings([1], [-1], [[-1, 0, 0]]))
+    result = writer.publish()
+    row, = _row(tmp_path, result)
+    assert result["no_exit_roots"] == 1
+    assert row["entrance_points"] == [[-1., 0., 0.]]
+    assert row["exit_points"] == []
+    assert row["edges"] == []
+
+
+def test_unpaired_exit_point_is_kept_without_inventing_an_edge(tmp_path):
+    writer = _writer(tmp_path)
+    _paths(writer, [1], [0])
+    writer.add(_crossings([1], [1], [[1, 0, 0]]))
+    result = writer.publish()
+    row, = _row(tmp_path, result)
+    assert result["unpaired_exit_points"] == 1
+    assert row["entrance_points"] == []
+    assert row["exit_points"] == [[1., 0., 0.]]
+    assert row["edges"] == []

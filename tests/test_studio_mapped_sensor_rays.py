@@ -7,7 +7,7 @@ import pytest
 from ray_tracer_bridge import per_tri_spectral_to_mat_buf
 from mat_flags import MAT_FLAG_EMISSIVE
 from camera_designer.studio_native_emitters import native_emissive_sources, native_replay_origins
-from camera_designer.studio_t5_scene import create_native_t5_tracer
+from camera_designer.studio_t5_scene import create_native_t5_tracer, render_native_t5_sensor
 
 
 native = pytest.importorskip("_spectral_kernels")
@@ -46,6 +46,65 @@ def test_native_sensor_ray_keeps_film_site_after_origin_is_mapped():
         tracer.stop_pipeline()
 
 
+def test_native_photo_maps_covered_camera_sites_through_saved_boundary(monkeypatch):
+    from types import SimpleNamespace
+
+    wavelengths = np.array([.65, .55, .45])
+    frequency = 299792458. / (wavelengths * 1e-6)
+    triangle = np.array([[[0., -.5, -.5], [0., .5, -.5], [0., -.5, .5]]])
+    zeros = np.zeros((1, 3))
+    ids, materials, _ = per_tri_spectral_to_mat_buf(
+        zeros, zeros, zeros, frequency, emission_bands=np.ones((1, 3)))
+    geom = np.zeros((1, 16), np.float32)
+    geom[0, :3] = triangle[0, 0]
+    geom[0, 4:7] = triangle[0, 1] - triangle[0, 0]
+    geom[0, 8:11] = triangle[0, 2] - triangle[0, 0]
+    geom[0, 12] = 1.
+    geom[0, 15] = np.asarray([MAT_FLAG_EMISSIVE], np.uint32).view(np.float32)[0]
+    shade = np.zeros((1, 16), np.float32)
+    shade[0, 14] = ids.astype(np.uint32).view(np.float32)[0]
+    scene = (geom, shade, materials, triangle, (), {},
+             (np.array([-.1, -1., -1.]), np.array([3., 1., 1.])), ())
+    roots = native_emissive_sources(scene, wavelengths, ray_budget=90)
+
+    class IdentityShell:
+        lookup = SimpleNamespace(boundary_radius_m=.1)
+
+        def map_camera_rays(self, origins, directions, frequencies):
+            along = np.sum(origins * directions, axis=1)
+            discriminant = along**2 - (np.sum(origins**2, axis=1) - .1**2)
+            near = -along - np.sqrt(discriminant)
+            far = -along + np.sqrt(discriminant)
+            n = len(origins)
+            return {"offsets": np.arange(n + 1),
+                    "entrance_point_local_m": origins + near[:, None] * directions,
+                    "exit_point_local_m": origins + far[:, None] * directions,
+                    "exit_direction_local": directions.copy(),
+                    "complex_transfer": np.ones(n, np.complex128),
+                    "sample_weight": np.ones(n),
+                    "optical_path_delta_m": far - near}
+
+    monkeypatch.setattr("camera_designer.studio_boundary_point_lookup.load_boundary_point_record",
+                        lambda record, folders: IdentityShell())
+    image, receipt = render_native_t5_sensor(
+        scene, wavelengths, None, roots, camera={"eye_m": [2., 0., 0.],
+        "target_m": [0., 0., 0.], "fov_degrees": 30., "aperture_radius_m": .001},
+        sensor_resolution=4, film_response=None, max_bounces=1,
+        exposure_weight=1., seed=42, timeout_s=10.,
+        calibrated_boundary={"record": {}, "run_folders": ["verified-native-run"],
+                             "center_m": [1., 0., 0.],
+                             "object_rotation": np.eye(3).tolist(),
+                             "model_id": "identity-shell"})
+    coverage = receipt["calibrated_boundary"]
+    assert coverage["model_id"] == "identity-shell"
+    assert coverage["sensor_roots"] == 4 * 4 * 3
+    assert coverage["mapped_roots"] > 0
+    assert coverage["mapped_branches"] == coverage["mapped_roots"]
+    assert receipt["t5_fired"] >= 1
+    assert image.shape == (4, 4, 3)
+    assert np.isfinite(image).all() and image.sum() > 0
+
+
 def test_mapped_sensor_ray_enters_existing_t5_photo_path():
     wavelengths = np.array([.65, .55, .45])
     frequency = 299792458. / (wavelengths * 1e-6)
@@ -75,17 +134,24 @@ def test_mapped_sensor_ray_enters_existing_t5_photo_path():
         tracer.set_force_cpu_t5(True)
         tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
                                wave_cohort_lanes=3, seed=42)
+        sampled = tracer.sample_sensor_sweep(max_bounces=1, min_amplitude=1e-12,
+                                             aperture_samples=3, seed=42)
+        assert sampled["origins"].shape == (4 * 4 * 3, 3)
+        assert sampled["film_yz"].shape == (4 * 4 * 3, 2)
+        assert sampled["amplitudes"].shape == (4 * 4 * 3, 3)
+        assert tracer.in_flight_count() == 0
         tracer.submit_rays(native_replay_origins(roots), roots[:, 4:7].astype(np.float64),
                            amplitudes, max_bounces=1, min_amplitude=1e-12,
                            max_children=2, seed=42)
-        # This sensor path starts beyond a hypothetical calibrated object at
-        # x=1, yet belongs to the camera's centre film site at x=2.
-        mid = (1 << 30) // 2
-        film_tag = np.asarray([(1 << 63) | (mid << 30) | mid], np.uint64)
+        # Keep the actual native film and aperture sample, then relocate that
+        # sensor path beyond a hypothetical calibrated object at x=1.
+        selected = int(np.flatnonzero(np.abs(sampled["amplitudes"][:, 0]) > 0)[0])
         tracer.submit_rays(np.array([[.5, 0., 0.]]), np.array([[-1., 0., 0.]]),
-                           np.array([[1., 0., 0.]], np.complex128),
-                           color_flags=np.array([1], np.uint8), tags=film_tag,
-                           sensor_origin_yz=np.array([[0., 0.]]),
+                           sampled["amplitudes"][selected:selected + 1],
+                           src_ids=sampled["pixels"][selected:selected + 1],
+                           color_flags=np.array([1], np.uint8),
+                           tags=sampled["tags"][selected:selected + 1],
+                           sensor_origin_yz=sampled["film_yz"][selected:selected + 1],
                            max_bounces=1, min_amplitude=1e-12,
                            max_children=2, seed=42)
         deadline = time.monotonic() + 10.

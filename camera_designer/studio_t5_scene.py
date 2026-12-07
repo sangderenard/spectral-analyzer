@@ -422,7 +422,7 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
                             exposure_weight: float, seed: int,
                             participating_medium=None, scatter_kernel_radius_m=None,
                             timeout_s: float = 420., return_scatter: bool = False,
-                            cancel_requested=None):
+                            cancel_requested=None, calibrated_boundary=None):
     """Expose one Studio shutter slice on the exact native T2/T4 T5 camera.
 
     The caller owns the canonical SourceRec12 population and the shutter
@@ -461,6 +461,16 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
     # path betas directly; the caustic photon estimator takes its square root
     # only because that separate path later squares amplitude into flux.
     amplitudes[np.arange(len(active)), lane] = active[:, 10].astype(np.float64)
+    calibrated_kernel = None
+    if calibrated_boundary is not None:
+        from .studio_boundary_point_lookup import load_boundary_point_record
+        if (not isinstance(calibrated_boundary, dict)
+                or not isinstance(calibrated_boundary.get('record'), dict)
+                or not isinstance(calibrated_boundary.get('run_folders'), (list, tuple))
+                or not calibrated_boundary['run_folders']):
+            raise ValueError('calibrated Studio sensor needs a saved point model and native runs')
+        calibrated_kernel = load_boundary_point_record(
+            calibrated_boundary['record'], calibrated_boundary['run_folders'])
     tracer = create_native_t5_tracer(
         scene, wavelengths, spheres, placed_lenses=placed_lenses,
         placed_prisms=placed_prisms, aperture_graph=aperture_graph,
@@ -480,13 +490,46 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
                            active[:, 4:7].astype(np.float64), amplitudes,
                            max_bounces=max_bounces, min_amplitude=1e-12,
                            max_children=2, seed=seed)
-        submitted = tracer.submit_sensor_sweep(
-            max_bounces=max_bounces, min_amplitude=1e-12,
-            max_rays=0, pix_offset=0, max_children=2,
-            aperture_samples=len(wavelengths), seed=seed, exposure_weight=exposure_weight)
+        coverage = None
+        if calibrated_kernel is None:
+            submitted = tracer.submit_sensor_sweep(
+                max_bounces=max_bounces, min_amplitude=1e-12,
+                max_rays=0, pix_offset=0, max_children=2,
+                aperture_samples=len(wavelengths), seed=seed, exposure_weight=exposure_weight)
+        else:
+            from .studio_calibrated_sensor import map_native_sensor_roots
+            coverage = {'sensor_roots': 0, 'shell_hits': 0, 'mapped_roots': 0,
+                        'mapped_branches': 0, 'exact_fallback_roots': 0}
+            submitted = 0
+            scheduled = sensor_resolution * sensor_resolution * len(wavelengths)
+            for offset in range(0, scheduled, 4096):
+                if cancel_requested is not None and cancel_requested():
+                    raise InterruptedError('native Studio calibrated sensor was canceled')
+                sampled = tracer.sample_sensor_sweep(
+                    max_bounces=max_bounces, min_amplitude=1e-12,
+                    max_rays=min(4096, scheduled - offset), pix_offset=offset,
+                    max_children=2, aperture_samples=len(wavelengths), seed=seed,
+                    exposure_weight=exposure_weight)
+                mapped = map_native_sensor_roots(
+                    sampled, calibrated_kernel,
+                    center_m=calibrated_boundary['center_m'],
+                    object_rotation=calibrated_boundary['object_rotation'],
+                    wavelengths_um=wavelengths)
+                for key, count in mapped['coverage'].items():
+                    coverage[key] += count
+                n = len(mapped['origins'])
+                tracer.submit_rays(mapped['origins'], mapped['directions'],
+                                   mapped['amplitudes'], src_ids=mapped['pixels'],
+                                   tags=mapped['tags'], color_flags=np.ones(n, np.uint8),
+                                   sensor_origin_yz=mapped['film_yz'],
+                                   initial_path_len_m=mapped['initial_path_len_m'],
+                                   max_bounces=max_bounces, min_amplitude=1e-12,
+                                   max_children=2, seed=seed)
+                submitted += n
         # The native pixel cone cycles one spectral band per aperture sample.
         # Three samples expose every RGB lane at every sensor site.
-        if submitted != sensor_resolution * sensor_resolution * len(wavelengths):
+        if (coverage is None and submitted != sensor_resolution * sensor_resolution * len(wavelengths)
+                or coverage is not None and coverage['sensor_roots'] != scheduled):
             raise RuntimeError('native Studio T5 camera did not submit every spectral sensor site')
         deadline = time.monotonic() + timeout_s
         scatter_chunks = []
@@ -523,6 +566,10 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         image = image.transpose(1, 0, 2).copy()
         receipt = {'emitter_roots': len(active), 'sensor_roots': submitted,
                    't5_fired': int(latch['t5_fired'])}
+        if coverage is not None:
+            receipt['calibrated_boundary'] = {
+                'schema': 'studio-point-camera-sensor-v1',
+                'model_id': calibrated_boundary.get('model_id'), **coverage}
         scatter = np.zeros_like(image) if return_scatter else None
         if participating_medium is not None and participating_medium.single_scattering_albedo > 0:
             from .marble_color_profile import response_matrix

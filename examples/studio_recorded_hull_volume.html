@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Recorded hull volume proof</title>
+<style>
+body{margin:0;background:#10141b;color:#e8edf4;font:14px system-ui}
+main{display:flex;flex-wrap:wrap;gap:18px;padding:18px;align-items:flex-start}
+canvas{width:min(78vw,800px);height:min(78vw,800px);border:1px solid #536174;background:#10141b}
+aside{max-width:290px;line-height:1.4}h1{font-size:19px;margin:0 0 10px}
+code{color:#a8dfc8}button{margin:4px 4px 4px 0;padding:7px 10px}
+</style>
+<main><canvas id="view" width="800" height="800"></canvas><aside>
+<h1>Recorded hull projection</h1>
+<p>The sphere is the passive measurement shell. Each visible pixel samples a 3D texture built by the native point model from archived entrance and exit branches. The checker plane is a simple scene target for the exit rays.</p>
+<button id="pause">Pause camera</button><button id="mask">Show support</button>
+<p id="status">Loading recorded transport…</p><p id="speed"></p>
+<p>One 550 nm scan, one horizontal camera path. Unsupported inputs stay visibly dark. This measures projection and texture sampling, not a full Studio scene or live rebaking.</p>
+</aside></main>
+<script type="module">
+const canvas=document.querySelector('#view'),status=document.querySelector('#status'),speed=document.querySelector('#speed');
+const gl=canvas.getContext('webgl2',{antialias:false,alpha:false,preserveDrawingBuffer:true});
+if(!gl)throw Error('WebGL2 is required');
+const receipt=await (await fetch('../build/recorded-hull-poc/receipt.json')).json();
+const vs=`#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPoint;
+uniform vec3 uEye,uForward,uRight;
+uniform float uFocal;
+out vec3 vPoint;
+void main(){vPoint=aPoint;vec3 p=aPoint-uEye;float z=dot(p,uForward);
+gl_Position=vec4(dot(p,uRight)*uFocal,p.y*uFocal,z*1.002-0.002,z);}`;
+const fs=`#version 300 es
+precision highp float;
+precision highp sampler3D;
+in vec3 vPoint;
+uniform sampler3D uExitPoint,uExitDirection;
+uniform int uSide,uViews,uLayers,uMask;
+uniform float uView;
+out vec4 color;
+vec3 scene(vec3 p,vec3 d){
+ float plane=d.z>0.0?0.04:-0.04;
+ float t=(plane-p.z)/d.z;
+ if(t<=0.0)return vec3(0.0);
+ vec2 q=p.xy+t*d.xy;
+ vec2 cell=floor((q+0.1)*900.0);
+ float grid=step(0.91,fract((q.x+0.1)*180.0))+step(0.91,fract((q.y+0.1)*180.0));
+ vec3 base=mix(vec3(0.13,0.27,0.42),vec3(0.8,0.35,0.16),mod(cell.x+cell.y,2.0));
+ return min(base+vec3(0.45)*min(grid,1.0),vec3(1.0));
+}
+void main(){
+ ivec2 xy=ivec2(clamp(floor((vPoint.xy/0.011*0.5+0.5)*float(uSide)),0.0,float(uSide-1)));
+ int view=int(clamp(round(uView*float(uViews-1)),0.0,float(uViews-1)));
+ vec3 sum=vec3(0.0);float energy=0.0;
+ for(int b=0;b<4;b++){
+   if(b>=uLayers)break;
+   ivec3 index=ivec3(xy,view*uLayers+b);
+   vec4 p=texelFetch(uExitPoint,index,0),d=texelFetch(uExitDirection,index,0);
+   if(p.w<0.5||d.w<=0.0)continue;
+   energy+=d.w;
+   sum+=d.w*scene(p.xyz,d.xyz);
+ }
+ if(energy<=0.0){color=vec4(0.025,0.035,0.055,1.0);return;}
+ if(uMask==1){color=vec4(0.16,0.85,0.4,1.0);return;}
+ color=vec4(sum,1.0);
+}`;
+function shader(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+ if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s}
+const program=gl.createProgram();gl.attachShader(program,shader(gl.VERTEX_SHADER,vs));gl.attachShader(program,shader(gl.FRAGMENT_SHADER,fs));gl.linkProgram(program);
+if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
+gl.useProgram(program);
+const uniform=(name)=>gl.getUniformLocation(program,name);
+function texture(unit,bytes){const data=new Float32Array(bytes),t=gl.createTexture();gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_3D,t);
+ gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+ gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+ gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_R,gl.CLAMP_TO_EDGE);
+ gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA32F,receipt.side,receipt.side,receipt.views*receipt.branch_layers,0,gl.RGBA,gl.FLOAT,data);
+ return t}
+const base='../build/recorded-hull-poc/';
+texture(0,await (await fetch(base+receipt.point_texture)).arrayBuffer());
+texture(1,await (await fetch(base+receipt.direction_texture)).arrayBuffer());
+gl.uniform1i(uniform('uExitPoint'),0);gl.uniform1i(uniform('uExitDirection'),1);
+gl.uniform1i(uniform('uSide'),receipt.side);gl.uniform1i(uniform('uViews'),receipt.views);
+gl.uniform1i(uniform('uLayers'),receipt.branch_layers);
+const vertices=[],stacks=40,sectors=80,r=receipt.radius_m;
+function point(a,b){return [r*Math.sin(a)*Math.cos(b),r*Math.cos(a),r*Math.sin(a)*Math.sin(b)]}
+for(let j=0;j<stacks;j++)for(let i=0;i<sectors;i++){
+ const a=j*Math.PI/stacks,c=(j+1)*Math.PI/stacks,b=i*2*Math.PI/sectors,d=(i+1)*2*Math.PI/sectors;
+ vertices.push(...point(a,b),...point(c,b),...point(c,d),...point(a,b),...point(c,d),...point(a,d));
+}
+const vao=gl.createVertexArray();gl.bindVertexArray(vao);const buffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.STATIC_DRAW);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LESS);gl.viewport(0,0,canvas.width,canvas.height);
+const ext=gl.getExtension('EXT_disjoint_timer_query_webgl2');let pending=[],gpu=[],cpu=[],last=performance.now(),paused=false,showMask=false;
+document.querySelector('#pause').onclick=()=>{paused=!paused;document.querySelector('#pause').textContent=paused?'Resume camera':'Pause camera'};
+document.querySelector('#mask').onclick=()=>{showMask=!showMask;document.querySelector('#mask').textContent=showMask?'Show transport':'Show support'};
+const info=gl.getExtension('WEBGL_debug_renderer_info');const renderer=info?gl.getParameter(info.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER);
+status.textContent=`${receipt.supported_inputs.toLocaleString()} / ${receipt.sampled_inputs.toLocaleString()} supported model queries; ${receipt.stored_exit_branches.toLocaleString()} projected exit branches. Renderer: ${renderer}`;
+let view=0,frames=0;
+function frame(now){
+ if(!paused)view=(Math.sin(now*0.00055)+1)*.5;
+ const x=receipt.camera_x_span_m[0]+view*(receipt.camera_x_span_m[1]-receipt.camera_x_span_m[0]);
+ const eye=[x,0,receipt.camera_z_m],length=Math.hypot(x,receipt.camera_z_m),forward=[-x/length,0,-receipt.camera_z_m/length],right=[forward[2],0,-forward[0]];
+ const start=performance.now();let query=null;
+ if(ext&&pending.length<3){query=gl.createQuery();gl.beginQuery(ext.TIME_ELAPSED_EXT,query)}
+ gl.clearColor(.07,.09,.13,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ gl.useProgram(program);gl.bindVertexArray(vao);
+ gl.uniform3fv(uniform('uEye'),eye);gl.uniform3fv(uniform('uForward'),forward);gl.uniform3fv(uniform('uRight'),right);
+ gl.uniform1f(uniform('uFocal'),3.1);gl.uniform1f(uniform('uView'),view);gl.uniform1i(uniform('uMask'),showMask?1:0);
+ gl.drawArrays(gl.TRIANGLES,0,vertices.length/3);
+ if(query){gl.endQuery(ext.TIME_ELAPSED_EXT);pending.push(query)}
+ cpu.push(performance.now()-start);if(cpu.length>120)cpu.shift();
+ if(ext&&pending.length&&gl.getQueryParameter(pending[0],gl.QUERY_RESULT_AVAILABLE)){
+   const q=pending.shift();if(!gl.getParameter(ext.GPU_DISJOINT_EXT)){gpu.push(gl.getQueryParameter(q,gl.QUERY_RESULT)/1e6);if(gpu.length>120)gpu.shift()}gl.deleteQuery(q)
+ }
+ frames++;
+ if(now-last>1000){const avg=a=>a.length?(a.reduce((s,x)=>s+x,0)/a.length).toFixed(2):'pending';
+   speed.textContent=`WebGL draw: CPU ${avg(cpu)} ms/frame; GPU ${avg(gpu)} ms/frame; ${Math.round(frames*1000/(now-last))} frames/s. Texture: ${receipt.side}×${receipt.side}×${receipt.views*receipt.branch_layers} RGBA32F × 2.`;
+   window.__hullProof={frames,cpu_ms:Number(avg(cpu)),gpu_ms:gpu.length?Number(avg(gpu)):null,renderer,receipt};last=now;frames=0;
+ }
+ requestAnimationFrame(frame)
+}
+requestAnimationFrame(frame);
+</script></html>

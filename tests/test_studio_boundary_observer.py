@@ -9,6 +9,8 @@ def _records(start, end, *, kind=0, direction=None):
     return {
         "kind": np.array([kind], np.uint8),
         "tag": np.array([37], np.uint64),
+        "path_id": np.array([91], np.uint64),
+        "parent_path_id": np.array([73], np.uint64),
         "src_id": np.array([2], np.int32),
         "bounce": np.array([3], np.int32),
         "seg_start": np.array([start], np.float32),
@@ -26,6 +28,8 @@ def test_passive_sphere_observes_entry_exit_without_changing_segment():
     crossing = observer.crossings(native, 10)
     assert crossing["record_index"].tolist() == [10, 10]
     assert crossing["tag"].tolist() == [37, 37]
+    assert crossing["path_id"].tolist() == [91, 91]
+    assert crossing["parent_path_id"].tolist() == [73, 73]
     assert crossing["orientation"].tolist() == [-1, 1]
     np.testing.assert_allclose(crossing["point_m"], [[-1, 0, 0], [1, 0, 0]])
     np.testing.assert_allclose(crossing["distance_from_seg_start_m"], [1, 3])

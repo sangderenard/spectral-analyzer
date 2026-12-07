@@ -21,7 +21,7 @@ import numpy as np
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _RECORD_KEYS = (
-    "kind", "tag", "src_id", "bounce", "seg_start", "pos", "dir", "normal",
+    "kind", "tag", "path_id", "parent_path_id", "src_id", "bounce", "seg_start", "pos", "dir", "normal",
     "path_len", "path_at_seg", "interaction_flags", "launch_time", "hit_tri",
     "mat_idx", "segment_medium_mat_idx", "arena_id", "is_sensor", "sensor_gid",
     "bary_u", "bary_v", "sensor_origin_y", "sensor_origin_z", "color_flag",
@@ -110,6 +110,7 @@ class NativeRunArchive:
             self.chunks.append(_save_chunk(self.folder, "records", self.index["records"], arrays))
             if self.observer is not None:
                 crossings = self.observer.crossings(arrays, self.counts["records"])
+                self.rows.add_paths(arrays)
                 self.rows.add(crossings)
                 self.rows.exclude_native_fixture_hits(arrays)
                 if len(crossings["record_index"]):
@@ -133,7 +134,7 @@ class NativeRunArchive:
                     "transition_layout": self.layout, "counts": self.counts,
                     "chunks": self.chunks,
                     **({"transform": transform} if transform is not None else {}),
-                    "association": "one native root entrance to its observed exit_points; ambiguous reentries excluded"}
+                    "association": "native branch lineage links entrance_points to exit_points by graph edges"}
         encoded = (json.dumps(manifest, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
         (self.folder / "manifest.json").write_bytes(encoded)
         published = self.root / f"{int(time.time() * 1000)}-{uuid.uuid4().hex}"

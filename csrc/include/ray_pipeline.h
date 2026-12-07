@@ -70,6 +70,10 @@ struct RayIntent {
     int              bounces_left      = 0;
     double           min_amplitude     = 1e-6;
     uint64_t         tag               = 0;
+    /* Native branch identity: a root or spawned child owns one path id.
+     * Ordinary stage continuations retain it; a child names its parent. */
+    uint64_t         path_id           = 0;
+    uint64_t         parent_path_id    = 0;
     uint8_t          color_flag        = 0;  /* user-supplied; carried through all stages */
     float            priority          = 1.0f; /* auxin/sugar scheduling weight; higher = sooner */
     /* Original sensor pixel position for backward rays (color_flag==1).
@@ -313,6 +317,8 @@ enum class RayRecordKind : uint8_t {
 struct RayRecord {
     RayRecordKind kind              = RayRecordKind::TERMINAL;
     uint64_t      tag               = 0;
+    uint64_t      path_id           = 0;
+    uint64_t      parent_path_id    = 0;
     int32_t       src_id            = 0;
     int32_t       bounce            = 0;
     float         seg_start[3]      = {};  /* ray origin entering this segment */

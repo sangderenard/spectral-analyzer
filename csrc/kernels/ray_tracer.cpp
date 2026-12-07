@@ -8900,6 +8900,7 @@ struct RayPipelineState {
     PipelineQueue<RayTransitionRecordV1> Q_transitions;
     PipelineQueue<WaveIntent> Q_wave;
     PipelineQueue<RayRecord>  Q_out;    /* output records drained by the caller */
+    std::atomic<uint64_t> next_path_id{1}; /* zero denotes unavailable GPU lineage */
     PipelineQueue<WaveExitStateRecord> Q_wave_exit_states;
 
     /* Cold-built, solid contiguous Jones source state. Ray tags are the
@@ -18018,6 +18019,8 @@ static void pipeline_finish_ray(RayPipelineState& ps, uint8_t color_flag)
 
 static void pipeline_spawn_child(RayPipelineState& ps, RayIntent child)
 {
+    child.parent_path_id = child.path_id;
+    child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
     const uint8_t cf = child.color_flag;
     ++ps.in_flight;
     bdpt_family_spawn(ps, cf);
@@ -18046,6 +18049,8 @@ static void pipeline_spawn_wave_child(RayPipelineState& ps, RayIntent child)
         return;
     }
     const uint8_t cf = child.color_flag;
+    child.parent_path_id = child.path_id;
+    child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
     ++ps.in_flight;
     bdpt_family_spawn(ps, cf);
     if (!ps.Q_intent.push_bounded(std::move(child), WAVE_EXIT_INTENT_BOUND))
@@ -18136,6 +18141,8 @@ static void wave_arena_publish_terminal(
     RayRecord rec;
     rec.kind       = RayRecordKind::FIELD;
     rec.tag        = wi.ray.tag;
+    rec.path_id    = wi.ray.path_id;
+    rec.parent_path_id = wi.ray.parent_path_id;
     rec.src_id     = wi.ray.src_id;
     rec.bounce     = wi.ray.bounce;
     rec.arena_id   = terminal_arena;
@@ -20559,6 +20566,8 @@ static void pipeline_intersector(RayPipelineState& ps)
                 RayRecord rec;
                 rec.kind      = RayRecordKind::MISS;
                 rec.tag       = intent.tag;
+                rec.path_id   = intent.path_id;
+                rec.parent_path_id = intent.parent_path_id;
                 rec.src_id    = intent.src_id;
                 rec.bounce    = intent.bounce;
                 rec.seg_start[0] = static_cast<float>(pos0.x());
@@ -20730,6 +20739,8 @@ static void pipeline_intersector(RayPipelineState& ps)
                 RayRecord rec;
                 rec.kind              = RayRecordKind::STRIKE;
                 rec.tag               = intent.tag;
+                rec.path_id           = intent.path_id;
+                rec.parent_path_id    = intent.parent_path_id;
                 rec.src_id            = intent.src_id;
                 rec.bounce            = intent.bounce;
                 rec.seg_start[0]      = static_cast<float>(pos0.x());
@@ -21209,6 +21220,8 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         RayRecord rec;
         rec.kind              = RayRecordKind::TERMINAL;
         rec.tag               = h.ray.tag;
+        rec.path_id           = h.ray.path_id;
+        rec.parent_path_id    = h.ray.parent_path_id;
         rec.src_id            = h.ray.src_id;
         rec.bounce            = h.ray.bounce;
         rec.seg_start[0]      = static_cast<float>(h.seg_start.x());
@@ -21271,6 +21284,8 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         };
         auto enqueue_child = [&](RayIntent child) {
             if (!above_child_floor(child.amp, child.min_amplitude)) return;
+            child.parent_path_id = child.path_id;
+            child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
             const uint8_t cf = child.color_flag;
             ++ps.in_flight;
             bdpt_family_spawn(ps, cf);
@@ -22702,6 +22717,8 @@ void ray_pipeline_submit(
             batch.reserve(static_cast<size_t>(n_intents));
             for (int i = 0; i < n_intents; ++i) {
                 RayIntent ri = intents[i];
+                ri.parent_path_id = 0;
+                ri.path_id = ps->next_path_id.fetch_add(1, std::memory_order_relaxed);
                 resolve_root_spectrum(ri, i);
                 if (min_amp > ri.min_amplitude) ri.min_amplitude = min_amp;
                 if ((ri.color_flag & 1u) != 0u) ++n_sensor; else ++n_flash;
@@ -22720,6 +22737,8 @@ void ray_pipeline_submit(
     /* Slow path: bounded queue, high-priority items, or mixed batch. */
     for (int i = 0; i < n_intents; ++i) {
         RayIntent ri = intents[i];
+        ri.parent_path_id = 0;
+        ri.path_id = ps->next_path_id.fetch_add(1, std::memory_order_relaxed);
         resolve_root_spectrum(ri, i);
         if (min_amp > ri.min_amplitude) ri.min_amplitude = min_amp;
         const uint8_t color_flag = ri.color_flag;

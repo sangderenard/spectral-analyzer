@@ -94,6 +94,8 @@ class PassiveSphereObserver:
         return {
             "record_index": index.astype(np.uint64) + np.uint64(record_offset),
             "tag": np.asarray(records["tag"], np.uint64)[index],
+            "path_id": np.asarray(records["path_id"], np.uint64)[index],
+            "parent_path_id": np.asarray(records["parent_path_id"], np.uint64)[index],
             "src_id": np.asarray(records["src_id"], np.int32)[index],
             "bounce": np.asarray(records["bounce"], np.int32)[index],
             "kind": kind[index],

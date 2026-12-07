@@ -2330,6 +2330,8 @@ struct PyRayTracer
 
         py::array_t<uint8_t>  kind_arr(N);
         py::array_t<uint64_t> tag_arr(N);
+        py::array_t<uint64_t> path_id_arr(N);
+        py::array_t<uint64_t> parent_path_id_arr(N);
         py::array_t<int32_t>  src_id_arr(N);
         py::array_t<int32_t>  bounce_arr(N);
         py::array_t<float>    seg_start_arr({(py::ssize_t)N, (py::ssize_t)3});
@@ -2357,6 +2359,8 @@ struct PyRayTracer
         if (N > 0) {
             auto* k   = kind_arr      .mutable_data();
             auto* tg  = tag_arr       .mutable_data();
+            auto* pi  = path_id_arr   .mutable_data();
+            auto* ppi = parent_path_id_arr.mutable_data();
             auto* si  = src_id_arr    .mutable_data();
             auto* bo  = bounce_arr    .mutable_data();
             auto* ss  = seg_start_arr .mutable_data();
@@ -2385,6 +2389,8 @@ struct PyRayTracer
                 const RayRecord& r = recs[i];
                 k[i]  = static_cast<uint8_t>(r.kind);
                 tg[i] = r.tag;
+                pi[i] = r.path_id;
+                ppi[i] = r.parent_path_id;
                 si[i] = r.src_id;
                 bo[i] = r.bounce;
                 ss[i*3+0] = r.seg_start[0]; ss[i*3+1] = r.seg_start[1]; ss[i*3+2] = r.seg_start[2];
@@ -2421,6 +2427,8 @@ struct PyRayTracer
         py::dict out;
         out["kind"]       = kind_arr;
         out["tag"]        = tag_arr;
+        out["path_id"]    = path_id_arr;
+        out["parent_path_id"] = parent_path_id_arr;
         out["src_id"]     = src_id_arr;
         out["bounce"]     = bounce_arr;
         out["seg_start"]  = seg_start_arr;

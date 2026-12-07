@@ -35,10 +35,19 @@ def test_resolved_frequency_changes_clear_sphere_refraction_within_one_lane():
             resolved_frequencies_hz=np.array([C / 500e-9, C / 600e-9, 0.]),
             resolved_pdfs_hz=np.array([.3, .7, 0.]))
         second_hits = {}
+        paths = {}
         deadline = time.monotonic() + 5.
         while True:
             records = tracer.drain_records(1024)
             for i in range(len(records["kind"])):
+                path_id = int(records["path_id"][i])
+                parent = int(records["parent_path_id"][i])
+                tag = int(records["tag"][i])
+                assert path_id > 0
+                if path_id in paths:
+                    assert paths[path_id] == (parent, tag)
+                else:
+                    paths[path_id] = (parent, tag)
                 if records["kind"][i] == 0 and records["bounce"][i] == 1:
                     second_hits[int(records["tag"][i])] = np.asarray(
                         records["pos"][i], np.float64)
@@ -49,6 +58,10 @@ def test_resolved_frequency_changes_clear_sphere_refraction_within_one_lane():
             if not len(records["kind"]):
                 time.sleep(.001)
         assert set(second_hits) == {0, 1, 2}
+        assert {tag for parent, tag in paths.values() if parent == 0} == {0, 1, 2}
+        assert any(parent for parent, _ in paths.values())
+        assert all(parent == 0 or paths[parent][1] == tag
+                   for parent, tag in paths.values())
         # All roots share the 550 nm lane and launch geometry. The two resolved
         # wavelengths bracket the fixed-line root in refracted exit position.
         assert second_hits[0][0] > second_hits[2][0] > second_hits[1][0]

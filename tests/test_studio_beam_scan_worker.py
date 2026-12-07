@@ -57,7 +57,9 @@ def test_worker_archives_real_table_emitter_scan(tmp_path):
     transform = manifest['transform']
     rows = [json.loads(line) for line in (folder / transform['file']).read_text().splitlines()]
     assert len(rows) == transform['rows'] > 0
-    assert all(len(row['entrance_point']) == 3 and row['exit_points'] for row in rows)
+    assert all(row['entrance_points'] and row['exit_points'] and row['edges'] for row in rows)
+    assert all(all(len(point) == 3 for point in row['entrance_points'] + row['exit_points'])
+               for row in rows)
     assert sum(len(row['exit_points']) for row in rows) == transform['exit_points']
     scan_nm = [405., 450., 488., 532., 550., 594., 632.8, 650.]
     assert manifest["receipt"]["spectrum"]["wavelengths_um"] == pytest.approx([nm / 1000 for nm in scan_nm])

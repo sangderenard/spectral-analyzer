@@ -1842,6 +1842,7 @@ def append_saved_studio_mesh_to_gpu_scene(
     *,
     scale_m: float,
     center_m: Sequence[float],
+    rotation=None,
     wavelengths_um: Sequence[float] = (0.5875618,),
     spectral_emission_rgb: bool = False,
     boundary_media: dict | None = None,
@@ -1878,6 +1879,11 @@ def append_saved_studio_mesh_to_gpu_scene(
     ids = np.asarray(material_ids, np.int32).reshape(-1)
     pbr = np.asarray(pbr_records, np.float32)
     center = np.asarray(center_m, np.float32)
+    frame = np.eye(3, dtype=np.float64) if rotation is None else np.asarray(rotation, np.float64)
+    if (frame.shape != (3, 3) or not np.isfinite(frame).all()
+            or not np.allclose(frame @ frame.T, np.eye(3), atol=1e-5)
+            or not np.isclose(np.linalg.det(frame), 1, atol=1e-5)):
+        raise ValueError("Studio object rotation must be a proper rigid 3x3 frame")
     if optical_outside_policy not in ("error","game-transparent-outside-authored-v1"):
         raise ValueError('unsupported optical outside-spectrum policy')
     if verts.ndim != 3 or verts.shape[1:] != (3, 3):
@@ -1917,7 +1923,9 @@ def append_saved_studio_mesh_to_gpu_scene(
 
     (base_geom, base_shade, _base_mat_buf, base_tris, contexts, ctx_map,
      base_bounds, sources) = scene
-    world = np.ascontiguousarray(verts * np.float32(scale_m) + center, np.float32)
+    world = (np.ascontiguousarray(verts * np.float32(scale_m) + center, np.float32)
+             if rotation is None else
+             np.ascontiguousarray((verts.astype(np.float64) @ frame.T) * float(scale_m) + center, np.float32))
     e1 = world[:, 1] - world[:, 0]
     e2 = world[:, 2] - world[:, 0]
     cross = np.cross(e1, e2)

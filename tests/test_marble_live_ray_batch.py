@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import numpy as np
 
 from camera_designer import marble_live_worker as worker
 
@@ -18,7 +19,7 @@ def test_worker_rejects_invalid_budget_before_gl_or_sensor_access(size, tmp_path
             {"live": {"ray_batch_size": size}}, 0, None, None)
 
 
-def run_loop(tmp_path, monkeypatch, *, height=83, changes=None, epochs=5, batch=8192, pause_at=None, cooperative=False, photon=False):
+def run_loop(tmp_path, monkeypatch, *, height=83, changes=None, epochs=5, batch=8192, pause_at=None, cooperative=False, photon=False, scatter=False):
     gl = importlib.import_module("OpenGL.GL")
     monkeypatch.setattr(gl, "glFinish", lambda: None, raising=False)
     clock = [0.]
@@ -86,6 +87,9 @@ def run_loop(tmp_path, monkeypatch, *, height=83, changes=None, epochs=5, batch=
         f["batch"] = n_rays
     def snapshot(accumulator, output, digest, epoch, elapsed, preparation,
                  rays, sensor_sites, **kwargs):
+        if scatter:
+            assert np.all(kwargs['native_scatter_image'] == 2)
+            events.append(('native_scatter_film', accumulator._pass))
         return dict(image="test.png", forward_ray_jobs=rays, sensor_sites=sensor_sites,
                     display=kwargs["display_params"], pass_at_snapshot=accumulator._pass)
     renderer = SimpleNamespace(_clear_prebuilt=clear, _gpu_pump_prebuilt=pump)
@@ -103,13 +107,25 @@ def run_loop(tmp_path, monkeypatch, *, height=83, changes=None, epochs=5, batch=
         events.append(("rebake", accumulator._row_off, ray_budget, population_index))
         field["batch"] = ray_budget
         return {"rays": ray_budget, "pass_index": population_index + 1}
+    class NativeScatter:
+        def request(self, camera):events.append(('native_scatter_pose', camera['eye_m'][0]))
+        def poll(self):return np.full((height,2,3),2,np.float32), {'state':'ready','sensor_roots':6}
     result = worker.run_live_sensor(Accumulator(), renderer, field, tmp_path, "a" * 64,
         dict(live=live, camera=camera,client_intersections=cooperative), 0, snapshot,
         lambda path, status: statuses.append(dict(status)), max_epochs=epochs,
-        rebake_photons=rebake if photon else None)
+        rebake_photons=rebake if photon else None,
+        native_scattering=NativeScatter() if scatter else None)
     if pause_at is not None:
         assert len(pauses)==3 and len(set(pauses))==1, 'yield must do no work even after expired-lease resume command'
     return result, events, statuses
+
+
+def test_native_t5_air_contribution_enters_live_linear_film(tmp_path,monkeypatch):
+    result,events,statuses=run_loop(tmp_path,monkeypatch,epochs=2,scatter=True)
+    assert ('native_scatter_pose',0) in events
+    assert any(item[0]=='native_scatter_film' for item in events)
+    assert result['native_scattering']=={'state':'ready','sensor_roots':6}
+    assert any(status.get('native_scattering',{}).get('state')=='ready' for status in statuses)
 
 
 def test_live_caustic_map_rebakes_once_per_complete_sweep(tmp_path,monkeypatch):

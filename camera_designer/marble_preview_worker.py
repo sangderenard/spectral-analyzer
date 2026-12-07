@@ -315,7 +315,8 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
               native_camera: dict | None = None,
               native_geometry_stats: dict | None = None,
               native_bounce_diagnostic: dict | None = None,
-              native_white_lines: np.ndarray | None = None) -> dict:
+              native_white_lines: np.ndarray | None = None,
+              native_scatter_image: np.ndarray | None = None) -> dict:
     if native_sensor_image is None:
         from OpenGL.GL import GL_TEXTURE_2D, GL_RGBA, GL_FLOAT, glBindTexture, glGetTexImage, glFinish
     elif transport != "fixed:3":
@@ -362,6 +363,14 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
                     coverage = sampled.copy() if coverage is None else coverage & sampled
         nir = layers[6] if transport == "fixed:8" else layers[3] if transport == "fixed:4" else None
         linear = np.stack(layers[:3], axis=2)
+        if native_scatter_image is not None:
+            scatter = np.asarray(native_scatter_image, np.float32)
+            if (scatter.shape != linear.shape or not np.isfinite(scatter).all()
+                    or np.any(scatter < 0)):
+                raise ValueError('native live scattering must match finite nonnegative film channels')
+            linear += scatter
+            if coverage is not None:
+                coverage |= np.any(scatter > 0, axis=2)
         # Preserve raw sensor values. Color characterization precedes all
         # preview tone/gamma operations and is never applied to the HDR twice.
         if transport == "fixed:8":
@@ -899,12 +908,23 @@ def run(payload: Path, config_path: Path, output: Path, *,
         pbr = np.asarray(saved["pbr"], np.float32)
         from camera_designer.studio_volume_extinction import from_payload
         volume_extinction = from_payload(config, saved)
+    live_medium = None
+    live_scatter_radius = None
+    if config.get('participating_medium') is not None and camera_estimator != 'native-t5':
+        if (not config.get('live') or transport != 'fixed:3' or
+                surface_transport is None or cooperative or tiles or
+                receive_light_field or response_requested or dynamic_scene_receiver is not None or
+                volume_extinction is not None):
+            raise ValueError('live participating medium needs one corrected fixed:3 Studio sensor without another volume or field')
+        from camera_designer.studio_volume_extinction import studio_t5_medium_from_config
+        live_medium, live_scatter_radius = studio_t5_medium_from_config(config)
+        volume_extinction = live_medium.extinction
+        effective_config['participating_medium_field'] = live_medium.metadata()
     if volume_extinction is not None and config.get('light_field_internal_media',False):
         raise ValueError('internal directional recording with ExtinctionGrid requires joint attenuation integration')
     if volume_extinction is not None:
         effective_config['volume_extinction_field'] = volume_extinction.metadata()
-    if config.get('participating_medium') is not None and camera_estimator != 'native-t5':
-        raise ValueError('participating medium requires native T5 Studio camera')
+        _atomic_json(output / 'effective_config.json', effective_config)
 
     preparation_start = time.monotonic()
     from camera_designer.studio_photo_geometry import (
@@ -1622,6 +1642,18 @@ def run(payload: Path, config_path: Path, output: Path, *,
         if live:
             from camera_designer.marble_live_worker import run_live_sensor
             accumulator = sensor(0)
+            native_scattering = None
+            if live_medium is not None:
+                from camera_designer.studio_live_scattering import NativeLiveScattering
+                native_scattering = NativeLiveScattering(
+                    scene_provider=lambda: (scene, sphere_regions),
+                    wavelengths=wavelengths, medium=live_medium,
+                    kernel_radius_m=live_scatter_radius,
+                    film_response=film_response, max_bounces=max_bounces,
+                    width=width, height=height,
+                    placed_lenses=placed_lenses, placed_prisms=placed_prisms,
+                    aperture_graph=aperture_graph,
+                    seed=int(config.get('emitter_sampling', {}).get('seed', 42)))
             dynamic_reader = None
             if dynamic_scene_receiver is not None:
                 # Bind to this worker's actual loaded config, material rows,
@@ -1637,13 +1669,18 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 if dynamic_reader is not None:raise ValueError('fresh source populations with dynamic subject updates require a new candidate')
                 def refresh_sources(index,ray_jobs):
                     return install_source_population(renderer,state,accumulator,scene,wavelengths,source_settings,index,ray_jobs=ray_jobs)
-            return run_live_sensor(accumulator, renderer, state, output, digest,
-                                   config, preparation, _snapshot, _atomic_json,
-                                   max_epochs=max_epochs,
-                                   update_camera_geometry=update_camera_geometry,
-                                   dynamic_scene_reader=dynamic_reader,
-                                   refresh_sources=refresh_sources,
-                                   rebake_photons=rebake_photons if photon_map is not None else None)
+            try:
+                return run_live_sensor(accumulator, renderer, state, output, digest,
+                                       config, preparation, _snapshot, _atomic_json,
+                                       max_epochs=max_epochs,
+                                       update_camera_geometry=update_camera_geometry,
+                                       dynamic_scene_reader=dynamic_reader,
+                                       refresh_sources=refresh_sources,
+                                       rebake_photons=rebake_photons if photon_map is not None else None,
+                                       native_scattering=native_scattering)
+            finally:
+                if native_scattering is not None:
+                    native_scattering.close()
         windows = list(tile_windows(tiles)) if tiles else [None] * total_frames
         for work_index, window in enumerate(windows):
             frame_index = 0 if tiles else work_index

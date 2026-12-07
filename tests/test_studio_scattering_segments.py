@@ -37,11 +37,14 @@ def test_real_native_t5_slice_adds_only_authored_scattering():
         scene, wavelengths, None, roots,
         participating_medium=ParticipatingMedium(grid, 0., 0.),
         scatter_kernel_radius_m=.05, **kwargs)
-    scattered, receipt = render_native_t5_sensor(
+    scattered, receipt, scatter_only = render_native_t5_sensor(
         scene, wavelengths, None, roots,
         participating_medium=ParticipatingMedium(grid, .9, 0.),
-        scatter_kernel_radius_m=.05, **kwargs)
+        scatter_kernel_radius_m=.05, return_scatter=True, **kwargs)
     np.testing.assert_array_equal(zero, plain)
+    assert scatter_only.shape == scattered.shape
+    assert np.max(scatter_only) > 0
+    np.testing.assert_allclose(scattered - scatter_only, dark_scatter, atol=1e-6)
     assert np.max(plain - dark_scatter) > 0
     assert np.all(dark_scatter <= plain + 1e-7)
     assert np.max(scattered - dark_scatter) > 0

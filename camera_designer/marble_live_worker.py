@@ -28,7 +28,7 @@ def _scheduler_control(control, generation, state):
 def run_live_sensor(accumulator, renderer, field, output, digest, config,
                     preparation, snapshot, atomic_json, *, max_epochs=None,
                     update_camera_geometry=None, dynamic_scene_reader=None, refresh_sources=None,
-                    rebake_photons=None):
+                    rebake_photons=None, native_scattering=None):
     live = config["live"]
     from camera_designer.studio_forward_field import ForwardFieldPublisher, validate_receive_light_field
     field_publisher = ForwardFieldPublisher(output, digest) if validate_receive_light_field(config) else None
@@ -44,6 +44,8 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
     accumulator.set_history(live["history_samples"], checkpoint=live.get("checkpoint", False))
     accumulator._aspect = live["aspect"]
     camera = config.get("camera")
+    if native_scattering is not None:
+        native_scattering.request(camera)
     started = time.monotonic()
     last_control = last_snapshot = started - 1
     epoch = 0
@@ -143,6 +145,8 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
                     # the same revision before any ray uses the new view.
                     if update_camera_geometry is not None:
                         update_camera_geometry(camera, accumulator)
+                    if native_scattering is not None:
+                        native_scattering.request(camera)
                     accumulator.set_camera(camera["eye_m"], camera["target_m"],
                                            fov_deg=camera["fov_degrees"])
                     accumulator.set_lens(aperture_radius=camera["aperture_radius_m"],
@@ -243,11 +247,14 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
         # sampled black. Publish partial sweeps so new coverage can grow over
         # the UI; clear() prevents pixels from the old camera surviving reset.
         if now - last_snapshot >= .25:
+            scatter_image, scatter_status = (native_scattering.poll() if native_scattering is not None
+                                             else (None, None))
             status = snapshot(accumulator, output, digest, epoch % 900000, now-started,
                               preparation, rays, sensor_sites,
                               transport="fixed:3", gamma=config.get("gamma",1),
                               film_response=config.get("film_response"),
-                              display_params=live.get("display"), publish_status=False)
+                              display_params=live.get("display"), publish_status=False,
+                              native_scatter_image=scatter_image)
             status.update(state="live", epoch=epoch, live_revision=revision,
                           device_limits=getattr(accumulator,"_device_limits",None),
                           scheduler_generation=scheduler_generation,scheduler_state=scheduler_state,
@@ -269,6 +276,7 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
                           width=accumulator._w,height=accumulator._h)
             if config.get('surface_transport') is not None:status['surface_transport']=config['surface_transport']
             if photon_pass is not None:status['caustic_photons']=dict(photon_pass)
+            if scatter_status is not None:status['native_scattering']=scatter_status
             if field.get("response_components") is not None:status["response_components"]=field["response_components"]
             if cooperative_pump is not None:status.update(client_work_profile=dict(cooperative_pump.profile),client_work_state='committed')
             if dynamic_scene_reader is not None and dynamic_scene_reader.ack is not None:

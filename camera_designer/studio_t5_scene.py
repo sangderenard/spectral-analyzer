@@ -373,7 +373,8 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
                             film_response: dict, max_bounces: int,
                             exposure_weight: float, seed: int,
                             participating_medium=None, scatter_kernel_radius_m=None,
-                            timeout_s: float = 420.):
+                            timeout_s: float = 420., return_scatter: bool = False,
+                            cancel_requested=None):
     """Expose one Studio shutter slice on the exact native T2/T4 T5 camera.
 
     The caller owns the canonical SourceRec12 population and the shutter
@@ -400,8 +401,9 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
             raise ValueError('native T5 scattering needs a participating medium and bounded kernel radius')
     active = roots[roots[:, 10] > 0]
     if not len(active):
-        return np.zeros((sensor_resolution, sensor_resolution, 3), np.float32), {
-            'emitter_roots': 0, 'sensor_roots': 0, 't5_fired': 0}
+        empty = np.zeros((sensor_resolution, sensor_resolution, 3), np.float32)
+        receipt = {'emitter_roots': 0, 'sensor_roots': 0, 't5_fired': 0}
+        return (empty, receipt, empty.copy()) if return_scatter else (empty, receipt)
     frequency = 299792458. / (wavelengths * 1e-6)
     lane = np.argmin(np.abs(active[:, 8, None] - frequency[None, :]), axis=1)
     if not np.allclose(active[:, 8], frequency[lane], rtol=2e-6, atol=0.):
@@ -441,6 +443,8 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         deadline = time.monotonic() + timeout_s
         scatter_chunks = []
         while True:
+            if cancel_requested is not None and cancel_requested():
+                raise InterruptedError('native Studio T5 sensor was canceled')
             active_count = tracer.in_flight_count()
             if not active_count and participating_medium is None:
                 break
@@ -471,6 +475,7 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         image = image.transpose(1, 0, 2).copy()
         receipt = {'emitter_roots': len(active), 'sensor_roots': submitted,
                    't5_fired': int(latch['t5_fired'])}
+        scatter = np.zeros_like(image) if return_scatter else None
         if participating_medium is not None and participating_medium.single_scattering_albedo > 0:
             from .marble_color_profile import response_matrix
             from .spectral_sensor_basis import FIXED3_WAVELENGTHS_NM
@@ -498,6 +503,6 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
                 'light_segments': len(packed[0]), 'camera_segments': len(packed[2]),
                 'kernel_radius_m': float(scatter_kernel_radius_m),
                 'medium': participating_medium.metadata()}
-        return image, receipt
+        return (image, receipt, scatter) if return_scatter else (image, receipt)
     finally:
         tracer.stop_pipeline()

@@ -123,6 +123,14 @@ def test_native_clear_sphere_graph_fits_index_from_exterior_points(tmp_path, mon
         response = json.loads(capsys.readouterr().out)
         assert response["ok"] is True
         np.testing.assert_allclose(response["record"]["n_real"], fit.n_real)
+        request.write_text(json.dumps({"action": "view", "record": response["record"],
+                                       "origin_local_m": (start - .02 * incoming).tolist(),
+                                       "direction_local": incoming.tolist(),
+                                       "frequency_hz": resolved.tolist()}))
+        assert main() == 0
+        view = json.loads(capsys.readouterr().out)
+        assert view["ok"] is True and all(view["valid"])
+        np.testing.assert_allclose(view["exit_point_local_m"], end, atol=2e-5)
         with pytest.raises(ValueError, match="does not cover every spectral knot"):
             fit_clear_sphere_index([folder], sphere_radius_m=.01,
                                    knot_wavelengths_nm=[405., 450., 550., 650., 700.])

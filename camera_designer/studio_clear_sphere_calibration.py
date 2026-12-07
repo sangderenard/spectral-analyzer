@@ -317,6 +317,25 @@ def main() -> int:
         request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
         if not isinstance(request, dict):
             raise ValueError("clear sphere fit request must be an object")
+        if request.get("action") == "view":
+            direction = np.asarray(request.get("direction_local"), np.float64)
+            frequency = np.asarray(request.get("frequency_hz"), np.float64)
+            if (direction.ndim != 2 or direction.shape[1] != 3
+                    or not 1 <= len(direction) <= 4096
+                    or frequency.shape != (len(direction),)):
+                raise ValueError("clear sphere view batch needs 1..4096 rays")
+            fit = ClearSphereIndexFit.from_record(request.get("record"))
+            query = fit.view_rays(request.get("origin_local_m"), direction, frequency)
+            valid = query["valid"]
+            print(json.dumps({"ok": True, "object_digest": fit.object_digest,
+                              "valid": valid.tolist(),
+                              "glass_hit": query["glass_hit"].tolist(),
+                              "exit_point_local_m": [point.tolist() if valid[i] else None
+                                                     for i, point in enumerate(query["exit_point_local_m"])],
+                              "exit_direction_local": [ray.tolist() if valid[i] else None
+                                                       for i, ray in enumerate(query["exit_direction_local"])]},
+                             allow_nan=False))
+            return 0
         runs = request.get("run_folders")
         if not isinstance(runs, list) or not 1 <= len(runs) <= 64:
             raise ValueError("clear sphere fit needs 1..64 native runs")

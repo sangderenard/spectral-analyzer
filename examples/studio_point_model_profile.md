@@ -102,6 +102,18 @@ exit changed, but also 3,472 paired roots whose strongest forward exit did
 not change. Contact on any branch is a safe broad candidate signal in this
 sample; it is not an accurate decision to modify the dominant branch.
 
+`examples/studio_sphere_branch_lineage.py` follows native path parent IDs to
+the chosen exit observation. On that *specific* strongest forward branch,
+497 of 499 changed rays touched a bubble, while none of the 6,077 unchanged
+rays did. The two remaining image changes (source roots 931 and 1165) are
+branch-ranking changes: the clear sphere's strongest exit had powers 0.407
+and 0.341, respectively, while its untouched runner-up had powers 0.274 and
+0.329. In the bubbly scene that runner-up became strongest with its original
+exit coordinate and power. The measured branch graph thus explains the
+apparently missed contact without inventing a correction. There were 72
+distinct bubble-contact signatures on paired dominant branches, each crossing
+at most four cavities in this scan.
+
 The next model test must associate exits by branch lineage or other verified
 continuity before fitting a local residual. The untouched native archives
 retain every branch; strongest-forward selection is limited to this readable

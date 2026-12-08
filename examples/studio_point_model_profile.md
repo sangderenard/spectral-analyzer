@@ -77,6 +77,39 @@ etendue rejections, nine insufficient optical-path-chart spans, and seven
 accepted fits. This directly explains why more raw samples did not produce
 more supported output with the current single-nearest-anchor method.
 
+## Held-out residual test (2026-12-07)
+
+`examples/studio_sphere_residual_trial.py` verifies that each clear/bubbly
+pair has byte-identical native source roots, then compares the 32x32 by
+nine-direction training scan with the separate 128x128 central-direction
+native scan. The exact clear-sphere result is the prescribed baseline. A
+nearest-neighbor residual is applied only when the nearest training ray's
+strongest forward exit changed by more than 0.1 mm. This is an intentionally
+simple measured control, not the proposed final branch-aware model.
+
+Of 12,701 paired forward test rays, 967 changed by over 0.1 mm. The nearest
+residual selected 1,011 test rays: 747 changed rays and 264 unchanged rays.
+The target-plane RGB mean absolute error against the exact bubbly scan rose
+from **7.01** (clear baseline) to **8.28** (nearest residual) in 8-bit target
+ink values. Mean target-plane displacement error clipped at 40 mm rose from
+**2.24 mm** to **2.92 mm**. The 90th-percentile error on changed rays rose
+from **134.36 mm** to **179.59 mm**. Therefore a nearby changed sample is not
+by itself evidence that its exit belongs to the same optical branch.
+
+The native transition log marked 4,007 training roots with at least one
+branch touching a bubble. It included all 499 roots whose strongest forward
+exit changed, but also 3,472 paired roots whose strongest forward exit did
+not change. Contact on any branch is a safe broad candidate signal in this
+sample; it is not an accurate decision to modify the dominant branch.
+
+The next model test must associate exits by branch lineage or other verified
+continuity before fitting a local residual. The untouched native archives
+retain every branch; strongest-forward selection is limited to this readable
+image diagnostic. A Phong reprojection would additionally need a scene
+radiance lookup from each predicted exit point and direction. Sampling only
+the current camera color buffer cannot recover rays that point into offscreen
+or occluded scene regions.
+
 The side-by-side calibration-target image is an actual native ray result versus
 the recorded point model on a separate coarse training scan. It is not a
 Studio Phong frame or a photograph of a physical marble. The diagnostic target

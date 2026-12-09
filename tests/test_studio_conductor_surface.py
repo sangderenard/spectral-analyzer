@@ -87,12 +87,10 @@ def test_inclusive_rng_endpoint_is_finite_null_or_valid_event():
         assert np.isfinite(wo).all() and np.isfinite(w).all() and np.isfinite(vh).all()
         assert np.all(w>=0)
 
-def test_release_gate_and_engine_ranges_are_explicit(monkeypatch):
+def test_release_gate_covers_every_triangle(monkeypatch):
     import camera_designer.studio_scene_engines as engines
-    fixtures={'material_ids':[0,0,0,0],'material_engines':{'groups':[
-        {'name':'stage','engine':'dielectric','ranges':[{'start':0,'count':2}]},
-        {'name':'room','engine':'legacy','ranges':[{'start':2,'count':2}]}]}}
     monkeypatch.setattr(engines,'ADVANCED_CONDUCTOR_RUNTIME_ENABLED',False)
-    assert not engines.advanced_surface_triangles(fixtures).any()
+    assert not engines.advanced_surface_triangles(4).any()
     monkeypatch.setattr(engines,'ADVANCED_CONDUCTOR_RUNTIME_ENABLED',True)
-    assert engines.advanced_surface_triangles(fixtures).tolist()==[True,True,False,False]
+    assert engines.advanced_surface_triangles(4).tolist()==[True]*4
+    with pytest.raises(ValueError):engines.advanced_surface_triangles(-1)

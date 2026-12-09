@@ -116,8 +116,10 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     if response_lineage_out is not None:
         from .studio_response_lineage import NativeResponseLineage
         response_lineage = NativeResponseLineage(object_offset)
+    from .studio_scene_engines import advanced_surface_triangles
     scene, original_indices = append_saved_studio_mesh_to_gpu_scene(
         scene, vertices, material_ids, pbr,
+        advanced_surface_mask=advanced_surface_triangles(len(np.asarray(material_ids).reshape(-1))),
         scale_m=float(config.get("scale_m", .025)),
         center_m=config.get("object_center_m", [0, 0, .18]),
         rotation=config.get("object_rotation"),
@@ -154,7 +156,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
             emitter_profiles=fixtures.get("emitter_profiles"),
             boundary_media=fx_boundary, optical_media=fx_optics,
             optical_outside_policy=optical_outside_policy,
-            advanced_surface_mask=advanced_surface_triangles(fixtures),
+            advanced_surface_mask=advanced_surface_triangles(len(np.asarray(fixtures['material_ids']).reshape(-1))),
             wavelengths_um=wavelengths,
             spectral_emission_rgb=(transport == "fixed:3"),
             material_lineage_out=material_lineage_out,
@@ -196,8 +198,9 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     if fixtures is not None:
         engines=fixtures.get("material_engines")
         stats["scene_material_engines"] = {
-            "stage": next((g["engine"] for g in engines["groups"] if g["name"]=="stage"), "legacy") if engines else "legacy",
-            "room": next((g["engine"] for g in engines["groups"] if g["name"]=="room"), "legacy") if engines else "legacy",
+            "stage": next((g["engine"] for g in engines["groups"] if g["name"]=="stage"), "auto") if engines else "auto",
+            "room": next((g["engine"] for g in engines["groups"] if g["name"]=="room"), "auto") if engines else "auto",
+            "surface_law": "one law for subject, stage and room; Legacy engine retired",
             "closed_optical_volumes": len(engines["volumes"]) if engines else 0,
             "optical_law": "shared real-index Fresnel/Snell and spectral Beer absorption; no volume scattering",
             "advanced_conductor_enabled": ADVANCED_CONDUCTOR_RUNTIME_ENABLED,

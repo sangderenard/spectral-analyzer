@@ -34,12 +34,12 @@ def project_scene_engines(fixtures):
     return ids,np.asarray(rows,np.float32),({'version':1,'ranges':pairs} if pairs else None),({'version':1,'materials':records} if records else None)
 
 
-def advanced_surface_triangles(fixtures):
-    """Select actual engine ranges, not material-global flags."""
-    mask=np.zeros(len(fixtures['material_ids']),bool)
-    contract=fixtures.get('material_engines')
-    if contract and ADVANCED_CONDUCTOR_RUNTIME_ENABLED:
-        for group in contract['groups']:
-            if group['engine'] in ('dielectric','auto'):
-                for r in group['ranges']:mask[r['start']:r['start']+r['count']]=True
-    return mask
+def advanced_surface_triangles(count):
+    """One surface law for every Studio triangle: subject, stage and room.
+
+    The Legacy engine is retired (owner, 2026-12-08). Engine groups still own
+    closed dielectric volumes (project_scene_engines); the surface law no
+    longer depends on which group a triangle belongs to.
+    """
+    if type(count) is not int or count<0:raise ValueError('surface triangle count must be a nonnegative integer')
+    return np.full(count,ADVANCED_CONDUCTOR_RUNTIME_ENABLED,bool)

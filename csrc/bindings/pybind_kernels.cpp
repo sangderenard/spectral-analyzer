@@ -757,6 +757,7 @@ struct PyRayTracer
     bool        _gpu_skip_record_readback = false;
     bool        _capture_wave_exit_states = false;
     int         _caller_queue_bound = 0;
+    bool        _external_stage_steps = false;
     int         _wave_cohort_lanes = 32;
     double      _wave_grid_dx_m = 2e-6;
     std::string _shader_dir;
@@ -799,6 +800,7 @@ struct PyRayTracer
             cfg.gpu_skip_record_readback    = _gpu_skip_record_readback;
             cfg.capture_wave_exit_states    = _capture_wave_exit_states;
             cfg.caller_queue_bound          = _caller_queue_bound;
+            cfg.external_stage_steps        = _external_stage_steps;
             cfg.wave_cohort_lanes           = _wave_cohort_lanes;
             cfg.wave_grid_dx_m = _wave_grid_dx_m;
             cfg.sensor_mipmap_enabled = _sensor_mipmap_enabled;
@@ -1883,7 +1885,8 @@ struct PyRayTracer
         bool                 capture_wave_exit_states = false,
         double               wave_grid_dx_m = 2e-6,
         int                  caller_queue_bound = 0,
-        int                  wave_cohort_lanes = 32)
+        int                  wave_cohort_lanes = 32,
+        bool                 external_stage_steps = false)
     {
         if (!std::isfinite(wave_grid_dx_m) || wave_grid_dx_m <= 0.0)
             throw std::invalid_argument("wave_grid_dx_m must be finite and positive");
@@ -1899,12 +1902,22 @@ struct PyRayTracer
                 _gpu_all_stages  = gpu_all_stages;
                 _capture_wave_exit_states = capture_wave_exit_states;
                 _caller_queue_bound = caller_queue_bound;
+                _external_stage_steps = external_stage_steps;
                 _wave_cohort_lanes = wave_cohort_lanes;
                 _wave_grid_dx_m = wave_grid_dx_m;
                 if (!shader_dir.empty()) _shader_dir = shader_dir;
             }
         }
         (void)_get_pipeline(max_children, seed);
+    }
+
+    int step_pipeline_stage(int stage)
+    {
+        py::gil_scoped_release release;
+        std::lock_guard<std::mutex> lk(_pipeline_mu);
+        const int count = spectral_ray_stage_tick(_pipeline,stage);
+        if (count < 0) throw std::runtime_error("Native ray stage step rejected");
+        return count;
     }
 
     void configure_complex_source_modes(
@@ -7774,6 +7787,7 @@ can be bound by tag; the default keeps the Morton tag.)doc")
              py::arg("wave_grid_dx_m") = 2e-6,
              py::arg("caller_queue_bound") = 0,
              py::arg("wave_cohort_lanes") = 32,
+             py::arg("external_stage_steps") = false,
 R"doc(Force creation of the persistent ray pipeline without submitting rays.
 Use this on the display thread when the pipeline needs to share with the
 currently-bound OpenGL display context. Set capture_wave_exit_states before
@@ -7784,7 +7798,8 @@ a stage writing to a full one blocks until the caller drains it, so set it
 only when draining while rays are in flight (0 keeps them unbounded).
 wave_cohort_lanes is each arena's lane budget (RayPipelineConfig): room for
 wave_cohort_lanes / n_bands rays or coherence classes per march, allocated
-whole at arena build.)doc")
+whole at arena build. External stage steps leave CPU scheduling to the host.)doc")
+        .def("step_pipeline_stage",&PyRayTracer::step_pipeline_stage,py::arg("stage"))
         .def("configure_complex_source_modes",
              &PyRayTracer::configure_complex_source_modes,
              py::arg("ray_tags"),

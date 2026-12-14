@@ -105,7 +105,8 @@ def test_native_photo_maps_covered_camera_sites_through_saved_boundary(monkeypat
     assert np.isfinite(image).all() and image.sum() > 0
 
 
-def test_mapped_sensor_ray_enters_existing_t5_photo_path():
+@pytest.mark.parametrize("external_stage_steps", [False, True])
+def test_mapped_sensor_ray_enters_existing_t5_photo_path(external_stage_steps):
     wavelengths = np.array([.65, .55, .45])
     frequency = 299792458. / (wavelengths * 1e-6)
     triangle = np.array([[[0., -.5, -.5], [0., .5, -.5], [0., -.5, .5]]])
@@ -133,7 +134,8 @@ def test_mapped_sensor_ray_enters_existing_t5_photo_path():
     try:
         tracer.set_force_cpu_t5(True)
         tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
-                               wave_cohort_lanes=3, seed=42)
+                               wave_cohort_lanes=3, seed=42,
+                               external_stage_steps=external_stage_steps)
         sampled = tracer.sample_sensor_sweep(max_bounces=1, min_amplitude=1e-12,
                                              aperture_samples=3, seed=42)
         assert sampled["origins"].shape == (4 * 4 * 3, 3)
@@ -155,13 +157,23 @@ def test_mapped_sensor_ray_enters_existing_t5_photo_path():
                            max_bounces=1, min_amplitude=1e-12,
                            max_children=2, seed=42)
         deadline = time.monotonic() + 10.
+        stage_counts = [0, 0, 0, 0]
         while tracer.in_flight_count():
             if time.monotonic() >= deadline:
                 raise TimeoutError("mapped native T5 paths did not exhaust")
-            time.sleep(.001)
+            if external_stage_steps:
+                for index in range(4):
+                    stage_counts[index] += tracer.step_pipeline_stage(index + 1)
+            else:
+                time.sleep(.001)
         tracer.signal_flash_dispatched()
         tracer.signal_sensor_dispatched()
-        tracer.join_t5()
+        if external_stage_steps:
+            assert all(stage_counts[:3])
+            assert tracer.step_pipeline_stage(5) == 1
+            assert tracer.step_pipeline_stage(5) == 0
+        else:
+            tracer.join_t5()
         image = np.asarray(tracer.get_sensor_image_linear())
         assert tracer.get_bdpt_latch_state()["t5_fired"] >= 1
         assert image.shape == (4, 4, 3)

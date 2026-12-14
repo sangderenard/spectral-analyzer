@@ -1306,6 +1306,9 @@ struct RayPipelineConfig {
     int    wave_cohort_lanes = 32;
     int    max_children     = 2;
     int    seed             = 42;
+    /* A native host drives the five CPU stages individually. No internal
+     * stage threads run, and the host must drain output between ticks. */
+    bool   external_stage_steps = false;
     /* Pipeline-wide amplitude floor. */
     double min_amplitude    = 1e-6;
     /* Bounded intent queue capacity (0 = unbounded). */
@@ -1870,6 +1873,18 @@ RayPipelineState* ray_pipeline_create(
     const RayPipelineConfig* cfg);
 
 void ray_pipeline_destroy(RayPipelineState* ps);
+
+/* Native board entry for a host-owned pipeline configured for stage steps.
+ * Stage is 1 (geometry) through 5 (connection). Positive means work was
+ * performed, zero means idle, and a negative value reports an error.
+ * Calls on one pipeline are serialized by the owning host. */
+extern "C"
+#ifdef _WIN32
+__declspec(dllexport)
+#else
+SK_API
+#endif
+int spectral_ray_stage_tick(void* pipeline, int stage);
 
 /* Non-blocking submit: push intents into the T1 input queue. */
 void ray_pipeline_submit(

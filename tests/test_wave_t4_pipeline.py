@@ -226,10 +226,12 @@ def test_wave_context_rejects_unsupported_exact_lane_count():
         tracer.ensure_pipeline(max_children=1, min_amplitude=1e-12)
 
 
-def test_empty_space_crossing_routes_through_t4():
+@pytest.mark.parametrize("external_stage_steps", [False, True])
+def test_empty_space_crossing_routes_through_t4(external_stage_steps):
     tracer = _tracer(np.array([550e-9]))
     _add_arena(tracer)
-    tracer.ensure_pipeline(max_children=1, min_amplitude=1e-12)
+    tracer.ensure_pipeline(max_children=1, min_amplitude=1e-12,
+                           external_stage_steps=external_stage_steps)
     tracer.submit_rays(
         np.array([[0.0, 0.0, -0.05]]),
         np.array([[0.0, 0.0, 1.0]]),
@@ -237,7 +239,13 @@ def test_empty_space_crossing_routes_through_t4():
         max_bounces=1,
         min_amplitude=1e-12,
     )
-    _wait(tracer)
+    if external_stage_steps:
+        assert tracer.step_pipeline_stage(4) == 0
+        assert tracer.step_pipeline_stage(1) == 1
+        assert tracer.step_pipeline_stage(4) == 1
+        assert tracer.in_flight_count() == 0
+    else:
+        _wait(tracer)
     records = tracer.drain_records(16)
     assert np.asarray(records["kind"]).tolist() == [3]
     assert tracer.wave_arena_stats()[0]["generation"] == 1

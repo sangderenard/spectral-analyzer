@@ -9039,8 +9039,9 @@ struct RayPipelineState {
     }
 
     std::atomic<int>          in_flight{0};
-    /* CPU T1 intersector threads started (0 when every T1 stage is on the GPU). */
+    /* CPU T1 threads, excluding externally stepped intersectors. */
     std::atomic<int>          cpu_intersectors{0};
+    std::mt19937_64           external_material_rng;
     /* Rays held in coherent reception pools (a subset of in_flight), and the
      * latch that keeps at most one closure credit queued. */
     std::atomic<int>          reception_pooled{0};
@@ -20503,7 +20504,7 @@ static void t1_observe_boundary(
     }
 }
 
-static void pipeline_intersector(RayPipelineState& ps)
+static int pipeline_intersector(RayPipelineState& ps)
 {
     using Clock = std::chrono::high_resolution_clock;
     RayTracerState& st      = *ps.st;
@@ -20516,12 +20517,11 @@ static void pipeline_intersector(RayPipelineState& ps)
     while (true) {
         batch.clear();
         int bsz = ps.stats[0].batch_sz.load(std::memory_order_relaxed);
-        int n = ps.Q_intent.pop_batch_exclusive_priority(
-            batch,
-            bsz,
-            [](const RayIntent& ri) { return ri.priority; },
-            1.0f);
-        if (n == 0) break;
+        const auto priority = [](const RayIntent& ri) { return ri.priority; };
+        const int n = ps.cfg.external_stage_steps
+            ? ps.Q_intent.drain_exclusive_priority(batch,bsz,priority)
+            : ps.Q_intent.pop_batch_exclusive_priority(batch,bsz,priority);
+        if (n == 0) return 0;
 
         auto t0 = Clock::now();
         out_batch.clear();
@@ -20950,12 +20950,13 @@ static void pipeline_intersector(RayPipelineState& ps)
         ps.stats[0].record(n,
             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
             ps.Q_intent.size());
+        if (ps.cfg.external_stage_steps) return n;
     }
 }
 
 /* ── T2: refiner ──────────────────────────────────────────────────────────── */
 
-static void pipeline_refiner(RayPipelineState& ps)
+static int pipeline_refiner(RayPipelineState& ps)
 {
     using Clock = std::chrono::high_resolution_clock;
     RayTracerState& st = *ps.st;
@@ -20964,12 +20965,11 @@ static void pipeline_refiner(RayPipelineState& ps)
     while (true) {
         batch.clear();
         int bsz = ps.stats[1].batch_sz.load(std::memory_order_relaxed);
-        int n   = ps.Q_hit.pop_batch_exclusive_priority(
-            batch,
-            bsz,
-            [](const HitRecord& hr) { return hr.ray.priority; },
-            1.0f);
-        if (n == 0) break;
+        const auto priority = [](const HitRecord& hr) { return hr.ray.priority; };
+        const int n = ps.cfg.external_stage_steps
+            ? ps.Q_hit.drain_exclusive_priority(batch,bsz,priority)
+            : ps.Q_hit.pop_batch_exclusive_priority(batch,bsz,priority);
+        if (n == 0) return 0;
         auto t0 = Clock::now();
 
         std::vector<RefinedHit> refined_batch;
@@ -21273,16 +21273,16 @@ static void pipeline_refiner(RayPipelineState& ps)
         ps.stats[1].record(n,
             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
             ps.Q_hit.size());
+        if (ps.cfg.external_stage_steps) return n;
     }
 }
 
 /* ── T3: material handler ─────────────────────────────────────────────────── */
 
-static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
+static int pipeline_material(RayPipelineState& ps, std::mt19937_64& rng)
 {
     using Clock = std::chrono::high_resolution_clock;
     RayTracerState& st = *ps.st;
-    std::mt19937_64 rng(rng_seed);
     std::uniform_real_distribution<double> U01(0.0, 1.0);
     std::vector<RayRecord> out_batch;
     std::vector<RayIntent> child_batch;
@@ -21335,12 +21335,11 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
     while (true) {
         batch.clear();
         int bsz = ps.stats[2].batch_sz.load(std::memory_order_relaxed);
-        int n   = ps.Q_refined.pop_batch_exclusive_priority(
-            batch,
-            bsz,
-            [](const RefinedHit& rh) { return rh.base.ray.priority; },
-            1.0f);
-        if (n == 0) break;
+        const auto priority = [](const RefinedHit& rh) { return rh.base.ray.priority; };
+        const int n = ps.cfg.external_stage_steps
+            ? ps.Q_refined.drain_exclusive_priority(batch,bsz,priority)
+            : ps.Q_refined.pop_batch_exclusive_priority(batch,bsz,priority);
+        if (n == 0) return 0;
         auto t0 = Clock::now();
         out_batch.clear();
         child_batch.clear();
@@ -21924,6 +21923,7 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         ps.stats[2].record(n,
             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
             ps.Q_refined.size());
+        if (ps.cfg.external_stage_steps) return n;
     }  /* end while pop_batch */
 }
 
@@ -21945,11 +21945,10 @@ static int pipeline_wave_solver_process_one_batch(RayPipelineState& ps,
      * share one march instead of trickling through one at a time. */
     int bsz = std::max(
         32, ps.stats[3].batch_sz.load(std::memory_order_relaxed));
-    int n   = ps.Q_wave.pop_batch_exclusive_priority(
-        batch,
-        bsz,
-        [](const WaveIntent& wi) { return wi.ray.priority; },
-        1.0f);
+    const auto priority = [](const WaveIntent& wi) { return wi.ray.priority; };
+    const int n = ps.cfg.external_stage_steps
+        ? ps.Q_wave.drain_exclusive_priority(batch,bsz,priority)
+        : ps.Q_wave.pop_batch_exclusive_priority(batch,bsz,priority);
     if (n == 0) return 0;
     {
         auto t0 = Clock::now();
@@ -22135,6 +22134,34 @@ int spectral_wave_t4_tick(void* pipeline)
         *static_cast<RayPipelineState*>(pipeline), batch);
 }
 
+int spectral_ray_stage_tick(void* pipeline, int stage)
+{
+    auto* ps = static_cast<RayPipelineState*>(pipeline);
+    if (!ps || !ps->cfg.external_stage_steps || stage < 1 || stage > 5)
+        return SK_ERR_DIM_MISMATCH;
+    try {
+        switch (stage) {
+        case 1: return pipeline_intersector(*ps);
+        case 2: return pipeline_refiner(*ps);
+        case 3: return pipeline_material(*ps,ps->external_material_rng);
+        case 4: return spectral_wave_t4_tick(ps);
+        case 5: {
+            std::vector<int> ready;
+            if (!ps->Q_t5_ready.drain(ready,1)) return 0;
+            ps->bdpt_t5_queued.store(false,std::memory_order_release);
+            ray_pipeline_run_bdpt_connection(ps);
+            return 1;
+        }
+        }
+    } catch (const std::exception& error) {
+        fprintf(stderr,"[ray-stage] T%d: %s\n",stage,error.what());
+        return SK_ERR_DIVERGED;
+    } catch (...) {
+        return SK_ERR_DIVERGED;
+    }
+    return SK_ERR_DIM_MISMATCH;
+}
+
 /* ── Public API ───────────────────────────────────────────────────────────── */
 
 /* (Re)scan mat_cache reflectances; flag materials whose max |refl| <
@@ -22164,6 +22191,13 @@ RayPipelineState* ray_pipeline_create(
     auto* ps  = new RayPipelineState();
     ps->st    = st;
     ps->cfg   = cfg ? *cfg : RayPipelineConfig{};
+    if (ps->cfg.external_stage_steps &&
+        (ps->cfg.use_gpu_compute || ps->cfg.gpu_skip_record_readback ||
+         ps->cfg.caller_queue_bound || ps->cfg.max_intent_queue)) {
+        fprintf(stderr,"[ray-stage] external CPU stages require nonblocking native queues\n");
+        delete ps;
+        return nullptr;
+    }
 
     if (!st->studio_regions.empty() && ps->cfg.use_gpu_compute) {
         fprintf(stderr,
@@ -22484,6 +22518,10 @@ RayPipelineState* ray_pipeline_create(
     /* Pre-compute epsilon material flags before any CPU/GPU worker can consume
      * scene data.  GPU scene upload copies these flags once into ssbo_t3_meta. */
     pipeline_precompute_epsilon_flags(*ps);
+    if (ps->cfg.external_stage_steps) {
+        ps->external_material_rng.seed(base ^ 0xDEADBEEFULL);
+        return ps;
+    }
 
     /* When gpu_all_stages is requested we defer CPU T1/T2/T3 workers so the GPU
      * can take all work without competing.  They are added as a fallback below if
@@ -22499,7 +22537,10 @@ RayPipelineState* ray_pipeline_create(
         ps->workers.emplace_back([ps](){ pipeline_refiner(*ps); });
         for (int i = 0; i < n_t3; ++i) {
             uint64_t seed_i = base ^ (static_cast<uint64_t>(0xDEADBEEFULL) * static_cast<uint64_t>(i + 1));
-            ps->workers.emplace_back([ps, seed_i](){ pipeline_material(*ps, seed_i); });
+            ps->workers.emplace_back([ps, seed_i](){
+                std::mt19937_64 rng(seed_i);
+                pipeline_material(*ps,rng);
+            });
         }
     };
 

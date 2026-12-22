@@ -14,7 +14,7 @@ ROOT=Path(__file__).resolve().parents[1]
 KEYS=('fluorescent_cool_white','fluorescent_warm_white','led_cool_white','led_warm_white',
       'laser_633nm_HeNe','laser_532nm_green','laser_405nm_violet',
       'laser_450nm_blue','laser_488nm_cyan','laser_594nm_amber','laser_650nm_red',
-      'studio_calibration_nir850')
+      'studio_calibration_nir850','sodium_vapor_hps')
 
 
 def filter_transmission(filter_rgb,wavelengths_nm):
@@ -29,15 +29,25 @@ def filter_transmission(filter_rgb,wavelengths_nm):
 def named_emitter(key):
     if key not in KEYS:raise ValueError('unknown named Studio emitter profile')
     wavelengths=np.arange(380.,901. if key=='studio_calibration_nir850' else 751.,1.)
-    if key.startswith('fluorescent_') or key=='studio_calibration_nir850':
+    if key.startswith('fluorescent_') or key in ('studio_calibration_nir850','sodium_vapor_hps'):
         path=ROOT/'configs'/'lights'/f'{key}.yaml';raw=path.read_bytes();definition=yaml.safe_load(raw)
         # Same normalized Gaussian-mixture law as original LightSpec sampling.
         spec=definition['spectrum']
-        if spec.get('type')!='gaussian_peaks':raise ValueError('named fluorescent source law changed')
         density=np.zeros_like(wavelengths)
-        for peak in spec['peaks']:
-            sigma=float(peak['fwhm_nm'])/(2*math.sqrt(2*math.log(2)))
-            density+=float(peak['weight'])/sum(float(x['weight']) for x in spec['peaks'])*np.exp(-.5*((wavelengths-float(peak['nm']))/sigma)**2)/(sigma*math.sqrt(2*math.pi))
+        if spec['type']=='gaussian_peaks':
+            for peak in spec['peaks']:
+                sigma=float(peak['fwhm_nm'])/(2*math.sqrt(2*math.log(2)))
+                density+=float(peak['weight'])/sum(float(x['weight']) for x in spec['peaks'])*np.exp(-.5*((wavelengths-float(peak['nm']))/sigma)**2)/(sigma*math.sqrt(2*math.pi))
+        elif spec['type']=='lines':
+            # Deposit each spectral line in the adjacent wavelength bins,
+            # conserving both integrated power and its first moment.
+            for line in spec['lines']:
+                index=float(line['nm'])-wavelengths[0]
+                lower=math.floor(index)
+                fraction=index-lower
+                density[lower]+=float(line['weight'])*(1-fraction)
+                density[lower+1]+=float(line['weight'])*fraction
+        else: raise ValueError('unsupported named LightSpec spectrum')
         label=definition.get('description',key)
     else:
         from .emitter_profile import emitter_from_dict

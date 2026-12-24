@@ -40,6 +40,10 @@ void main() {
                        cos(vAt.x * 53.0 + uBoil * 1.3) + cos(vAt.y * 29.0 + uBoil * 0.7));
     vec2 at = vAt + wander * (0.5 * uWobble) * uPixel;
     vec2 o = uPixel * uLine * (1.0 + 0.35 * sin(vAt.x * 17.0 + vAt.y * 23.0 + uBoil));
+    // Whole pixels, from a pixel's centre. A flat surface's depth then has no second difference at all, however
+    // steeply it runs from the eye; between pixels the nearest ones are read unevenly, and a far floor inks itself.
+    at = (floor(at / uPixel) + 0.5) * uPixel;
+    o = max(floor(o / uPixel + 0.5), vec2(1.0)) * uPixel;
 
     float zc = texture(uDepth, at).r;
     float za = texture(uDepth, at - o).r;

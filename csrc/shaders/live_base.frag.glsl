@@ -67,7 +67,9 @@ out vec4 FragColor;
 float sunLit() {
     if (!uShadowEnabled) return 1.0;
     if (any(lessThanEqual(vShadow, vec3(0.0))) || any(greaterThanEqual(vShadow, vec3(1.0)))) return 1.0;
-    return texture(uSunShadowMap, vec4(vShadow.xy, uSunShadowLayer, vShadow.z - uShadowBias));
+    // A sun shadow lets 0.18 of the sun through, as Marble Studio Phong's does, so the two pictures agree in the
+    // shade when the SHADER switch turns from one to the other.
+    return mix(0.18, 1.0, texture(uSunShadowMap, vec4(vShadow.xy, uSunShadowLayer, vShadow.z - uShadowBias)));
 }
 
 vec3 wallLight(vec3 world, vec3 N) {

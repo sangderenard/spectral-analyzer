@@ -126,9 +126,11 @@ float dots(vec2 px, float pitch, float depth) {
 // One mark at this pixel: 1 where it darkens. `at` is the place on the
 // part in mark sizes, `soft` one pixel in the same measure.
 float shadeMark(int kind, vec2 px, vec2 at, float soft, float depth) {
-    if (kind == 0) return step(0.55, fract((px.x + px.y) / max(uHatchPitch, 2.0)));
-    if (kind == 1) return dots(px, max(uHatchPitch, 2.0), depth);
-    if (kind == 2) return dots(px, max(uHatchPitch * uBigDots, 2.0), depth);
+    // Under five pixels apart a dot is smaller than a pixel and the print turns to moire.
+    float pitch = max(uHatchPitch, 5.0);
+    if (kind == 0) return step(0.55, fract((px.x + px.y) / pitch));
+    if (kind == 1) return dots(px, pitch, depth);
+    if (kind == 2) return dots(px, pitch * max(uBigDots, 1.0), depth);
     float m;
     if (kind == 3) {            // leopard: broken rings, some with a spot inside
         vec2 t;
@@ -222,12 +224,20 @@ void main() {
     vec3 sky = uSkyLight ? mix(uSkyDown, uSkyUp, N.y * 0.5 + 0.5) * box.a : vec3(0.0);
     if (uWallOn && uLampsEnabled) lamps += wallLight(uEye - vToEye, N);
     vec3 light = uStudioAlbedoOnly ? vec3(1.0) : uSunColor * sun + sky + lamps;
-    float level = dot(light, vec3(0.2126, 0.7152, 0.0722)) * uExposure;
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
 
-    // Three tones. The step is one pixel wide wherever it falls.
-    float soft = fwidth(level) * 0.75 + 1e-5;
-    float tone = smoothstep(uBands.x - soft, uBands.x + soft, level)
-               + smoothstep(uBands.y - soft, uBands.y + soft, level);
+    // Three tones: 0 shade, 1 mid, 2 lit. The sun cuts them hard: its
+    // shadow's edge and the turn of a surface away from it are steps one
+    // pixel wide. Lamps and the sky fade with distance, and a step in a fade
+    // is an arc across a flat floor; their light raises the tone evenly
+    // instead, and the shade's marks thin out toward them.
+    float sunLevel = uStudioAlbedoOnly ? 1.0 : dot(uSunColor, luma) * sun * uExposure;
+    float soft = fwidth(sunLevel) * 0.75 + 1e-5;
+    float tone = smoothstep(uBands.x - soft, uBands.x + soft, sunLevel)
+               + smoothstep(uBands.y - soft, uBands.y + soft, sunLevel);
+    float roomLevel = dot(sky + lamps, luma) * uExposure;
+    tone = max(tone, clamp(roomLevel / uBands.x, 0.0, 1.0)
+                   + clamp((roomLevel - uBands.x) / (uBands.y - uBands.x), 0.0, 1.0));
     vec3 tint = mix(mix(uShadeTint, uMidTint, min(tone, 1.0)), uLitTint, max(tone - 1.0, 0.0));
 
     // The paint: the surface's colour as display values, pushed from grey,
@@ -246,7 +256,10 @@ void main() {
     float gloss = vGlow.a;
     float spark = pow(max(dot(N, normalize(uSunDir + V)), 0.0), mix(8.0, 160.0, gloss)) * gloss * sun;
     if (uEnableSpecular) color = mix(color, vec3(1.0), 0.85 * smoothstep(0.30, 0.34, spark));
-    color += 0.10 * smoothstep(0.66, 0.70, 1.0 - max(dot(N, V), 0.0)) * max(tone - 1.0, 0.0);
+    // The rim is where a rounded surface turns from the eye. A flat face has none, however low the eye looks
+    // along it: there the same test draws an arc across a floor.
+    float rounded = smoothstep(0.002, 0.02, length(fwidth(N)));
+    color += 0.10 * smoothstep(0.66, 0.70, 1.0 - max(dot(N, V), 0.0)) * max(tone - 1.0, 0.0) * rounded;
 
     // Emitting surfaces show their colour. Distance fades in four flat steps.
     if (uGlow) color = max(color, pow(clamp(vGlow.rgb, 0.0, 1.0), vec3(1.0 / 2.2)));

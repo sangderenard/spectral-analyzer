@@ -32,6 +32,7 @@ uniform samplerBuffer uPoseRows;
 uniform samplerBuffer uSurfaces;
 uniform vec3 uLampBoxLow;          // the box's low corner, metres
 uniform vec3 uLampBoxPerMetre;     // 1 / the box's size
+uniform vec3 uLampReadOff;         // how far off a surface the box is read, along its normal, in box lengths
 uniform mat4 uViewProj;            // house -> clip
 uniform mat4 uSunShadow;           // house -> the sun's shadow map clip space (orthographic)
 uniform vec3 uEye;                 // the eye, house frame
@@ -70,7 +71,7 @@ void main() {
     vToEye = toEye;
     vShadow = shadow.xyz * 0.5 + 0.5;
     // 0.2 m off the surface: a wall reads the room it faces, not the wall's inside.
-    vLampAt = (world.xyz + normal * 0.2 - uLampBoxLow) * uLampBoxPerMetre;
+    vLampAt = (world.xyz - uLampBoxLow) * uLampBoxPerMetre + normal * uLampReadOff;
     vClear = exp(-uHazeDensity * length(toEye));
     vBase = texelFetch(uSurfaces, material * 2);
     vGlow = vec4(glow.rgb * aGlowGain, glow.a);

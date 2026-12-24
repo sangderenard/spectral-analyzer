@@ -35,9 +35,10 @@ void main() {
     vec3 aim = vec3(0.0);
     float weight = 0.0;
     for (int i = 0; i < uLampCount; ++i) {
-        vec3 to = texelFetch(uLamps, i * 2).xyz - at;
+        vec4 place = texelFetch(uLamps, i * 2);   // xyz its place, w its emitter's size term
+        vec3 to = place.xyz - at;
         float r2 = dot(to, to);
-        vec3 light = texelFetch(uLamps, i * 2 + 1).rgb / (r2 + 0.05);
+        vec3 light = texelFetch(uLamps, i * 2 + 1).rgb / (r2 + place.w);
         float w = dot(light, vec3(0.2126, 0.7152, 0.0722));
         sum += light;
         aim += to * (w * inversesqrt(r2 + 1e-6));

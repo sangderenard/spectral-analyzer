@@ -48,6 +48,17 @@ uniform bool uGlow;             // emitting surfaces show their colour
 uniform bool uStudioAlbedoOnly; // the surface's colour alone, no light
 uniform bool uLinearOutput;     // scene light out, undisplayed: the lens pass exposes it
 
+// The wall projector: its lamp's light with its picture in it, on what its
+// beam reaches (Marble Studio Phong's light 1 and wallProjectionColor).
+uniform bool uWallOn;
+uniform mat4 uWallProj;            // house -> the projector's clip space (the shadow array's layer 1)
+uniform sampler2D uWallPicture;
+uniform bool uWallFlip;            // live video is held bottom row first
+uniform vec3 uWallLamp;            // the lamp's place, house frame
+uniform vec3 uWallColor;           // its colour times its strength
+uniform float uWallSoft;           // its emitter's size term, added to the squared distance
+uniform vec3 uEye;
+
 out vec4 FragColor;
 
 // The sun's lit share of this pixel: the house's own sun depth picture (a
@@ -57,6 +68,21 @@ float sunLit() {
     if (!uShadowEnabled) return 1.0;
     if (any(lessThanEqual(vShadow, vec3(0.0))) || any(greaterThanEqual(vShadow, vec3(1.0)))) return 1.0;
     return texture(uSunShadowMap, vec4(vShadow.xy, uSunShadowLayer, vShadow.z - uShadowBias));
+}
+
+vec3 wallLight(vec3 world, vec3 N) {
+    vec4 clip = uWallProj * vec4(world, 1.0);
+    if (clip.w <= 0.0 || abs(clip.z) >= clip.w) return vec3(0.0);
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = 0.5 + 0.5 * ndc.xy * vec2(1.0, -1.0);
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec3(0.0);
+    if (uWallFlip) uv.y = 1.0 - uv.y;
+    vec3 to = uWallLamp - world;
+    float r2 = max(dot(to, to), 1e-8);
+    float lit = uShadowEnabled
+        ? texture(uSunShadowMap, vec4(ndc.xy * 0.5 + 0.5, 1.0, ndc.z * 0.5 + 0.5 - uShadowBias)) : 1.0;
+    return uWallColor * texture(uWallPicture, uv).rgb
+         * (max(dot(N, to * inversesqrt(r2)), 0.0) * lit / (r2 + uWallSoft));
 }
 
 void main() {
@@ -71,6 +97,7 @@ void main() {
     vec3 aim = texture(uLampAim, vLampAt).xyz;
     vec3 lamps = uLampsEnabled ? box.rgb * (0.25 * (1.0 - length(aim)) + max(dot(N, aim), 0.0) + uLampBounce) : vec3(0.0);
     vec3 sky = uSkyLight ? mix(uSkyDown, uSkyUp, N.y * 0.5 + 0.5) * box.a : vec3(0.0);
+    if (uWallOn && uLampsEnabled) lamps += wallLight(uEye - vToEye, N);
     vec3 color = vBase.rgb * (uStudioAlbedoOnly ? vec3(1.0) : uSunColor * sun + sky + lamps);
 
     float gloss = vGlow.a;

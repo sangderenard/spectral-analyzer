@@ -48,6 +48,8 @@ out float vClear;                  // 1 near, falling to 0 in the haze
 flat out vec4 vBase;
 flat out vec4 vGlow;
 flat out float vCell;              // one value an instance, for the ink pass
+out vec3 vMarkAt;                  // the vertex on its own part, metres: shade marks stay on a part that moves
+out vec3 vMarkFacing;              // the part's own normal there
 
 void main() {
     int row = aPose * 4;
@@ -73,5 +75,7 @@ void main() {
     vBase = texelFetch(uSurfaces, material * 2);
     vGlow = vec4(glow.rgb * aGlowGain, glow.a);
     vCell = fract(dot(model[3].xyz, vec3(0.731, 0.517, 0.293)) + float(aMaterial) * 0.6180339);
+    vMarkAt = aPos * vec3(length(aPlacement[0].xyz), length(aPlacement[1].xyz), length(aPlacement[2].xyz));
+    vMarkFacing = aNorm;
     gl_Position = uViewProj * world;
 }

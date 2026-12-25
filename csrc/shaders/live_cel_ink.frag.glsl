@@ -16,6 +16,11 @@
  *                       dense or far-off detail does not clot into black
  * The pen wanders a little and its width varies; uBoil steps a few times a
  * second so the lines redraw themselves like hand animation.
+ *
+ * With a camera lens the picture is made in three steps, so that what is out of
+ * focus blurs and the ink over it stays sharp: this shader's paint and sky alone
+ * (uPart 1), the lens pass, then the lines alone over it (uPart 2). Without one
+ * it is a single pass (uPart 0).
  */
 in vec2 vAt;
 
@@ -32,10 +37,12 @@ uniform float uCellInk;     // how strong a cell line is beside an outline, 0..1
 uniform vec3 uInk;          // the line's colour, display values
 uniform vec3 uSkyLow;       // the backdrop at the bottom of the picture
 uniform vec3 uSkyHigh;      // and at the top
+uniform int uPart;          // 0 the whole picture; 1 paint and sky, no lines; 2 the lines alone, premultiplied
 
 out vec4 FragColor;
 
-void main() {
+// How much ink is on this pixel, 0..1.
+float lines() {
     vec2 wander = vec2(sin(vAt.y * 61.0 + uBoil * 1.7) + sin(vAt.x * 37.0 - uBoil),
                        cos(vAt.x * 53.0 + uBoil * 1.3) + cos(vAt.y * 29.0 + uBoil * 0.7));
     vec2 at = vAt + wander * (0.5 * uWobble) * uPixel;
@@ -68,7 +75,16 @@ void main() {
     float cell = step(0.002, abs(ca.a - cb.a) + abs(cd.a - ce.a)) * uCellInk
                * (1.0 - smoothstep(0.5 * uInkReach, uInkReach, eye));
 
+    return max(outline, max(crease, cell));
+}
+
+void main() {
+    float ink = uPart == 1 ? 0.0 : lines();
+    if (uPart == 2) {
+        FragColor = vec4(uInk * ink, ink);
+        return;
+    }
     vec4 paint = texture(uPaint, vAt);
     vec3 color = paint.rgb + (1.0 - paint.a) * mix(uSkyLow, uSkyHigh, vAt.y);
-    FragColor = vec4(mix(color, uInk, max(outline, max(crease, cell))), 1.0);
+    FragColor = vec4(mix(color, uInk, ink), 1.0);
 }

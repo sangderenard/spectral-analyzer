@@ -667,6 +667,80 @@ struct RtStudioSphere {
     int owner_triangle = -1;
 };
 
+/* World placement of a PLENS group owned by a T2 parametric context
+ * (SCALE_CONTEXT_KIND_PARAMETRIC_GROUP).  context_id < 0: the group is not
+ * owned and its payload is read in world coordinates, as before. */
+struct RtParametricContextFrame {
+    int context_id = -1;
+    V3d origin = V3d::Zero();
+    Eigen::Matrix3d world_from_lens = Eigen::Matrix3d::Identity();
+    V3d to_lens_point(const V3d& p) const { return world_from_lens.transpose() * (p - origin); }
+    V3d to_lens_vector(const V3d& v) const { return world_from_lens.transpose() * v; }
+    V3d to_world_point(const V3d& p) const { return origin + world_from_lens * p; }
+    V3d to_world_vector(const V3d& v) const { return world_from_lens * v; }
+};
+
+/* Ray differentials in double for transport (RayIntent stores them in float).
+ * Igehy, "Tracing Ray Differentials", SIGGRAPH 1999: transfer along the ray,
+ * onto a surface's tangent plane, and through reflection and refraction with
+ * the surface normal's own differential dN. */
+using RtDiff34 = Eigen::Matrix<double, 3, 4>;
+struct RtRayDifferentials {
+    RtDiff34 dP = RtDiff34::Zero();
+    RtDiff34 dD = RtDiff34::Zero();
+    bool valid = false;
+
+    static RtRayDifferentials of(const RayIntent& ri)
+    {
+        RtRayDifferentials d;
+        d.valid = ri.diff_valid != 0u;
+        if (d.valid) { d.dP = ri.dpos.cast<double>(); d.dD = ri.ddir.cast<double>(); }
+        return d;
+    }
+    void store(RayIntent& ri) const
+    {
+        ri.diff_valid = (valid && dP.allFinite() && dD.allFinite()) ? 1u : 0u;
+        if (ri.diff_valid) { ri.dpos = dP.cast<float>(); ri.ddir = dD.cast<float>(); }
+    }
+    /* Along the ray by t: dP += t dD. */
+    void advance(double t) { if (valid) dP += t * dD; }
+    /* Onto the plane through the ray's point with normal N (Igehy eq. 10):
+     * dP += dt D, dt = -(N.dP)/(N.D). */
+    void to_plane(const V3d& D, const V3d& N)
+    {
+        if (!valid) return;
+        const double dn = D.dot(N);
+        if (!(std::abs(dn) > 1e-12)) { valid = false; return; }
+        dP -= D * ((N.transpose() * dP) / dn);
+    }
+    /* Mirror reflection D' = D - 2 (D.N) N. */
+    void reflect(const V3d& D, const V3d& N, const RtDiff34& dN)
+    {
+        if (!valid) return;
+        const double ddotn = D.dot(N);
+        const Eigen::Matrix<double, 1, 4> d_ddotn = N.transpose() * dD + D.transpose() * dN;
+        dD = dD - 2.0 * (N * d_ddotn + ddotn * dN);
+    }
+    /* Refraction D' = eta D + mu N with N against D, cos_i = -D.N,
+     * cos_t = sqrt(1 - eta^2 (1 - cos_i^2)), mu = eta cos_i - cos_t. */
+    void refract(const V3d& D, const V3d& N, const RtDiff34& dN, double eta,
+                 double cos_i, double cos_t)
+    {
+        if (!valid) return;
+        if (!(cos_t > 1e-12)) { valid = false; return; }
+        const double mu = eta * cos_i - cos_t;
+        const Eigen::Matrix<double, 1, 4> dcos_i = -(N.transpose() * dD + D.transpose() * dN);
+        const Eigen::Matrix<double, 1, 4> dcos_t = (eta * eta * cos_i / cos_t) * dcos_i;
+        const Eigen::Matrix<double, 1, 4> dmu = eta * dcos_i - dcos_t;
+        dD = eta * dD + N * dmu + mu * dN;
+    }
+    void rotate(const Eigen::Matrix3d& M) { if (valid) { dP = M * dP; dD = M * dD; } }
+};
+
+/* How a T3 child left its surface, for its differentials: diffuse and GGX
+ * children are sampled, not mapped, and carry none. */
+enum class RtSpecularChild : uint8_t { None, Reflect, Refract };
+
 struct RayTracerState {
     std::vector<Triangle>       tris;
     std::vector<BVHNode>        bvh_nodes;
@@ -765,6 +839,8 @@ struct RayTracerState {
     std::vector<int>                   tri_group_parametric_kind;
     std::vector<std::vector<uint8_t>>  tri_group_parametric_payload;
     std::vector<int>                   tri_param_group_of_tri; /* tri_id -> group_id or -1 */
+    /* group_id -> T2 parametric context placement (context_id -1 = none). */
+    std::vector<RtParametricContextFrame> tri_group_context_frame;
 
     /* ── UV integrator image state ──────────────────────────────────────────
      * Each tri group with uv_image_res > 0 gets a (UV_N_HDR_CHANNELS + 5*n_bands)
@@ -1609,7 +1685,9 @@ static inline bool apply_parametric_lens_from_f32(
     bool is_backward = false,
     ParametricLensTraceInfo* trace_info = nullptr,
     const std::deque<WaveArena>* wave_arenas = nullptr,
-    int start_si = 0);
+    int start_si = 0,
+    const RtParametricContextFrame* frame = nullptr,
+    RtRayDifferentials* diff = nullptr);
 
 static inline void apply_manifold_transfer_from_payload(
     const RayTracerState& st,
@@ -4734,7 +4812,52 @@ static bool wave_context_link_topology_supported(
 int ray_tracer_add_scale_context(RayTracerState* st, RtScaleContext* ctx)
 {
     if (!st || !ctx) return SK_ERR_NULL_STATE;
+    RtParametricContextFrame t2_frame{};
+    int t2_group = -1;
+    if (ctx->context_kind == SCALE_CONTEXT_KIND_PARAMETRIC_GROUP) {
+        /* T2 parametric context: validate everything before it exists. */
+        if (ctx->scale_type != RT_SCALE_GEOMETRIC || !(ctx->radius > 0.0)
+            || !ctx->payload
+            || ctx->payload_size_bytes != static_cast<int>(14 * sizeof(double)))
+            return SK_ERR_DIM_MISMATCH;
+        const double* p = static_cast<const double*>(ctx->payload);
+        if (p[0] != 14949.0 || !(p[1] >= 0.0) || p[1] != std::floor(p[1]))
+            return SK_ERR_DIM_MISMATCH;
+        t2_group = static_cast<int>(p[1]);
+        if (t2_group >= static_cast<int>(st->tri_group_context_frame.size())
+            || st->tri_group_parametric_kind[static_cast<size_t>(t2_group)]
+                != TRI_PARAM_SURFACE_PARAMETRIC_LENS
+            || st->tri_group_parametric_payload[static_cast<size_t>(t2_group)].size()
+                < 8u * sizeof(float)
+            || st->tri_group_context_frame[static_cast<size_t>(t2_group)].context_id >= 0)
+            return SK_ERR_DIM_MISMATCH;
+        {
+            float magic = 0.0f;
+            std::memcpy(&magic,
+                st->tri_group_parametric_payload[static_cast<size_t>(t2_group)].data(),
+                sizeof(float));
+            if (magic != 14949.0f) return SK_ERR_DIM_MISMATCH;
+        }
+        t2_frame.origin = V3d(p[2], p[3], p[4]);
+        for (int c = 0; c < 3; ++c)
+            t2_frame.world_from_lens.col(c) = V3d(p[5 + 3*c], p[6 + 3*c], p[7 + 3*c]);
+        const Eigen::Matrix3d& R = t2_frame.world_from_lens;
+        if ((R.transpose() * R - Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff() > 1e-9
+            || std::abs(R.determinant() - 1.0) > 1e-9)
+            return SK_ERR_DIM_MISMATCH;
+        /* The sphere is the context's region: it must hold the group. */
+        const V3d centre(ctx->center[0], ctx->center[1], ctx->center[2]);
+        for (int t : st->tri_group_indices[static_cast<size_t>(t2_group)]) {
+            const Triangle& tri = st->tris[static_cast<size_t>(t)];
+            for (const V3d& v : {tri.v0, V3d(tri.v0 + tri.edge1), V3d(tri.v0 + tri.edge2)})
+                if ((v - centre).norm() > ctx->radius) return SK_ERR_DIM_MISMATCH;
+        }
+    }
     ctx->context_id = static_cast<int>(st->scale_contexts.size());
+    if (t2_group >= 0) {
+        t2_frame.context_id = ctx->context_id;
+        st->tri_group_context_frame[static_cast<size_t>(t2_group)] = t2_frame;
+    }
     st->scale_contexts.push_back(*ctx);
     /* Keep sorted smallest-radius-first so inner zones take priority. */
     std::sort(st->scale_contexts.begin(), st->scale_contexts.end(),
@@ -4835,6 +4958,8 @@ int ray_tracer_clear_scale_contexts(RayTracerState* st)
     if (!st) return SK_ERR_NULL_STATE;
     st->scale_contexts.clear();
     st->wave_context_links.clear();
+    for (RtParametricContextFrame& frame : st->tri_group_context_frame)
+        frame = RtParametricContextFrame{};
     return SK_OK;
 }
 
@@ -6576,6 +6701,7 @@ extern "C" SK_API int ray_tracer_register_tri_group(
     }
     st->tri_group_parametric_kind.push_back(desc->parametric_surface_kind);
     st->tri_group_parametric_payload.push_back(std::move(param_payload));
+    st->tri_group_context_frame.emplace_back();
 
     if (desc->parametric_surface_kind != TRI_PARAM_SURFACE_NONE) {
         const bool can_overwrite =
@@ -6694,6 +6820,7 @@ extern "C" SK_API int ray_tracer_clear_tri_groups(RayTracerState* st)
     st->tri_group_camera.clear();
     st->tri_group_parametric_kind.clear();
     st->tri_group_parametric_payload.clear();
+    st->tri_group_context_frame.clear();
     st->tri_param_group_of_tri.assign(st->tris.size(), -1);
     st->gid_manifold_stats.clear();
     /* UV integrator image state */
@@ -7017,8 +7144,14 @@ static BounceStepResult ray_bounce_step_bdpt(
     res.hit_pos = pos + t_hit * dir;
     res.hit_n_param = st.tris[(size_t)res.hit_tri].normal;
     apply_parametric_surface_point(st, res.hit_tri, res.hit_pos, res.hit_pos, res.hit_n_param);
-    double total_path = path_len + t_hit;
-    
+    /* Optical path: n*t at the carrying band, the T2/T4 convention. */
+    int path_band = 0;
+    for (int b = 1; b < n_bands && b < (int)amp.size(); ++b)
+        if (std::norm(amp[b]) > std::norm(amp[path_band])) path_band = b;
+    const double path_n = (current_medium_mat_idx >= 0 && n_bands > 0)
+        ? std::max(1.0, mat_n_real(st, current_medium_mat_idx, path_band)) : 1.0;
+    double total_path = path_len + path_n * t_hit;
+
     /* ─ Phase + atmospheric attenuation along segment ─ */
     for (int b = 0; b < n_bands; ++b) {
         double n_re = 1.0, n_im = 0.0;
@@ -7034,7 +7167,7 @@ static BounceStepResult ray_bounce_step_bdpt(
         }
         double atten = std::exp(-alpha * t_hit);
         double spread = is_backward ? 1.0 : 1.0 / (1.0 + total_path);
-        amp[b] *= std::polar(atten * spread, -k_medium * t_hit);
+        amp[b] *= std::polar(atten * spread, k_medium * t_hit);  /* exp(+i k n t), as T2/T4 */
     }
     
     /* ─ Field capture ─ */
@@ -7950,7 +8083,10 @@ static inline void apply_neural_mlp_from_f32(
  * absorbed (vignetted, TIR, degenerate), false if teleported successfully.
  * Optical axis is scene-X (same convention as CompoundLens). */
 #pragma optimize("", off)  /* MSVC ICE workaround: optimizer overflows on this function */
-static inline bool apply_parametric_lens_from_f32(
+/* The exact conic trace in the PLENS payload's own frame (axis +X through
+ * y = z = 0).  `frame` (may be null) is used only to bring world-space wave
+ * arenas into that frame for the interior-stop handoff. */
+static inline bool apply_parametric_lens_local(
     const RayTracerState& st,
     const float* p, int payload_bytes,
     V3d& pos, V3d& dir, VXcd& amp,
@@ -7958,7 +8094,9 @@ static inline bool apply_parametric_lens_from_f32(
     bool is_backward,
     ParametricLensTraceInfo* trace_info,
     const std::deque<WaveArena>* wave_arenas,
-    int start_si)
+    int start_si,
+    const RtParametricContextFrame* frame,
+    RtRayDifferentials* diff)
 {
     ParametricLensTraceInfo local_trace{};
     if (!p) return true;
@@ -8039,22 +8177,27 @@ static inline bool apply_parametric_lens_from_f32(
          * returns, using this same immutable payload. */
         if (is_stop && start_si == 0 && wave_arenas) {
             for (const WaveArena& arena : *wave_arenas) {
-                if (std::abs(arena.axis_z.x()) < 0.999
+                /* Arenas live in world space; the trace runs in the lens frame. */
+                const V3d a_center = frame ? frame->to_lens_point(arena.center) : arena.center;
+                const V3d a_axis_x = frame ? frame->to_lens_vector(arena.axis_x) : arena.axis_x;
+                const V3d a_axis_y = frame ? frame->to_lens_vector(arena.axis_y) : arena.axis_y;
+                const V3d a_axis_z = frame ? frame->to_lens_vector(arena.axis_z) : arena.axis_z;
+                if (std::abs(a_axis_z.x()) < 0.999
                     || std::abs(rd.x()) <= 1e-12)
                     continue;
-                if (std::abs(arena.center.x() - x_v) > arena.half_depth + 1e-6)
+                if (std::abs(a_center.x() - x_v) > arena.half_depth + 1e-6)
                     continue;
-                const double axial = rd.dot(arena.axis_z);
+                const double axial = rd.dot(a_axis_z);
                 if (std::abs(axial) <= 1e-12) continue;
                 const double sign = axial > 0.0 ? 1.0 : -1.0;
-                const V3d entry = arena.center
-                    - sign * arena.half_depth * arena.axis_z;
-                const double t = (entry - rp).dot(arena.axis_z) / axial;
+                const V3d entry = a_center
+                    - sign * arena.half_depth * a_axis_z;
+                const double t = (entry - rp).dot(a_axis_z) / axial;
                 if (t <= 2e-7 || t >= (x_v-rp.x())/rd.x()) continue;
                 const V3d crossing = rp + t*rd;
                 const V3d radial = crossing - entry;
-                const double u = radial.dot(arena.axis_x);
-                const double v = radial.dot(arena.axis_y);
+                const double u = radial.dot(a_axis_x);
+                const double v = radial.dot(a_axis_y);
                 if (std::abs(u) > arena.radius || std::abs(v) > arena.radius)
                     continue;
                 if (arena.id < 0 || arena.id >= 65535) {
@@ -8063,6 +8206,7 @@ static inline bool apply_parametric_lens_from_f32(
                 }
                 opl += n_bf*t;
                 local_trace.geom_len += t;
+                if (diff) diff->advance(t);
                 local_trace.opl = opl;
                 local_trace.pause_arena_id = arena.id;
                 local_trace.resume_si = si + 1;
@@ -8165,6 +8309,7 @@ static inline bool apply_parametric_lens_from_f32(
             opl += seg_opl;
             local_trace.geom_len += std::abs(t);
             rp  += t * rd;
+            if (diff) diff->advance(t);
         }
 
         /* Aperture/stop check. */
@@ -8196,6 +8341,7 @@ static inline bool apply_parametric_lens_from_f32(
 
         /* Exact surface normal (gradient of conic implicit). */
         V3d surf_n;
+        double grad_norm = 0.0;
         if (std::abs(R) < 1e-12) {
             surf_n = V3d(1.0, 0.0, 0.0);
         } else {
@@ -8203,10 +8349,27 @@ static inline bool apply_parametric_lens_from_f32(
             const double kp = 1.0 + k;
             const double dx = rp[0] - x_v;
             surf_n = V3d(-1.0 + kp*c*dx, c*rp[1], c*rp[2]);
-            const double nn = surf_n.norm();
-            surf_n = (nn > 1e-14) ? surf_n / nn : V3d(1.0, 0.0, 0.0);
+            grad_norm = surf_n.norm();
+            surf_n = (grad_norm > 1e-14) ? surf_n / grad_norm : V3d(1.0, 0.0, 0.0);
         }
-        if (rd.dot(surf_n) > 0.0) surf_n = -surf_n;
+        const double normal_sign = rd.dot(surf_n) > 0.0 ? -1.0 : 1.0;
+        surf_n *= normal_sign;
+        /* The differentials onto the surface's tangent plane, and the normal's
+         * differential there: the conic's gradient has Hessian
+         * diag((1+k)/R, 1/R, 1/R), so dN = (I - N N^T) sign H dP / |grad|. */
+        RtDiff34 surf_dn = RtDiff34::Zero();
+        if (diff && diff->valid) {
+            diff->to_plane(rd, surf_n);
+            if (diff->valid && std::abs(R) >= 1e-12 && grad_norm > 1e-14) {
+                const double c = 1.0 / R;
+                RtDiff34 dg = diff->dP;
+                dg.row(0) *= (1.0 + k) * c;
+                dg.row(1) *= c;
+                dg.row(2) *= c;
+                surf_dn = (Eigen::Matrix3d::Identity() - surf_n * surf_n.transpose())
+                        * (normal_sign / grad_norm) * dg;
+            }
+        }
 
         /* Vector Snell's law. */
         const double cos_i  = -rd.dot(surf_n);
@@ -8255,6 +8418,7 @@ static inline bool apply_parametric_lens_from_f32(
         V3d refr = eta * rd + (eta * cos_i - cos_t) * surf_n;
         const double rn = refr.norm();
         if (rn < 1e-14) return true;
+        if (diff) diff->refract(rd, surf_n, surf_dn, eta, cos_i, cos_t);
         rd = refr / rn;
         ev.reason = BDPT_OPT_REFRACTION;
         ev.dir_out[0] = static_cast<float>(rd.x());
@@ -8281,10 +8445,61 @@ static inline bool apply_parametric_lens_from_f32(
 
     pos = rp + rd * (EPS * 200.0);
     dir = rd;
+    if (diff) diff->advance(EPS * 200.0);
     if (trace_info) *trace_info = local_trace;
     return false;   /* teleported */
 }
 #pragma optimize("", on)
+
+/* PLENS through T2: with a T2 parametric context's frame, the ray (and every
+ * optical event it records) moves into the lens frame for the exact trace
+ * and back into the world after it.  Without one the payload is read in
+ * world coordinates, unchanged. */
+static inline bool apply_parametric_lens_from_f32(
+    const RayTracerState& st,
+    const float* p, int payload_bytes,
+    V3d& pos, V3d& dir, VXcd& amp,
+    double* path_len,
+    bool is_backward,
+    ParametricLensTraceInfo* trace_info,
+    const std::deque<WaveArena>* wave_arenas,
+    int start_si,
+    const RtParametricContextFrame* frame,
+    RtRayDifferentials* diff)
+{
+    if (!frame || frame->context_id < 0)
+        return apply_parametric_lens_local(
+            st, p, payload_bytes, pos, dir, amp, path_len, is_backward,
+            trace_info, wave_arenas, start_si, nullptr, diff);
+    V3d lens_pos = frame->to_lens_point(pos);
+    V3d lens_dir = frame->to_lens_vector(dir);
+    if (diff) diff->rotate(frame->world_from_lens.transpose());
+    const bool absorbed = apply_parametric_lens_local(
+        st, p, payload_bytes, lens_pos, lens_dir, amp, path_len, is_backward,
+        trace_info, wave_arenas, start_si, frame, diff);
+    if (diff) diff->rotate(frame->world_from_lens);
+    if (trace_info) {
+        auto world_point = [&](float* f) {
+            const V3d w = frame->to_world_point(V3d(f[0], f[1], f[2]));
+            f[0] = static_cast<float>(w.x()); f[1] = static_cast<float>(w.y()); f[2] = static_cast<float>(w.z());
+        };
+        auto world_vector = [&](float* f) {
+            const V3d w = frame->to_world_vector(V3d(f[0], f[1], f[2]));
+            f[0] = static_cast<float>(w.x()); f[1] = static_cast<float>(w.y()); f[2] = static_cast<float>(w.z());
+        };
+        for (BdptOpticalEventRecord& ev : trace_info->events) {
+            world_point(ev.pos);
+            world_vector(ev.normal);
+            world_vector(ev.dir_in);
+            world_vector(ev.dir_out);
+        }
+    }
+    if (!absorbed) {
+        pos = frame->to_world_point(lens_pos);
+        dir = frame->to_world_vector(lens_dir);
+    }
+    return absorbed;
+}
 
 /* ── apply_manifold_transfer_from_payload ───────────────────────────────────
  * Like apply_manifold_transfer() but reads directly from a raw float payload
@@ -17660,6 +17875,10 @@ static constexpr int WAVE_EXIT_INTENT_BOUND = 1 << 16;
  * room, and the push stays unbounded. */
 static void pipeline_spawn_wave_child(RayPipelineState& ps, RayIntent child)
 {
+    /* An arena's exit is a new ray of its field, not the arriving ray moved:
+     * it carries no differentials (its footprint is its share of the angular
+     * spectrum, plan step 2). */
+    child.diff_valid = 0u;
     if (child.priority > 1.0f
         || ps.cpu_intersectors.load(std::memory_order_acquire) <= 0) {
         pipeline_spawn_child(ps, std::move(child));
@@ -18071,8 +18290,10 @@ static void reception_deposit_samples(
     const WaveArena& arena,
     const std::vector<DepositSample>& samples,
     int lane0, int width, bool continuous, bool into_pad,
-    float* s_re, float* s_im, float* p_re, float* p_im, int only_b = -1)
+    float* s_re, float* s_im, float* p_re, float* p_im, int only_b = -1,
+    WaveArena::ReceptionLedger* tube_ledger = nullptr, int tube_booked = 0)
 {
+    /* tube_ledger: books the declared tubes of samples [0, tube_booked). */
     /* only_b >= 0: deposit class lane only_b alone, into planes s_re.. as lane 0
      * (a join plane holds one lane at a time). */
     const int m = static_cast<int>(samples.size());
@@ -18100,13 +18321,19 @@ static void reception_deposit_samples(
         py[static_cast<size_t>(i)] = (local.y() + oy) / arena.dx;
     }
     /* A class whose every sample declares its bundle's tube (RayBundleContract)
-     * uses it: the tube per ray at arrival is (a0 + L^2 w) / |cos|, a0 the
-     * emitting area per ray, w the solid angle per ray, L the optical path
-     * from the emitter, |cos| the obliquity on the window. This is the
-     * free-space law: optics between emitter and window change the tube and
-     * are not followed (no tangent map is carried). */
+     * uses it, a0 the emitting area per ray and w the solid angle per ray.
+     * A ray carrying its differentials (RayIntent::dpos/ddir, the tangent map
+     * from its launch through T1, T2 and specular T3) has the tube
+     * |det A| a0 + |det B| w on the window, A and B its position and
+     * direction columns moved onto the window plane and read on axis_x /
+     * axis_y: the optics between emitter and window are followed.  A ray
+     * without them (GPU-produced, handed over mid-path) has the free-space
+     * law (a0 + L^2 w) / |cos|, L the optical path from the emitter, |cos|
+     * the obliquity on the window; the two agree in free space. */
     thread_local std::vector<double> declared;
+    thread_local std::vector<uint8_t> mapped;
     declared.assign(static_cast<size_t>(m), 0.0);
+    mapped.assign(static_cast<size_t>(m), 0u);
     bool all_declared = m > 0;
     double declared_mean = 0.0;
     for (int i = 0; i < m && all_declared; ++i) {
@@ -18115,13 +18342,34 @@ static void reception_deposit_samples(
         const double a0 = sample.jones.tube_area_m2, w = sample.jones.tube_solid_angle_sr;
         const double obliquity = std::abs(ray.dir.dot(arena.axis_z));
         if (!(a0 > 0.0 || w > 0.0) || !(obliquity > 1.0e-6)) { all_declared = false; break; }
-        const double L = std::max(0.0, ray.path_len);
-        const double cells = (a0 + L * L * w) / obliquity / (arena.dx * arena.dx);
+        double cells = 0.0;
+        if (ray.diff_valid) {
+            RtRayDifferentials d = RtRayDifferentials::of(ray);
+            d.to_plane(ray.dir, arena.axis_z);
+            if (!d.valid) { all_declared = false; break; }
+            const Eigen::Matrix<double, 1, 4> on_x = arena.axis_x.transpose() * d.dP;
+            const Eigen::Matrix<double, 1, 4> on_y = arena.axis_y.transpose() * d.dP;
+            const double det_a = std::abs(on_x(0) * on_y(1) - on_x(1) * on_y(0));
+            const double det_b = std::abs(on_x(2) * on_y(3) - on_x(3) * on_y(2));
+            cells = (det_a * a0 + det_b * w) / (arena.dx * arena.dx);
+            mapped[static_cast<size_t>(i)] = 1u;
+        } else {
+            const double L = std::max(0.0, ray.path_len);
+            cells = (a0 + L * L * w) / obliquity / (arena.dx * arena.dx);
+        }
         if (!(cells > 0.0) || !std::isfinite(cells)) { all_declared = false; break; }
         declared[static_cast<size_t>(i)] = cells;
         declared_mean += cells / m;
     }
     double sigma = 3.0;
+    if (all_declared && tube_ledger) {
+        for (int i = 0; i < std::min(m, tube_booked); ++i) {
+            ++tube_ledger->tube_samples;
+            tube_ledger->tube_samples_mapped += mapped[static_cast<size_t>(i)];
+            tube_ledger->tube_area_sum_m2 +=
+                declared[static_cast<size_t>(i)] * arena.dx * arena.dx;
+        }
+    }
     if (all_declared) {
         sigma = std::max(1.0, std::sqrt(declared_mean));
     } else if (m > 1) {
@@ -18215,7 +18463,8 @@ static void reception_deposit(
     const std::vector<ReceptionItem>& items,
     int begin, int end, int lane0, int width, bool continuous,
     float* s_re, float* s_im, float* p_re, float* p_im,
-    const std::vector<DepositSample>* halo = nullptr)
+    const std::vector<DepositSample>* halo = nullptr,
+    WaveArena::ReceptionLedger* tube_ledger = nullptr)
 {
     thread_local std::vector<DepositSample> samples;
     samples.clear();
@@ -18228,7 +18477,7 @@ static void reception_deposit(
     }
     if (halo) samples.insert(samples.end(), halo->begin(), halo->end());
     reception_deposit_samples(arena, samples, lane0, width, continuous, halo != nullptr,
-                              s_re, s_im, p_re, p_im);
+                              s_re, s_im, p_re, p_im, -1, tube_ledger, end - begin);
 }
 
 static void reception_record(
@@ -18742,7 +18991,7 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena,
                 halo = &halos[h];
             }
             reception_deposit(arena, pending, items, classes[c].first, classes[c].second,
-                              lane0, width, continuous, s_re, s_im, p_re, p_im, halo);
+                              lane0, width, continuous, s_re, s_im, p_re, p_im, halo, &ledger);
         }
         arena.progress = {};
         wave_arena_measure_all(arena);
@@ -20092,6 +20341,11 @@ static void pipeline_intersector(RayPipelineState& ps)
             double t_wave = 1e18;
             int open_id = -1;
             double t_open = 1e18;
+            /* At one crossing the order is T4 > T2 > T1 (owner, 2026-12-04):
+             * an arena entry at exactly the triangle hit's distance is the
+             * arena's, so the limit admits t_hit itself; between arenas a tie
+             * keeps the first. */
+            const double t_hit_inclusive = std::nextafter(t_hit, 1e300);
             for (int ai = 0; ai < (int)ps.arenas.size(); ++ai) {
                 const WaveArena& arena = ps.arenas[static_cast<size_t>(ai)];
                 double candidate = 0.0;
@@ -20099,7 +20353,8 @@ static void pipeline_intersector(RayPipelineState& ps)
                     /* A join's opening holds a ray only where it crosses the open
                      * part of the obstacle: a ray onto a blade meets the blade. */
                     if (wave_arena_entry_distance(
-                            arena, pos0, dir, std::min(t_open, t_hit), candidate)) {
+                            arena, pos0, dir,
+                            open_id >= 0 ? t_open : t_hit_inclusive, candidate)) {
                         const V3d at = wave_arena_to_local(arena, pos0 + candidate * dir);
                         if (wave_arena_open_distance(arena, at.x(), at.y()) > 0.0) {
                             t_open = candidate;
@@ -20109,7 +20364,8 @@ static void pipeline_intersector(RayPipelineState& ps)
                     continue;
                 }
                 if (wave_arena_entry_distance(
-                        arena, pos0, dir, std::min(t_wave, t_hit), candidate)) {
+                        arena, pos0, dir,
+                        wave_id >= 0 ? t_wave : t_hit_inclusive, candidate)) {
                     t_wave = candidate;
                     wave_id = ai;
                 }
@@ -20150,7 +20406,6 @@ static void pipeline_intersector(RayPipelineState& ps)
 
             const double t_event = wave_id >= 0 ? t_wave : t_hit;
             const V3d event_pos  = pos0 + t_event * dir;
-            const double tot_len = intent.path_len + t_event;
             VXcd amp_prop        = intent.amp;
             const int nb         = std::min((int)amp_prop.size(), st.n_bands);
             const bool authored_regions = !st.studio_regions.empty();
@@ -20165,6 +20420,18 @@ static void pipeline_intersector(RayPipelineState& ps)
             }
             const int segment_base = authored_regions
                 ? segment_medium.base_material : intent.medium_mat_idx;
+
+            /* path_len is optical path length in every stage (T2 adds n*t
+             * per glass segment, T4 adds distance*n): the segment adds n*t
+             * at the ray's carrying band, the band T2 also uses. */
+            int path_band = 0;
+            for (int b = 1; b < nb; ++b)
+                if (std::norm(amp_prop[b]) > std::norm(amp_prop[path_band]))
+                    path_band = b;
+            double path_n = 1.0;
+            if (segment_base >= 0 && nb > 0)
+                path_n = std::max(1.0, mat_n_real_for_ray(st, segment_base, path_band, intent));
+            const double tot_len = intent.path_len + path_n * t_event;
 
             for (int b = 0; b < nb; ++b) {
                 double n_re = 1.0, n_im = 0.0;
@@ -20186,7 +20453,10 @@ static void pipeline_intersector(RayPipelineState& ps)
                  * are not culled by the amplitude threshold before reaching the
                  * scene emitters on the far side of the lens stack. */
                 double spread = ((intent.color_flag & 1u) != 0u) ? 1.0 : 1.0 / (1.0 + tot_len);
-                amp_prop[b] *= std::polar(atten * spread, -k_med * t_event);
+                /* exp(+i k n t): the convention of T2 (OPL phase), T4 (the
+                 * angular-spectrum transfer), the RS kernel and the coherent
+                 * accumulator, so phase is continuous across stages. */
+                amp_prop[b] *= std::polar(atten * spread, k_med * t_event);
             }
 
             if (st.camera_field_grid)
@@ -20199,6 +20469,8 @@ static void pipeline_intersector(RayPipelineState& ps)
                 wi.ray.pos = event_pos;
                 wi.ray.amp = amp_prop;
                 wi.ray.path_len = tot_len;
+                if (wi.ray.diff_valid)
+                    wi.ray.dpos += static_cast<float>(t_event) * wi.ray.ddir;
                 wi.ray.interaction_flags |= (1u << SCALE_CONTEXT_KIND_WAVE_HELMHOLTZ);
                 wi.arena_id = wave_id;
                 wi.complex.frequency_hz = wi.ray.spectral_frequency_hz;
@@ -20223,6 +20495,8 @@ static void pipeline_intersector(RayPipelineState& ps)
             if (authored_regions) hr.ray.medium_mat_idx = segment_base;
             hr.ray.amp           = amp_prop;
             hr.ray.path_len      = tot_len;
+            if (hr.ray.diff_valid)
+                hr.ray.dpos += static_cast<float>(t_hit) * hr.ray.ddir;
             hr.seg_start         = pos0;
             hr.incoming_dir      = dir;
             hr.path_at_seg_start = intent.path_len;
@@ -20451,12 +20725,22 @@ static void pipeline_refiner(RayPipelineState& ps)
                     bool absorbed = false;
                     ParametricLensTraceInfo lens_trace{};
                     bool lens_trace_valid = false;
+                    const RtParametricContextFrame* t2_frame = nullptr;
+                    /* T1 left the differentials at the hit; T2 refracts them. */
+                    RtRayDifferentials t2_diff = RtRayDifferentials::of(hr.ray);
                     const float magic = mpp[0];
                     if (magic == 14948.0f) {
                         /* Deferred MLP transport: absorb rather than fabricate
                          * an optical transform without reversible metadata. */
                         absorbed = true;
                     } else if (magic == 14949.0f) {
+                        /* A T2 parametric context owning this group places
+                         * the lens in the world; otherwise world coordinates. */
+                        const int lens_group = st.tri_param_group_of_tri[(size_t)hr.hit_tri];
+                        t2_frame = (lens_group >= 0
+                                && (size_t)lens_group < st.tri_group_context_frame.size()
+                                && st.tri_group_context_frame[(size_t)lens_group].context_id >= 0)
+                            ? &st.tri_group_context_frame[(size_t)lens_group] : nullptr;
                         absorbed = apply_parametric_lens_from_f32(
                             st, mpp, nb_mfld, tpos, tdir, tamp, &tpl,
                             hr.ray.bdpt_stream == BDPT_SIDE_SENSOR
@@ -20465,7 +20749,8 @@ static void pipeline_refiner(RayPipelineState& ps)
                             &lens_trace,
                             hr.ray.lens_resume_si < 0 ? &ps.arenas : nullptr,
                             hr.ray.lens_resume_si < 0
-                                ? 0 : hr.ray.lens_resume_si);
+                                ? 0 : hr.ray.lens_resume_si,
+                            t2_frame, &t2_diff);
                         lens_trace_valid = true;
                     } else if (magic == 14946.0f || magic == 14947.0f ||
                                magic == 14950.0f || magic == 14951.0f) {
@@ -20535,6 +20820,7 @@ static void pipeline_refiner(RayPipelineState& ps)
                         wi.ray.path_len = tpl;
                         wi.ray.lens_resume_hit_tri = hr.hit_tri;
                         wi.ray.lens_resume_si = lens_trace.resume_si;
+                        t2_diff.store(wi.ray);
                         wi.ray.interaction_flags |=
                             (1u << SCALE_CONTEXT_KIND_WAVE_HELMHOLTZ);
                         wi.arena_id = lens_trace.pause_arena_id;
@@ -20574,6 +20860,13 @@ static void pipeline_refiner(RayPipelineState& ps)
                     ri.amp            = std::move(tamp);
                     ri.path_len       = tpl;
                     ri.medium_mat_idx = -1;
+                    t2_diff.store(ri);
+                    /* The transfer out of a T2 parametric context is flagged;
+                     * path_len (OPL) gives its time of flight, launch_time +
+                     * path_len / speed_m_s. */
+                    if (t2_frame)
+                        ri.interaction_flags |=
+                            (1u << SCALE_CONTEXT_KIND_PARAMETRIC_GROUP);
                     if (hr.ray.lens_resume_si < 0) {
                         ri.bounce += 1;
                         ri.bounces_left =
@@ -20895,11 +21188,43 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
 
         /* Helper: build a child RayIntent from the current hit. */
         auto make_child = [&](const V3d& new_dir, const VXcd& new_amp,
-                              int new_medium = -2) -> RayIntent {
+                              int new_medium = -2,
+                              RtSpecularChild specular = RtSpecularChild::None,
+                              double eta = 1.0) -> RayIntent {
             static constexpr double RAY_ORIGIN_EPS = 2.0e-4;
             RayIntent ri      = hr.ray;
             const double origin_eps = st.studio_regions.empty()
                 ? RAY_ORIGIN_EPS : studio_region_epsilon(rh.refined_pos);
+            /* Differentials through a specular event: onto the tangent plane,
+             * then reflected or refracted with the normal's differential --
+             * zero on a flat triangle, (I - N N^T) dP / r on a Studio sphere.
+             * A refined parametric surface's curvature is not carried here,
+             * so its children carry none. */
+            {
+                RtRayDifferentials d = RtRayDifferentials::of(hr.ray);
+                if (specular == RtSpecularChild::None || rh.was_parametric) d.valid = false;
+                if (d.valid) {
+                    d.to_plane(in_dir, hit_n);
+                    RtDiff34 dn = RtDiff34::Zero();
+                    for (const auto& sphere : st.studio_spheres)
+                        if (sphere.owner_triangle == hr.hit_tri && sphere.radius > 0.0) {
+                            const V3d outward = (rh.refined_pos - sphere.center).normalized();
+                            const double side = outward.dot(hit_n) >= 0.0 ? 1.0 : -1.0;
+                            dn = (Eigen::Matrix3d::Identity() - hit_n * hit_n.transpose())
+                               * (side / sphere.radius) * d.dP;
+                        }
+                    if (specular == RtSpecularChild::Reflect) {
+                        d.reflect(in_dir, hit_n, dn);
+                    } else {
+                        const double cos_i = -in_dir.dot(hit_n);
+                        const double sin2_t = eta * eta * std::max(0.0, 1.0 - cos_i * cos_i);
+                        if (sin2_t >= 1.0) d.valid = false;
+                        else d.refract(in_dir, hit_n, dn, eta, cos_i, std::sqrt(1.0 - sin2_t));
+                    }
+                    d.advance(origin_eps);
+                }
+                d.store(ri);
+            }
             ri.pos            = rh.refined_pos + origin_eps * new_dir.normalized();
             ri.dir            = new_dir;
             ri.amp            = new_amp;
@@ -21156,7 +21481,7 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                     emit_scatter(reflect_dir, ra, BDPT_DOMAIN_SOLID_ANGLE,
                                  static_cast<float>(R0), static_cast<float>(R0),
                                  BDPT_PDF_FLAG_DELTA_SPECULAR | BDPT_PDF_FLAG_SPLIT);
-                    enqueue_child(make_child(reflect_dir, ra));
+                    enqueue_child(make_child(reflect_dir, ra, -2, RtSpecularChild::Reflect));
                 }
                 /* One transmitted child per active, non-TIR band. */
                 for (int b = 0; b < nb; ++b) {
@@ -21179,14 +21504,15 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                                  static_cast<float>(1.0 - Rb),
                                  static_cast<float>(1.0 - Rb_rev),
                                  BDPT_PDF_FLAG_DELTA_SPECULAR | BDPT_PDF_FLAG_SPLIT);
-                    enqueue_child(make_child(refracted_b, ta, new_med));
+                    enqueue_child(make_child(refracted_b, ta, new_med,
+                                             RtSpecularChild::Refract, n1b / n2b));
                 }
             } else if (!can_refract) {
                 /* TIR (band 0): pure reflection (delta lobe), all of it. */
                 VXcd ra = amp;
                 emit_scatter(reflect_dir, ra, BDPT_DOMAIN_SOLID_ANGLE, 1.0f, 1.0f,
                              BDPT_PDF_FLAG_DELTA_SPECULAR);
-                enqueue_child(make_child(reflect_dir, ra));
+                enqueue_child(make_child(reflect_dir, ra, -2, RtSpecularChild::Reflect));
             } else {
                 /* Russian-roulette single child (achromatic, band 0).  One ray
                  * cannot carry per-band directions; use the deterministic split
@@ -21200,14 +21526,15 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                     emit_scatter(reflect_dir, ra, BDPT_DOMAIN_SOLID_ANGLE,
                                  static_cast<float>(R), static_cast<float>(R),
                                  BDPT_PDF_FLAG_DELTA_SPECULAR);
-                    enqueue_child(make_child(reflect_dir, ra));
+                    enqueue_child(make_child(reflect_dir, ra, -2, RtSpecularChild::Reflect));
                 } else {
                     VXcd ta = amp;
                     emit_scatter(refracted, ta, BDPT_DOMAIN_SOLID_ANGLE,
                                  static_cast<float>(1.0 - R),
                                  static_cast<float>(1.0 - R_rev),
                                  BDPT_PDF_FLAG_DELTA_SPECULAR);
-                    enqueue_child(make_child(refracted, ta, new_med));
+                    enqueue_child(make_child(refracted, ta, new_med,
+                                             RtSpecularChild::Refract, n1 / n2));
                 }
             }
         } else {
@@ -21283,7 +21610,10 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                 emit_scatter(new_dir, na,
                              chose_diffuse ? BDPT_DOMAIN_PROJ_SOLID_ANGLE : BDPT_DOMAIN_SOLID_ANGLE,
                              scatter_pdf, scatter_pdf_rev, scatter_flags);
-                enqueue_child(make_child(new_dir, na));
+                enqueue_child(make_child(new_dir, na, -2,
+                                         (chose_diffuse || chose_ggx)
+                                             ? RtSpecularChild::None
+                                             : RtSpecularChild::Reflect));
             } else {
                 push_terminal(hr);  /* amplitude extinguished */
             }
@@ -22559,6 +22889,7 @@ int ray_pipeline_submit_emissive_triangles(
             if (!(emit_sum > 0.0)) continue;
             ri.pos = origin + dir * (EPS * 200.0);
             ri.dir = dir;
+            ray_intent_seed_differentials(ri);
             /* Use scalar fast-path when all bands have equal real amplitude and zero imag.
              * This is always the case for nb==1 and common for uniform-emitter materials. */
             {
@@ -23091,6 +23422,7 @@ int ray_pipeline_submit_sensor_sweep(RayPipelineState* ps,
         RayIntent ri;
         ri.pos = pos + dir * (T_SELF * 256.0);
         ri.dir = dir;
+        ray_intent_seed_differentials(ri);
         /* Spectral path sampling, paired with the stochastic dispersive
          * interface path in ray_material.comp.glsl.  With n_ap aperture
          * samples, every band receives floor/ceil(n_ap/n_bands) positions on

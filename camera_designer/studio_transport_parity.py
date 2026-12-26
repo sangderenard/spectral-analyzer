@@ -200,6 +200,9 @@ def _studio(order, work):
         image = z["linear_rgb_exposure"].astype(np.float64)
         normalization = str(z["exposure_normalization"]) if "exposure_normalization" in z.files else "unknown"
     extra = {"normalization": normalization, "status": status.get("state", status.get("status"))}
+    route = work / "out" / "wave_route.json"
+    if route.exists():
+        extra["wave_route"] = json.loads(route.read_text())   # studio_wave_route ledger
     events = work / "out" / "vector_events.npz"
     if events.exists():
         # VectorBack arrivals (camera_software.sensor_back): carried as product arrays.

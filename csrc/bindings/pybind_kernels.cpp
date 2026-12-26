@@ -1977,7 +1977,8 @@ struct PyRayTracer
         bool                 use_gpu_compute = false,
         bool                 gpu_all_stages  = false,
         std::string          shader_dir      = "",
-        py::object           launch_times    = py::none())
+        py::object           launch_times    = py::none(),
+        py::object           path_lengths    = py::none())
     {
         auto io = origins   .request();
         auto id = directions.request();
@@ -2037,6 +2038,24 @@ struct PyRayTracer
             ? static_cast<const uint8_t*>(cflag_arr.request().ptr) : nullptr;
         const double*   ltp = has_ltime
             ? static_cast<const double*>(ltime_arr.request().ptr) : nullptr;
+        /* path_lengths: each ray's optical path already travelled from its emitter
+         * (a ray handed over mid-path, e.g. a Studio photon at a painted region).
+         * It seeds RayIntent::path_len, the lineage accumulator a declared tube
+         * reads at a coherent reception ((a0 + L^2 w) / |cos|). */
+        py::array_t<double> plen_arr;
+        const bool has_plen = !path_lengths.is_none();
+        if (has_plen) {
+            plen_arr = path_lengths.cast<py::array_t<double>>();
+            if (plen_arr.request().size != n_rays)
+                throw std::invalid_argument("path_lengths length must match origins");
+        }
+        const double* plp = has_plen
+            ? static_cast<const double*>(plen_arr.request().ptr) : nullptr;
+        if (plp) {
+            for (int i = 0; i < n_rays; ++i)
+                if (!(plp[i] >= 0.0) || !std::isfinite(plp[i]))
+                    throw std::invalid_argument("path_lengths must be finite and non-negative");
+        }
 
         std::vector<RayIntent> intents(n_rays);
         for (int i = 0; i < n_rays; ++i) {
@@ -2054,6 +2073,11 @@ struct PyRayTracer
             ri.tag           = tp ? tp[i] : static_cast<uint64_t>(i);
             ri.color_flag    = cp ? cp[i] : 0u;
             ri.launch_time   = ltp ? ltp[i] : 0.0;
+            ri.path_len      = plp ? plp[i] : 0.0;
+            /* A root launched here carries its differentials from launch; a ray
+             * handed over mid-path (path_len > 0) has no known tangent map and
+             * carries none (reception uses the free-space law for it). */
+            if (ri.path_len == 0.0) ray_intent_seed_differentials(ri);
             const uint8_t film_channel = static_cast<uint8_t>((ri.tag >> 60) & 0x3u);
             if (((ri.color_flag & 1u) != 0u) && film_channel == 1u)
                 ri.priority = 1.0e9f;
@@ -3844,6 +3868,9 @@ struct PyRayTracer
                 reception["geometric_power"] = r.geometric_power;
                 reception["diffracted_power"] = r.diffracted_power;
                 reception["evanescent_power"] = r.evanescent_power;
+                reception["tube_samples"] = r.tube_samples;
+                reception["tube_samples_mapped"] = r.tube_samples_mapped;
+                reception["tube_area_sum_m2"] = r.tube_area_sum_m2;
                 reception["shadow_line_fits"] = r.shadow_line_fits;
                 reception["shadow_line_bracket_hits"] = r.shadow_line_bracket_hits;
                 reception["shadow_line_offset_sum_m"] = r.shadow_line_offset_sum_m;
@@ -7389,11 +7416,15 @@ Returns dict with:
              py::arg("gpu_all_stages")  = false,
              py::arg("shader_dir")      = "",
              py::arg("launch_times")    = py::none(),
+             py::arg("path_lengths")    = py::none(),
 R"doc(Non-blocking submit: push ray intents into the persistent pipeline.
 Returns immediately; the pipeline processes them concurrently.
 launch_times: optional per-ray launch time in seconds (float64, shape (N,)).
 Defaults to 0.0 for every ray. Propagated unchanged through every child
 bounce; local_time at any later crossing = launch_time + path_len/speed_m_s.
+path_lengths: optional per-ray optical path already travelled from the
+emitter (float64, shape (N,), >= 0; default 0). Seeds path_len, which a
+declared ray-bundle tube reads at a coherent reception.
 Call drain_records() to collect output records.)doc")
         .def("submit_emissive_triangles", &PyRayTracer::submit_emissive_triangles,
              py::arg("tri_ids"),
@@ -7975,9 +8006,12 @@ n_real       : real part of medium refractive index inside sphere
 n_imag       : imaginary part (extinction coefficient; >0 = absorbing)
 context_kind : SCALE_CONTEXT_KIND_* — 0=RAY (default), 1=WAVE_HELMHOLTZ,
                2=THIN_LENS_TRANSFORM, 3=THICK_LENS_WAVE, 4=SPLINE_SURFACE,
-               5=NEURAL_SURFACE, 6=NEURAL_VOLUMETRIC.  Selects the
-               dispatch path the integrator takes inside the region.
-               Stub-passthrough for kinds 3..6 right now.
+               5=NEURAL_SURFACE, 6=NEURAL_VOLUMETRIC,
+               7=PARAMETRIC_GROUP (T2: places a registered PLENS
+               triangle group in the world; payload float64[14] =
+               [14949, group_id, origin(3), lens x(3), y(3), z(3)]).
+               Selects the dispatch path the integrator takes inside the
+               region.  Stub-passthrough for kinds 3..6 right now.
 payload      : optional bytes/array carrying kind-specific parameters.
                Must be kept alive for the lifetime of the tracer.
                THIN_LENS_TRANSFORM expects float64[1] = [focal_length_m].
@@ -9491,6 +9525,7 @@ Uses staggered trilinear interpolation — phase-exact, no approximation.
     m.attr("SCALE_CONTEXT_KIND_SPLINE_SURFACE")      = (int)SCALE_CONTEXT_KIND_SPLINE_SURFACE;
     m.attr("SCALE_CONTEXT_KIND_NEURAL_SURFACE")      = (int)SCALE_CONTEXT_KIND_NEURAL_SURFACE;
     m.attr("SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC")   = (int)SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC;
+    m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_GROUP")    = (int)SCALE_CONTEXT_KIND_PARAMETRIC_GROUP;
     /* Triangle-group registry constants (used with register_tri_group). */
     m.attr("TRI_GROUP_ROLE_EMISSIVE")     = (int)TRI_GROUP_ROLE_EMISSIVE;
     m.attr("TRI_GROUP_ROLE_SENSOR")       = (int)TRI_GROUP_ROLE_SENSOR;

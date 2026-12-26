@@ -269,3 +269,44 @@ def test_continuous_roots_sample_their_source_inside_the_band_bin():
         pick = np.isclose(centre, band, atol=.01)
         assert pick.any() and np.all((nm[pick] >= lo) & (nm[pick] <= hi))
         assert nm[pick].std() > 15.0
+
+
+def test_reseeded_population_keeps_root_identity_and_moves_the_points():
+    from camera_designer.studio_native_emitters import reseeded_population
+    scene = fixture((1., 2., 3.))
+    roots = native_emissive_sources(scene, [.45, .55, .65], ray_budget=120, seed=42)
+    prepared = (*scene, None, None, None, roots)
+    settings = {'seed': 42, 'ray_budget': 120}
+    first, second = (reseeded_population(prepared, [.45, .55, .65], settings, i) for i in (0, 1))
+    for rows in (first, second):
+        assert rows.shape == roots.shape
+        np.testing.assert_array_equal(rows[:, [7, 8]], roots[:, [7, 8]])     # triangle and band identity
+        np.testing.assert_allclose(rows[:, 10], roots[:, 10], rtol=1e-6)     # beta = area / count
+        assert not np.array_equal(rows[:, :3], roots[:, :3])                 # new points
+    assert not np.array_equal(first[:, :3], second[:, :3])
+    # a slice reweights the reseeded points exactly as it would the prepared ones
+    current = (*scene[:2], fixture((0., 1., 6.))[2], *scene[3:])
+    _, _, slice_roots = timed_light_buffers(prepared, current, first)
+    np.testing.assert_array_equal(slice_roots[:, :10], first[:, :10])
+    np.testing.assert_array_equal(slice_roots[:, 10], reweight_native_sources(first, scene[1], scene[2], current[2])[:, 10])
+    with pytest.raises(ValueError, match='root count'):
+        timed_light_buffers(prepared, current, first[:-3])
+
+
+def test_timed_light_frame_refuses_the_point_source_nee(monkeypatch):
+    from OpenGL import GL
+    scene = fixture((1., 2., 3.))
+    roots = native_emissive_sources(scene, [.45, .55, .65], ray_budget=120)
+    baseline = (*scene, None, None, None, roots)
+    for name, value in (('GL_SHADER_STORAGE_BUFFER', 1), ('GL_STATIC_DRAW', 2)):
+        monkeypatch.setattr(GL, name, value, raising=False)
+    for name in ('glFinish', 'glBindBuffer', 'glBufferData'):
+        monkeypatch.setattr(GL, name, lambda *args: None, raising=False)
+    class PointSensor:
+        _row_off = 0
+        _nee_source_count = len(roots)
+        def set_nee_spectral_sources(self, rows, original_buffer, *, area_scene):
+            self._nee_area_sources = False
+    field = {'ssbo': list(range(100, 113)), 'n_sources': len(roots), 'source_buf': roots.copy()}
+    with pytest.raises(ValueError, match='area NEE only'):
+        install_timed_light_frame(field, PointSensor(), baseline, baseline)

@@ -14,6 +14,10 @@ Scenes:
       (virtual - direct) on the floor.
   glass_facet / glass_exact / glass_open -- a 5 cm n=1.5 glass sphere 2.5 cm above
       an 0.8 floor under a 4 cm lamp 1.6 m up (faceted mesh, exact sphere, none).
+  painted_iris_6 / painted_iris_5 -- the Studio -> T4 route (studio_wave_route): a 532 nm laser
+      quad lights a 0.3 mm iris whose blade edges and opening are painted wave regions (native
+      T4 solves them); a white screen behind is a vector back.  The native calibration
+      painted_iris (wave_t4_calibrations) in a Studio photograph.
 """
 import copy
 
@@ -22,7 +26,8 @@ import numpy as np
 SCENES = ("mirror", "virtual", "direct", "glass_facet", "glass_exact", "glass_open",
           "furnace", "recip_a", "recip_b", "superpose_both", "superpose_led", "superpose_laser",
           "prism_633", "prism_532", "prism_405", "prism_bk7_633", "prism_bk7_532", "prism_bk7_405",
-          "prism_line_633", "prism_line_532", "prism_line_405", "newton_sf5", "newton_sf5_card", "newton_sf5_vector")
+          "prism_line_633", "prism_line_532", "prism_line_405", "newton_sf5", "newton_sf5_card", "newton_sf5_vector",
+          "painted_iris_6", "painted_iris_5")
 
 # Prism scenes: one laser line each, named emitter profiles (studio_named_emitters).
 PRISM_LASERS = {"prism_633": "laser_633nm_HeNe", "prism_532": "laser_532nm_green", "prism_405": "laser_405nm_violet"}
@@ -95,6 +100,24 @@ def upright_prism_tris(xz, y0, y1):
     inward = np.einsum('ij,ij->i', w, tris.mean(1) - c) < 0
     tris[inward] = tris[inward][:, [0, 2, 1]]
     return tris
+
+
+# The painted iris (Studio -> T4 route): painted_iris's iris (0.3 mm corner radius, assembly
+# 0.2 mm beyond it, 2 um blades: the "several planes" form) centred on the origin, its axis +x
+# (y up), lit by a laser quad 4 cm before it whose half-width keeps every ray, with the beam's
+# divergence, on the assembly (its corners at 0.48 mm of the 0.5 mm assembly); the screen 10 cm
+# behind spans +-0.46 rad, past the 150 mrad the far field is read within.
+PAINTED_IRIS = dict(radius=0.3e-3, assembly_margin=0.2e-3, thickness=2e-6, axis=(1.0, 0.0, 0.0),
+                    center=(0.0, 0.0, 0.0), laser_distance=0.04, laser_half=0.34e-3,
+                    screen_distance=0.1, screen_half=0.05, laser="laser_532nm_green",
+                    eye=(0.03, 0.02, 0.06), fov=45.0)
+
+
+def painted_iris_aperture(blades, P=PAINTED_IRIS):
+    from camera_software.physical_aperture import LivePhysicalAperture
+    return LivePhysicalAperture.iris(f"studio.painted_iris{blades}", blade_count=int(blades),
+                                     opening_radius_m=P["radius"], assembly_radius_m=P["radius"] + P["assembly_margin"],
+                                     thickness_m=P["thickness"])
 
 
 LED_COOL_WHITE = {"filter": [1.0, 1.0, 1.0], "gain": 1.0, "profile": "led_cool_white",
@@ -350,6 +373,35 @@ def build(name, *, samples_per_output_pixel=256):
             from camera_software.sensor_back import VectorBack
             cfg["vector_back"] = VectorBack(card_c, [-u[0], 0.0, -u[1]], tangent,
                                             (N["card"]["half_width"], N["card"]["height"] / 2)).mapping()
+    elif name.startswith("painted_iris"):
+        from camera_software.sensor_back import VectorBack
+        P = PAINTED_IRIS; blades = int(name.rsplit("_", 1)[1])
+        axis, centre = np.asarray(P["axis"], float), np.asarray(P["center"], float)
+        if not np.allclose(axis, (1.0, 0.0, 0.0)):
+            raise ValueError("the painted iris scene is authored along +x")
+        iris = painted_iris_aperture(blades)
+        # Subject: the iris solid (absorbing; the native solve holds the same triangles with the
+        # blade's complex index) and the white screen.
+        mesh_v, _mesh_n = iris.triangle_mesh(axis=axis, center_m=centre)
+        _group(np.asarray(mesh_v, float).reshape(-1, 3, 3), pbr_row(albedo=(0, 0, 0)), s_verts, s_ids, s_rows)
+        screen_c = centre + P["screen_distance"] * axis
+        h = P["screen_half"]
+        _group(quad(screen_c, (0, 0, h), (0, h, 0)), pbr_row(albedo=(.9, .9, .9)), s_verts, s_ids, s_rows)   # faces -x
+        # Fixture: the laser quad, facing +x.
+        laser_c = centre - P["laser_distance"] * axis; q = P["laser_half"]
+        _group(quad(laser_c, (0, q, 0), (0, 0, q)), pbr_row(emit=30.), f_verts, f_ids, f_rows)
+        emitters.append((0, P["laser"], 1.0))
+        parameters = iris.graph_parameters()
+        cfg["wave_route"] = {"version": 1, "crossing_capacity": 1 << 19, "apertures": [
+            {"aperture": parameters, "center_m": centre.tolist(), "axis": axis.tolist()}]}
+        # One photon per root: the coherent route traces every root once per population.
+        cfg["caustic_photons"] = {"rays": 258048, "capacity": 1 << 22, "radius_fraction": 0.0015}
+        cfg["vector_back"] = VectorBack(screen_c, -axis, (0.0, 0.0, 1.0), (h, h)).mapping()
+        geometry.update(painted_iris=dict(aperture=parameters, blades=blades, center=centre.tolist(),
+                                          axis=axis.tolist(), laser=P["laser"]),
+                        screen=dict(center=screen_c.tolist(), normal=(-axis).tolist(), half=h))
+        eye, target, fov = P["eye"], tuple(screen_c), P["fov"]
+        cfg["max_bounces"] = 4
     records = []
     for m, profile, gain in emitters:
         r = copy.deepcopy(LED_COOL_WHITE); r.update(material=m, profile=profile, gain=gain)

@@ -3453,6 +3453,9 @@ uniform int   uSeed;
 // SegmentCapture: set 0 to skip all segment writes (production accumulation only).
 uniform int   uDiagnosticsEnabled;
 uniform int   uSegmentCapture;
+// 1: no camera reads the forward voxel field (a caustic photon camera gathers photons
+// instead), so segments are not stepped into it.  Default 0 deposits as before.
+uniform int   uForwardFieldSkip;
 uniform vec3  uSrcPos;
 uniform vec3  uSrcDir;
 // Area-source parameters.  uSrcRadius > 0 jitters the origin uniformly over a
@@ -3945,6 +3948,7 @@ vec4 connect_emitter(vec3 p, vec3 normal, vec3 view_dir, float path_pdf,
 }
 
 void splat_segment_spectral(vec3 a, vec3 b, vec4 packet) {
+    if (uForwardFieldSkip != 0) return;  // no camera reads the voxel field (caustic photons)
     float len = length(b - a);
     int steps = max(1, int(len / uVolumeStepMeters));
     vec3 dir = (b - a) / max(len, 1e-6);
@@ -3982,6 +3986,7 @@ vec2 ray_sphere_t(vec3 ro, vec3 rd, vec3 center, float radius) {
 // path_start: accumulated ray path length at point `a` (for near-field spreading).
 // Does NOT modify the caller's packet — only writes to the 3D accumulation images.
 void splat_segment_multiscale(vec3 a, vec3 b, vec4 packet, float path_start) {
+    if (uForwardFieldSkip != 0) return;  // no camera reads the voxel field (caustic photons)
     float seg_len = length(b - a);
     if (seg_len < EPS) return;
     // Fast path: no contexts registered
@@ -3994,6 +3999,9 @@ void splat_segment_multiscale(vec3 a, vec3 b, vec4 packet, float path_start) {
     float iv_te[8]; float iv_tx[8]; int iv_ci[8]; int n_iv = 0;
     int n_ctx = min(uScaleContextCount, 16);
     for (int ci = 0; ci < n_ctx; ci++) {
+#ifdef STUDIO_WAVE_ROUTE
+        if (studio_wave_route_row(ci)) continue;
+#endif
         vec2 tt = ray_sphere_t(a, seg_dir,
                                scale_ctxs[ci].center_radius.xyz,
                                scale_ctxs[ci].center_radius.w);
@@ -4083,6 +4091,9 @@ vec4 apply_wave_context_physics(vec3 ro, vec3 rd, float best, vec4 packet) {
     int n_ctx = min(uScaleContextCount, 16);
     for (int ci = 0; ci < n_ctx; ci++) {
         if (int(round(scale_ctxs[ci].dtm_nre_nim_type.w)) != 1) continue;
+#ifdef STUDIO_WAVE_ROUTE
+        if (studio_wave_route_row(ci)) continue;
+#endif
         vec2 tt  = ray_sphere_t(ro, rd,
                                 scale_ctxs[ci].center_radius.xyz,
                                 scale_ctxs[ci].center_radius.w);
@@ -4316,11 +4327,33 @@ void main() {
 
     int currentMedium=studio_origin_medium(ro,rd);
     studio_path_reset(false);
+#ifdef STUDIO_WAVE_ROUTE
+    // A wave exit (studio_wave_route): the painted region was a specular event, so the exit's
+    // first diffuse hit stores a caustic photon.
+    if (uWaveRouteMode == 2) studio_path_event_specular();
+#endif
     float path_len = 0.0;   // accumulated path length for near-field and context spreading
     for (int bounce = 0; bounce < uMaxBounces; ++bounce) {
         if (studio_photon_path_done()) break;
         float best = 1e30;
         int hit = nearest_hit(ro, rd, best);
+#ifdef STUDIO_WAVE_ROUTE
+        // A painted region's light belongs to the route: the ray stops at its entry, recorded
+        // for the native T4 solve in a photon pass (mode 1); wave exits are never recaptured.
+        if (uWaveRouteMode != 2) {
+            int _route;
+            float _route_t = studio_wave_route_entry(ro, rd, hit >= 0 ? best : 1e30, _route);
+            if (_route >= 0) {
+                if (uWaveRouteMode == 1) {
+                    vec4 _route_packet = packet;
+                    _route_packet.z *= studio_medium_transmittance(currentMedium, packet.x, _route_t);
+                    studio_wave_route_record(ro + rd * _route_t, rd, _route_packet, _ray_idx, _route, bounce,
+                        (studio_path_specular ? 1u : 0u) | (studio_path_diffuse ? 2u : 0u));
+                }
+                break;
+            }
+        }
+#endif
         if (hit < 0) break;
         if (uDiagnosticsEnabled != 0) atomicAdd(hit_count, 1u);
         vec3 hp = ro + rd * best;
@@ -4529,6 +4562,9 @@ void reactive_main(uint gid, inout uint rng) {
     for (int bounce = 0; bounce < min(bounces_rem, uMaxBounces); ++bounce) {
         float best;
         int hit = nearest_hit(ro, rd, best);
+#ifdef STUDIO_WAVE_ROUTE
+        { int _route; studio_wave_route_entry(ro, rd, hit >= 0 ? best : 1e30, _route); if (_route >= 0) break; }
+#endif
         if (hit < 0) break;
 
         vec3 hp = ro + rd * best;
@@ -4827,7 +4863,7 @@ uniform vec2  uTiltShift;
 uniform int   uNBlades;       // 0 = circle; >=3 = regular N-gon
 uniform float uApertureRot;   // first blade edge angle, radians
 uniform vec2  uLensTilt;      // Scheimpflug (x=nod, y=pan) radians — per-ray focus dist modulation
-uniform int   uUseManifold;   // 0 = analytical thin lens; 2 = exact compound lens
+uniform int   uUseManifold;   // 0 = analytical thin lens; 2 = exact compound lens; 3 = bare sensor
 uniform int   uProjection;    // analytical thin lens only: STUDIO_PROJECTION_CODES
 uniform float uCompoundFilmX;
 uniform float uCompoundFrontX;
@@ -5047,6 +5083,9 @@ float sample_direct_light(vec3 p, vec3 n, inout uint rng, out float src_freq_hz,
         float shadow_t;
         int shadow_hit=nearest_hit(p+wi*1e-6,wi,shadow_t);
         if(shadow_hit>=0 && shadow_t<dist-2e-6)return 0.0;
+#ifdef STUDIO_WAVE_ROUTE
+        { int _route; studio_wave_route_entry(p+wi*1e-6, wi, dist, _route); if (_route >= 0) return 0.0; }
+#endif
         float weight=cos_surf*cos_light/dist2*float(uSourceCount)*src.packet.z/PI;
         int law_tri=int(src.packet.y)-1;
         vec3 law=vec3(studio_emitter_law(law_tri,light_normal,-wi,studio_band_frequency(0)),
@@ -5066,6 +5105,9 @@ float sample_direct_light(vec3 p, vec3 n, inout uint rng, out float src_freq_hz,
     // exactly the sparse speckle pattern seen before this fix.
     int shadow_hit = nearest_hit(p + wi * 1e-4, wi, shadow_t);
     if (shadow_hit >= 0 && shadow_t < dist - 3e-4) return 0.0;  // occluded
+#ifdef STUDIO_WAVE_ROUTE
+    { int _route; studio_wave_route_entry(p + wi * 1e-4, wi, dist, _route); if (_route >= 0) return 0.0; }
+#endif
     float energy = src.packet.z * max(src.pos_weight.w, 1e-9);
     // Deliberately no per-sample dir_kind "lobe" term here (unlike
     // connect_emitter() in the forward shader): each bdpt_sources entry is
@@ -5346,6 +5388,10 @@ void main() {
         for (int bounce = 0; bounce <= uMaxBounces; ++bounce) {
             float surf_t;
             int   hit_id = nearest_hit(ro, rd, surf_t);
+#ifdef STUDIO_WAVE_ROUTE
+            // The route's light reaches the camera through its caustic photons, not this path.
+            { int _route; studio_wave_route_entry(ro, rd, hit_id >= 0 ? surf_t : 1e30, _route); if (_route >= 0) break; }
+#endif
             if(hit_id>=0 && currentMedium>=0) for(int i=0;i<nl;++i) {
                 float frequency=uFixed3Transport!=0?studio_band_frequency(i):uLayerCentersHz[i];
                 throughput[i]*=studio_medium_transmittance(currentMedium,frequency,surf_t);
@@ -5577,6 +5623,8 @@ void main() {
 _GPU_SENSOR_CS = _GPU_SENSOR_CS.replace("__FIXED3_SPECTRAL_HELPERS__", FIXED3_SPECTRAL_GLSL)
 from camera_designer.studio_compound_sensor import with_compound_sensor
 _GPU_SENSOR_CS = with_compound_sensor(_GPU_SENSOR_CS)
+from camera_designer.studio_bare_sensor import with_bare_sensor
+_GPU_SENSOR_CS = with_bare_sensor(_GPU_SENSOR_CS)
 _GPU_SENSOR_CS = _GPU_SENSOR_CS.replace("__STUDIO_BOUNDARY_HELPERS__", STUDIO_DIFFUSE_GLSL + STUDIO_REFLECTOR_GLSL + SURFACE_SPECTRUM_GLSL + STUDIO_BOUNDARY_GLSL)
 from camera_designer.studio_sphere_regions import with_sphere_regions
 from camera_designer.studio_region_gpu import with_region_media, with_region_spheres, validate_region_records, region_records_from_geometry
@@ -7739,6 +7787,8 @@ def _gpu_ray_field_prebuilt(
     forward_response_reserved_bytes: Optional[int] = None, # measured external allocations
     directional_quantization_divisor: int = 65535, # v6 subject precision; scalar unchanged
     caustic_photons: bool = False, # store L S+ D photons (studio_caustic_photons)
+    wave_route=None, # painted regions solved by native T4 (studio_wave_route.WaveRoute)
+    mesh_sensor_arrivals: bool = False, # sensor arrivals in ordinary forward passes (studio_mesh_sensors)
     light_field_region: Optional[dict[str, object]] = None, # derived subject ROI
     light_field_grid_size: Optional[int] = None, # v3 stays32; explicit root-sweep v4 defaults64
 ) -> Optional[dict[str, object]]:
@@ -8025,6 +8075,12 @@ def _gpu_ray_field_prebuilt(
             if surface_transport is None:raise ValueError('caustic photons need the corrected Studio surface transport')
             from camera_designer.studio_caustic_photons import with_caustic_photons
             shader_source=with_caustic_photons(shader_source,camera=False)
+        if wave_route is not None:
+            from camera_designer.studio_wave_route import with_wave_route
+            shader_source=with_wave_route(shader_source,camera=False)
+        if mesh_sensor_arrivals:
+            from camera_designer.studio_mesh_sensors import with_mesh_sensor_arrivals
+            shader_source=with_mesh_sensor_arrivals(shader_source)
         prog = _prog((shader_source, GL_COMPUTE_SHADER))
         prebuilt_linked=glGetProgramiv(prog,GL_LINK_STATUS)
     except BaseException:
@@ -8168,6 +8224,7 @@ def _gpu_ray_field_prebuilt(
         'directional_record': directional_record,
         'surface_transport': surface_transport,
         'caustic_photons': bool(caustic_photons),
+        'wave_route': wave_route,
         'scalar_visit_buffer':scalar_visit_buffer,
         'forward_response_owner':response_owner,
         'scalar_columns':scalar_columns,
@@ -10404,7 +10461,8 @@ class SensorAccumulator:
                  full_sensor_size: tuple[int, int] | None = None,
                  sensor_origin: tuple[int, int] = (0, 0),
                  volume_extinction=None,surface_transport=None,camera_interval_observer=None,field_continuation=False,light_field_information=None,
-                 compound_lens_spec=None, projection="rectilinear", caustic_photons=None):
+                 compound_lens_spec=None, projection="rectilinear", caustic_photons=None, wave_route=None,
+                 bare_sensor_payload=None, pixel_interest=None):
         (self._w, self._h), self._full_sensor_size, self._sensor_origin = _sensor_tile_coordinates(
             sensor_w, sensor_h, full_sensor_size, sensor_origin)
         # Borrow the prebuilt field; its owner outlives every camera accumulator.
@@ -10434,6 +10492,17 @@ class SensorAccumulator:
         else:
             self._compound_lens_payload = None
             self._compound_lens_spec = None
+        # A bare sensor (studio_bare_sensor) has no lens: its triangle table takes the
+        # compound lens's binding-3 slot, and uUseManifold 3 selects its launch.
+        self._bare_sensor = bare_sensor_payload is not None
+        if self._bare_sensor:
+            from camera_designer.studio_bare_sensor import MAGIC as _BARE_MAGIC
+            if compound_lens_spec is not None:
+                raise ValueError('a bare sensor has no lens')
+            payload = np.ascontiguousarray(bare_sensor_payload, np.float32).reshape(-1)
+            if payload.size < 8 or payload[0] != np.float32(_BARE_MAGIC) or int(payload[1]) < 1:
+                raise ValueError('invalid bare sensor payload')
+            self._compound_lens_payload = payload
         self._ssbo_compound_lens = 0
         self._light_field_information = light_field_information
         if light_field_information is not None:
@@ -10462,6 +10531,17 @@ class SensorAccumulator:
             if surface_transport is None:raise ValueError('caustic gather needs the corrected Studio surface transport')
             from camera_designer.studio_caustic_photons import with_caustic_photons
             sensor_shader_source = with_caustic_photons(sensor_shader_source, camera=True)
+        self._wave_route = wave_route
+        if wave_route is not None:
+            from camera_designer.studio_wave_route import with_wave_route
+            sensor_shader_source = with_wave_route(sensor_shader_source, camera=True)
+        # Per-pixel probability of interest (studio_sensor_interest): skip p with 1 - q_p, weigh 1/q_p.
+        self._pixel_interest = pixel_interest
+        if pixel_interest is not None:
+            from camera_designer.studio_sensor_interest import PixelInterest, with_pixel_interest
+            if not isinstance(pixel_interest, PixelInterest):
+                raise TypeError('pixel_interest must be a studio_sensor_interest.PixelInterest')
+            sensor_shader_source = with_pixel_interest(sensor_shader_source)
         self._sensor_shader_source = sensor_shader_source
         self._tile_sampling = full_sensor_size is not None
         import math
@@ -10871,6 +10951,8 @@ class SensorAccumulator:
         """Install one exact conic prescription at a complete live sweep boundary."""
         from OpenGL.GL import (glGenBuffers, glDeleteBuffers, glBindBuffer,
                                glBufferData, GL_SHADER_STORAGE_BUFFER, GL_STATIC_DRAW)
+        if self._bare_sensor:
+            raise ValueError('a bare sensor has no lens')
         if spec is None:
             if self._ssbo_compound_lens:
                 glDeleteBuffers(1, [self._ssbo_compound_lens])
@@ -11150,10 +11232,16 @@ class SensorAccumulator:
         if getattr(self, '_caustic_photons', None) is not None:
             if not self._nee_area_sources:raise ValueError('caustic photons own L S+ D only beside area NEE')
             self._caustic_photons.bind_camera(self._prog)
+        if getattr(self, '_wave_route', None) is not None:
+            self._wave_route.bind_camera(self._prog)
+        if getattr(self, '_pixel_interest', None) is not None:
+            if self._history_samples or self._sample_evidence is not None:
+                raise ValueError('pixel interest weighs an accumulating exposure, not a history or evidence sensor')
+            self._pixel_interest.bind_camera(self._prog, self._pass)
         _u1i(b'uSamplesPerPixel', max(1, int(self._samples_per_pixel)))
-        _u1i(b'uUseManifold', 2 if self._ssbo_compound_lens else 0)
+        _u1i(b'uUseManifold', 3 if self._bare_sensor else 2 if self._ssbo_compound_lens else 0)
         _u1i(b'uProjection', getattr(self, '_projection', 0))
-        if self._ssbo_compound_lens:
+        if self._compound_lens_spec is not None:
             for name, key in ((b'uCompoundFilmX','film_x'),
                               (b'uCompoundFrontX','front_x'),
                               (b'uCompoundStopX','stop_x'),

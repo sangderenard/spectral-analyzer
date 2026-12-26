@@ -49,3 +49,30 @@ def test_actual_existing_ggx_sampler_and_budget_invariance():
     assert 'absorption' not in FORWARD and 'dist_falloff' not in FORWARD
     assert 'f*max(dot(n,wo),0.0)/pdf' in GLSL
     assert 'throughput[i]*direct_bands[i]*STUDIO_PBR_PI*f' in CAMERA
+
+
+def test_camera_floors_are_russian_roulette_installed_before_their_breaks():
+    from tests.test_studio_specular_laws import raw_source
+    from camera_designer.studio_opaque_pbr import with_opaque_pbr, CAMERA_FLOOR, CAMERA_LOBE_FLOOR
+    camera = with_opaque_pbr(raw_source('_GPU_SENSOR_CS'), camera=True)
+    for line, variable, floor, brk in ((CAMERA_FLOOR, 'tp_max', '0.003', 'if (hit_id < 0 || tp_max < 0.003) break;'),
+                                       (CAMERA_LOBE_FLOOR, 'tp_after', '0.005', 'if (tp_after < 0.005) break;')):
+        start = camera.index(line) + len(line)
+        roulette = camera[start:camera.index('\n', start)]
+        # only a path below the floor draws; a survivor is lifted to the floor and weighed 1/p
+        assert roulette.lstrip().startswith(f'if({variable}>0.0&&{variable}<{floor}')
+        assert f'float studio_survive={variable}/{floor};' in roulette
+        assert 'throughput[i]/=studio_survive;' in roulette and f'{variable}={floor};' in roulette
+        end = camera.index('\n', start)
+        assert camera[end + 1:camera.index('\n', end + 1)].strip() == brk   # the floor's own break follows
+    # the forward lane keeps its own rule: no absolute floor at all
+    assert 'packet.z < 0.002' not in with_opaque_pbr(raw_source('_GPU_RAY_FIELD_CS'))
+
+
+def test_roulette_keeps_the_expected_throughput():
+    rng = np.random.default_rng(3)
+    floor, value = 0.003, np.array([0.0004, 0.0019, 0.0029])
+    draws = rng.random((400000, 3))
+    survive = value / floor
+    kept = np.where(draws < survive, value / survive, 0.0)
+    np.testing.assert_allclose(kept.mean(axis=0), value, rtol=0.03)

@@ -91,6 +91,31 @@ def test_empty_space_crossing_routes_through_t4():
     assert tracer.drain_wave_exit_states(16).shape == (0, 160)
 
 
+def test_t1_free_flight_phase_has_the_t4_sign():
+    # T1 carries exp(+i k L) into the arena, the sign T4's own transfer uses
+    # (test_production_angular_spectrum_plane_wave_phase_and_reverse) and the
+    # T2 lens uses: a launch an eighth wave further back arrives pi/4 later.
+    wavelength = 550e-9
+    shift = wavelength / 8.0
+
+    def arena_field(z0):
+        tracer = _tracer(np.array([wavelength]))
+        _add_arena(tracer)
+        tracer.ensure_pipeline(max_children=1, min_amplitude=1e-12)
+        tracer.submit_rays(
+            np.array([[0.0, 0.0, z0]]), np.array([[0.0, 0.0, 1.0]]),
+            np.array([[1.0 + 0.0j]]), max_bounces=1, min_amplitude=1e-12,
+        )
+        _wait(tracer)
+        state = tracer.wave_arena_field_snapshot(0, 0, 0, 0)
+        return np.asarray(state["re"]) + 1j * np.asarray(state["im"])
+
+    near = arena_field(-0.05)
+    far = arena_field(-0.05 - shift)
+    peak = np.unravel_index(np.argmax(np.abs(near)), near.shape)
+    assert np.angle(far[peak] / near[peak]) == pytest.approx(np.pi / 4.0, abs=1e-3)
+
+
 def test_wave_arena_bulk_extinction_uses_complex_index_per_band():
     wavelengths=np.array([550e-9])
     def propagate(k):

@@ -68,13 +68,13 @@ float studio_legacy_glass(inout vec3 rd,vec3 geom_n,float ior,float xi,out bool 
 }
 #if STUDIO_CAUSTICS
 // Caustic photon store, shared ABI with studio_caustic_photons.py:
-// [0] count [1] dropped [2,3] reserved, heads[H], next[C], photons[C*12].
+// [0] count [1] dropped [2] index cursor [3] reserved, heads[H], index[2C], photons[C*12].
 layout(std430,binding=26) buffer StudioCausticPhotons {uint studio_caustic[];};
 uniform uint uCausticCapacity;
 uniform uint uCausticHashSize;
 uniform int uCausticCapture;
 uniform float uCausticFluxScale;
-uint studio_caustic_photon_base(){return 4u+uCausticHashSize+uCausticCapacity;}
+uint studio_caustic_photon_base(){return 4u+uCausticHashSize+2u*uCausticCapacity;}
 void studio_path_vertex(vec3 p,vec3 n,vec3 rd,vec4 packet,Tri t){
     if(uCausticCapture==0||!studio_path_caustic()||!(packet.z>0.0))return;
     uint i=atomicAdd(studio_caustic[0],1u);

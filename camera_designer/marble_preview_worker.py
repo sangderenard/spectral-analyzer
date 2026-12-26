@@ -140,9 +140,21 @@ def _require_disjoint_lane_roots(scenes):
 
 
 def _dispatch_timed_sensor_lanes(lanes, interval, slice_id, *, prepare_scene,
-                                 renderer, barrier, sweeps, finish, geometry_revision=0):
-    """Pack one captured slice into every independent field and sensor owner."""
+                                 renderer, barrier, sweeps, finish, geometry_revision=0, rebake=None,
+                                 timing=None, population=None):
+    """Pack one captured slice into every independent field and sensor owner.
+
+    ``rebake(lane, slice_scene)``, with caustic photons on, traces the slice's own photon
+    population (its emitters at its time) in place of the frozen forward field: a camera at
+    time t gathers only light emitted at time t.
+
+    ``population(lane)`` returns the slice's reseeded native roots
+    (studio_native_emitters.reseeded_population); None keeps the prepared roots.
+
+    ``timing`` (a dict) accumulates the slice's wall seconds by part: ``scene`` (prepare and
+    install the slice's scene), ``emission`` (photons or forward field), ``sweeps`` (sensor)."""
     from camera_designer.studio_native_emitters import install_timed_light_frame
+    clock = time.perf_counter()
     admitted = []
     for lane in lanes:
         installed_geometry=lane.get('installed_fixture_geometry')
@@ -178,7 +190,8 @@ def _dispatch_timed_sensor_lanes(lanes, interval, slice_id, *, prepare_scene,
         roots = install_timed_light_frame(lane['state'], lane['accumulator'],
                                           lane['scene'], current_scene,
                                           installed_scene=lane.get('installed_scene',lane['scene']),
-                                          renderer=renderer,sphere_regions=current_spheres)
+                                          renderer=renderer,sphere_regions=current_spheres,
+                                          population=None if population is None else population(lane))
         lane['installed_scene']=current_scene
         lane['installed_spheres']=current_spheres
         if not stale and lane.get('unsupported_geometry_revision')!=geometry_revision:
@@ -186,13 +199,26 @@ def _dispatch_timed_sensor_lanes(lanes, interval, slice_id, *, prepare_scene,
         seed = lane['state']['_pump_seed']
         renderer._clear_prebuilt(lane['state'])
         lane['state']['_pump_seed'] = seed
-        admitted.append((lane, len(roots) if interval['sensor_integrating'] else 0))
-    ray_count = sum(count for _, count in admitted)
-    barrier.record_emission_work_dispatched(slice_id, ray_count)
-    for lane, count in admitted:
-        if count:
-            renderer._gpu_pump_prebuilt(lane['state'], n_rays=count)
+        admitted.append((lane, len(roots) if interval['sensor_integrating'] else 0, current_scene))
+    if timing is not None:
+        finish()
+        now = time.perf_counter()
+        timing['scene'] = timing.get('scene', 0.0) + now - clock
+        clock = now
+    if rebake is None:
+        ray_count = sum(count for _, count, _ in admitted)
+        barrier.record_emission_work_dispatched(slice_id, ray_count)
+        for lane, count, _ in admitted:
+            if count:
+                renderer._gpu_pump_prebuilt(lane['state'], n_rays=count)
+    else:
+        ray_count = sum(rebake(lane, current) for lane, count, current in admitted if count)
+        barrier.record_emission_work_dispatched(slice_id, ray_count)
     finish()
+    if timing is not None:
+        now = time.perf_counter()
+        timing['emission'] = timing.get('emission', 0.0) + now - clock
+        clock = now
     barrier.confirm_transport_products_materialized(slice_id)
     submitted_sites = 0
     if interval['sensor_integrating']:
@@ -202,12 +228,24 @@ def _dispatch_timed_sensor_lanes(lanes, interval, slice_id, *, prepare_scene,
         for lane in lanes:
             sensor = lane['accumulator']
             sensor.set_exposure_interval_weight(weight)
+            # Strips sized under the GPU watchdog (studio_dispatch_guard); a ray history or
+            # sample evidence keeps its fixed 16-row strips.
+            guard = lane.get('dispatch_guard')
+            if (guard is None and getattr(sensor, '_rows_per_frame', None) is not None
+                    and not getattr(sensor, '_history_samples', 0) and getattr(sensor, '_sample_evidence', None) is None):
+                from camera_designer.studio_dispatch_guard import DispatchGuard
+                guard = lane['dispatch_guard'] = DispatchGuard(sensor, finish=finish)
             target_pass = sensor._pass + sweeps
             while sensor._pass < target_pass:
-                sensor.tick(strips=1)
+                if guard is not None:
+                    guard.tick(sensor)
+                else:
+                    sensor.tick(strips=1)
             submitted_sites += sweeps * sensor._w * sensor._h
         barrier.record_sensor_probe_work_dispatched(slice_id, submitted_sites)
         finish()
+    if timing is not None:
+        timing['sweeps'] = timing.get('sweeps', 0.0) + time.perf_counter() - clock
     barrier.confirm_reception_closed(slice_id)
     if interval['sensor_integrating']:
         barrier.confirm_detector_integration_committed(slice_id)
@@ -219,6 +257,10 @@ def _camera_for_frame(camera, frame_index, total_frames, poses=None):
         return dict(poses[frame_index])
     eye = np.asarray(camera["eye_m"], np.float32)
     target = np.asarray(camera["target_m"], np.float32)
+    if frame_index == 0:
+        # The orbit's first frame is the authored camera: target + (eye - target) in float32
+        # is not always eye, and a changed camera key re-prepares the scene.
+        return {**camera, "eye_m": eye.tolist(), "target_m": target.tolist()}
     angle = 2.0 * np.pi * frame_index / total_frames
     dx, dy, dz = eye - target
     camera_eye = target + np.asarray((np.cos(angle) * dx + np.sin(angle) * dz,
@@ -297,6 +339,18 @@ def scene_white_lines(fixtures):
     return white if white.sum() > 0 else None
 
 
+def _sensor_sum(accumulator, transport):
+    """The sensor's running sum (h, w, layers): one component of each FilmStack layer."""
+    from OpenGL.GL import GL_TEXTURE_2D, GL_RGBA, GL_FLOAT, glBindTexture, glGetTexImage, glFinish
+    glFinish()
+    layers = []
+    for texture in accumulator._textures[:(8 if transport == "fixed:8" else 4 if transport == "fixed:4" else 3)]:
+        glBindTexture(GL_TEXTURE_2D, texture)
+        raw = glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT)
+        layers.append(np.frombuffer(raw, dtype=np.float32).reshape(accumulator._h, accumulator._w, 4)[:, :, 0])
+    return np.stack(layers, axis=2)
+
+
 def _snapshot(accumulator, output: Path, digest: str, epoch: int,
               elapsed: float, preparation: float, rays: int, sensor_sites: int,
               finished: bool = False, transport: str = "fixed:1", *,
@@ -304,7 +358,8 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
               frame_elapsed: float = 0.0, completed_frames: tuple[dict, ...] = (),
               gamma: float = 1.0, film_response: dict | None = None,
               display_params: dict | None = None, publish_status: bool = True,
-              calibration_regions: dict | None = None, monochrome: bool = False) -> dict:
+              calibration_regions: dict | None = None, monochrome: bool = False,
+              exposure_scale: float = 1.0) -> dict:
     from OpenGL.GL import GL_TEXTURE_2D, GL_RGBA, GL_FLOAT, glBindTexture, glGetTexImage, glFinish
 
     # Applied after each branch's own exposure/filmic tonemap, on the final
@@ -327,7 +382,8 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
             raw = glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT)
             layer = np.frombuffer(raw, dtype=np.float32).reshape(
                 accumulator._h, accumulator._w, 4)
-            layers.append(layer[:, :, 0].copy())
+            # exposure_scale: a streamed exposure's sum of loops -> its mean loop.
+            layers.append(layer[:, :, 0] * np.float32(exposure_scale))
             if getattr(accumulator, "_history_samples", 0):
                 # sensor_store writes alpha=1 for every sampled pixel,
                 # including a genuinely black/zero-radiance contribution.
@@ -791,9 +847,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
     for _camera in [config.get('camera') or {}, *(config.get('camera_poses') or []), *(config.get('sensor_lanes') or [])]:
         if _camera.get('white_balance', 'as_shot') not in WHITE_BALANCE_MODES:
             raise ValueError(f"camera white_balance must be one of {WHITE_BALANCE_MODES}")
-    wavelengths = ([.5875618] if transport == "fixed:1" else
-                   [.650, .550, .450, .590, .365, .395, .850, .940] if transport == "fixed:8" else
-                   [.650, .550, .450, .850] if transport == "fixed:4" else [.450, .550, .650])
+    from camera_designer.studio_photo_geometry import transport_wavelengths
+    wavelengths = transport_wavelengths(transport)
     digest = hashlib.sha256(payload.read_bytes() +
                             json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     output.mkdir(parents=True, exist_ok=True)
@@ -833,7 +888,18 @@ def run(payload: Path, config_path: Path, output: Path, *,
         CAMERA_GEOMETRY_VERSION, camera_geometry_key, prepare_photo_geometry,
     )
     initial_config = {**config, "camera": camera_poses[0]} if camera_poses is not None else config
-    timed_frames = config.get("exposure_state_frames")
+    from camera_designer.studio_exposure_loops import frame_loops, settings as loop_settings, ExposureLoops
+    timed_loops = frame_loops(config)
+    timed_frames = None if timed_loops is None else timed_loops[0]
+    exposure_convergence = loop_settings(config, streamed=timed_loops is not None and len(timed_loops) > 1)
+    # Per-pixel probability of interest (studio_sensor_interest): one q map per basis term.
+    from camera_designer.studio_sensor_interest import settings as interest_settings
+    from camera_designer.studio_static_light import basis_declared as _basis_declared
+    pixel_interest_options = interest_settings(config)
+    if pixel_interest_options is not None and (not _basis_declared(config)
+                                               or exposure_convergence['relative_error'] is None):
+        raise ValueError('exposure_pixel_interest needs exposure_basis and a relative_error target')
+    timed_programs = None
     timed_barrier = None
     if lane_cameras is not None and timed_frames is None:
         raise ValueError("simultaneous sensor lanes require a timed exposure")
@@ -856,14 +922,18 @@ def run(payload: Path, config_path: Path, output: Path, *,
         for index,record in enumerate(fixture.get("emitter_profiles", {}).get("records", [])):
             record["gain"] = 1.0 + (index + 1) * .01
             record["filter"] = [1.0, 1.0, 1.0]
-        if abs(timed_frames[0]['t0'])>1e-5 or abs(timed_frames[-1]['t1']-seconds)>1e-5 or any(
-                item['t1']<=item['t0'] or (i and abs(item['t0']-timed_frames[i-1]['t1'])>1e-5)
-                for i,item in enumerate(timed_frames)):
-            raise ValueError('timed exposure slices must cover the shutter interval')
-        if transport == 'fixed:8' and exposure_substeps > 1:
-            timed_frames = _fixed8_studio_tick_frames(timed_frames, seconds, exposure_substeps)
-        timed_frames,timed_barrier=_timed_exposure_program(timed_frames,config['fixtures'],seconds,
-            config.get('camera_trigger_graph'),config.get('camera_trigger_timing'),config.get('camera_trigger_generators'))
+        timed_programs = []
+        for loop_frames in timed_loops:
+            # Every loop is one whole exposure: its slices cover the shutter interval.
+            if abs(loop_frames[0]['t0'])>1e-5 or abs(loop_frames[-1]['t1']-seconds)>1e-5 or any(
+                    item['t1']<=item['t0'] or (i and abs(item['t0']-loop_frames[i-1]['t1'])>1e-5)
+                    for i,item in enumerate(loop_frames)):
+                raise ValueError('timed exposure slices must cover the shutter interval')
+            if transport == 'fixed:8' and exposure_substeps > 1:
+                loop_frames = _fixed8_studio_tick_frames(loop_frames, seconds, exposure_substeps)
+            timed_programs.append(_timed_exposure_program(loop_frames,config['fixtures'],seconds,
+                config.get('camera_trigger_graph'),config.get('camera_trigger_timing'),config.get('camera_trigger_generators')))
+        timed_frames,timed_barrier=timed_programs[0]
     material_lineage = [] if receive_light_field else None
     response_lineage={} if response_requested else None
     scene, sphere_regions, geometry_stats, checker_pos = prepare_photo_geometry(initial_config, vertices, material_ids, pbr, **({"material_lineage_out": material_lineage} if material_lineage is not None else {}), **({"response_lineage_out":response_lineage} if response_requested else {}))
@@ -874,7 +944,9 @@ def run(payload: Path, config_path: Path, output: Path, *,
     from camera_designer.studio_caustic_photons import settings as caustic_settings, VERSION as CAUSTIC_VERSION
     caustic_eligible=(surface_transport is not None and transport=='fixed:3'
         and bool(geometry_stats.get('emissive_sampling')) and not config.get('live') and not cooperative
-        and lane_cameras is None and timed_frames is None and not receive_light_field and not response_requested)
+        and lane_cameras is None and not receive_light_field and not response_requested)
+    # A timed exposure re-bakes the map in every slice from that slice's emitters
+    # (_dispatch_timed_sensor_lanes rebake), so its single lane gathers light of its own time.
     caustic_options=caustic_settings(config,default_on=caustic_eligible)
     if caustic_options is not None:
         if not caustic_eligible:
@@ -890,8 +962,48 @@ def run(payload: Path, config_path: Path, output: Path, *,
         if caustic_options is None or not tiles or tiles.get('target_samples_per_pixel') is None:
             raise ValueError('a vector back records the caustic photon arrivals of a sample-target Studio photograph')
         vector_back=VectorBack.from_mapping(config['vector_back'])
+        if vector_back.owner is not None:
+            # the packed material of the owner triangles (studio_photo_geometry)
+            vector_back.bind_owner_material(geometry_stats['vector_back_owner']['material'])
         geometry_stats['vector_back']=vector_back.mapping()
     vector_events={}
+    # Sensors (studio_mesh_sensors, camera_software.multisensor): declared subject triangles,
+    # bound to their packed rows.  A sensor reads only in its own shot -- a bare-sensor camera
+    # (studio_bare_sensor) -- never in a thin-lens shot that happens to see its surface.
+    from camera_designer.studio_mesh_sensors import settings as mesh_sensor_settings
+    mesh_sensor_options=mesh_sensor_settings(config)
+    if mesh_sensor_options is not None:
+        sensors=mesh_sensor_options['multisensor']
+        for k,rows in enumerate(geometry_stats['mesh_sensor_rows']):
+            rows=np.asarray(rows,np.int64)
+            sensors.bind(k,rows,geom[rows,0:3],geom[rows,4:7],geom[rows,8:11])
+    bare_sensor_payload=None
+    if (config.get('camera') or {}).get('optical_mode')=='bare-sensor':
+        from camera_designer import studio_bare_sensor
+        from camera_software.sensor_back import MeshBack
+        k=config['camera'].get('bare_sensor')
+        if (mesh_sensor_options is None or type(k) is not int or not 0<=k<len(sensors.sensors)
+                or not isinstance(sensors.sensors[k],MeshBack)):
+            raise ValueError('a bare-sensor shot names one declared mesh sensor (camera.bare_sensor)')
+        if config.get('live') or total_frames!=1:
+            raise ValueError('a bare-sensor shot is one still')
+        bare_layout=studio_bare_sensor.layout(sensors.sensors[k])
+        if tiles and (tiles['width'],tiles['height'])!=(bare_layout['width'],bare_layout['height']):
+            raise ValueError('a tiled bare-sensor shot is its mosaic size (camera width/height, no oversampling)')
+        bare_sensor_payload=studio_bare_sensor.payload(sensors.sensors[k])
+        geometry_stats['bare_sensor']=dict(sensor=k,layout=bare_layout,module=studio_bare_sensor.MAGIC)
+    # Painted wave regions (studio_wave_route): their light is solved by native T4 and returns
+    # as caustic photons, so the route rides on the caustic photon passes.
+    from camera_designer.studio_wave_route import settings as wave_route_settings
+    wave_route_options=wave_route_settings(config)
+    wave_route=None
+    if wave_route_options is not None:
+        if caustic_options is None:
+            raise ValueError('a wave route returns its exits as caustic photons: it needs a caustic-photon Studio photograph')
+        from camera_designer.studio_wave_route import WaveRoute
+        wave_route=WaveRoute(wave_route_options,scene,wavelengths)
+        contexts=wave_route.append_to(contexts)
+        geometry_stats['wave_route']=wave_route.summary()
     preparation_status["geometry_stats"] = geometry_stats
     effective_config["geometry_stats"] = geometry_stats
     effective_config["camera_geometry_version"] = CAMERA_GEOMETRY_VERSION
@@ -974,40 +1086,110 @@ def run(payload: Path, config_path: Path, output: Path, *,
         directional_quantization_divisor=(16777216 if config.get('emitter_sampling',{}).get('refresh_each_sweep') else 65535),
         volume_extinction=volume_extinction,
         caustic_photons=caustic_options is not None,
+        wave_route=wave_route,
+        mesh_sensor_arrivals=bare_sensor_payload is not None,
     )
     if state is None:
         raise RuntimeError("Spectral GPU ray-field shader did not link")
+    # A bare-sensor shot's own sensor also reads the forward light that touches it
+    # (studio_mesh_sensors): an ordinary forward pass with capture after every photon pass.
+    sensor_arrivals=None
+    if bare_sensor_payload is not None:
+        if caustic_options is None:
+            raise ValueError('bare-sensor arrivals ride on the caustic photon populations')
+        if wave_route is not None:
+            raise ValueError('bare-sensor arrivals trace the photon roots; wave-route exits are not yet captured')
+        from camera_designer.studio_mesh_sensors import MeshSensorArrivals
+        sensor_arrivals=MeshSensorArrivals(sensors,mesh_sensor_options['capacity'],len(geom))
+    if wave_route is not None:
+        wave_route.bind_forward(state['prog'])
     photon_map=None
     if caustic_options is not None:
         from camera_designer.studio_caustic_photons import CausticPhotonMap
         photon_map=CausticPhotonMap(caustic_options,bounds)
+        # The caustic camera gathers photons and never reads the forward voxel field
+        # (demo_pluck_gl: its voxel reads are compiled out under STUDIO_CAUSTICS), so forward
+        # segments are not stepped into it.
+        from OpenGL.GL import glUseProgram as _use, glGetUniformLocation as _loc, glUniform1i as _set1i
+        _use(state['prog']); _set1i(_loc(state['prog'], b'uForwardFieldSkip'), 1); _use(0)
+        print('  [photons] forward voxel field not deposited: the caustic camera does not read it', flush=True)
         from camera_designer.studio_native_emitters import sampling_settings as _photon_root_settings
         photon_root_settings=_photon_root_settings(config)
-    def rebake_photons(accumulator):
+    def rebake_photons(accumulator, slice_scene=None):
         # Expire the map: new native roots (emission points, directions) and
         # a new seed for every pass, then the next radius of the schedule.
+        # A timed slice (slice_scene: its geometry and emitter powers) has its NEE population
+        # installed by install_timed_light_frame; its photons are emitted at the slice's state.
         from camera_designer.studio_native_emitters import install_source_population
         index=photon_map.passes+1
+        clock=time.perf_counter()
         rays=int(photon_map.options['rays'])
         rays=max(len(scene[7]),rays-rays%max(1,len(scene[7])))
-        install_source_population(renderer,state,accumulator,scene,wavelengths,photon_root_settings,index,ray_jobs=rays)
+        if slice_scene is None:
+            install_source_population(renderer,state,accumulator,scene,wavelengths,photon_root_settings,index,ray_jobs=rays)
+        emitting=scene if slice_scene is None else slice_scene
         # One native root per photon, an independent population per pass
         # (the native seed rotates the point set; 42 is never used here).
         from camera_designer.studio_native_emitters import native_emissive_sources
         photon_seed=(photon_root_settings['seed']+0x40000000+index)%2147483648
-        roots=native_emissive_sources(scene,wavelengths,ray_budget=rays,seed=photon_seed)
+        roots=native_emissive_sources(emitting,wavelengths,ray_budget=photon_map.options['roots'] or rays,seed=photon_seed)
         if photon_map.options['spectrum']=='continuous':
             from camera_designer.studio_native_emitters import continuous_root_frequencies
-            roots=continuous_root_frequencies(roots,scene,wavelengths,seed=photon_seed)
+            roots=continuous_root_frequencies(roots,emitting,wavelengths,seed=photon_seed)
         def pump(n):
             renderer._clear_prebuilt(state)
             state['_pump_seed']=(7919*index+101)&0x7FFFFFFF
             renderer._gpu_pump_prebuilt(state,n_rays=n)
+        roots_s=time.perf_counter()-clock
+        clock=time.perf_counter()
         with photon_map.emit_from(state,roots) as n_roots:
-            photon_pass=photon_map.rebake(state,pump,n_sources=n_roots)
+            after=None
+            if wave_route is not None:
+                # The crossings of this population go to native T4; its exits are traced into
+                # this pass's map as photon populations of their own (photon flux = exit power).
+                def trace_exit_piece(rows):
+                    from OpenGL.GL import glUseProgram,glGetUniformLocation,glUniform1f
+                    with photon_map.emit_from(state,rows) as n_exit:
+                        glUseProgram(state['prog'])
+                        glUniform1f(glGetUniformLocation(state['prog'],b'uCausticFluxScale'),1.0)
+                        glUseProgram(0)
+                        renderer._gpu_pump_prebuilt(state,n_rays=n_exit)
+                wave_route.begin_capture(state['prog'])
+                after=lambda traced:wave_route.trace_exits(state['prog'],roots,rays=traced,n_sources=n_roots,trace=trace_exit_piece)
+            photon_pass=photon_map.rebake(state,pump,n_sources=n_roots,after=after,once=wave_route is not None)
+            if wave_route is not None:
+                wave_route.passes[-1]['pass_index']=index
+                photon_pass=dict(photon_pass,wave_route=wave_route.passes[-1])
+        photon_pass=dict(photon_pass,seconds=dict(roots=roots_s,photons=time.perf_counter()-clock))
+        print(f"  [photons] pass {index}: {photon_pass.get('rays')} rays from {len(roots)} roots; "
+              f"{photon_pass.get('photons')} stored, {photon_pass.get('dropped',0)} dropped; "
+              f"roots {roots_s:.1f} s, trace+build {photon_pass['seconds']['photons']:.1f} s",flush=True)
+        if sensor_arrivals is not None:
+            # The same population again as an ordinary forward pass (every bounce, not only
+            # L S+ D), each root as many times as the photon pass traced it, its arrivals on the
+            # sensors captured in chunks sized to the store; flux pi N / n, the photon gather's.
+            from camera_designer.studio_caustic_photons import flux_scale
+            from camera_software.sensor_back import DichroicPrismBack
+            def ordinary(n,chunk):
+                renderer._clear_prebuilt(state)
+                state['_pump_seed']=(7919*index+202+104729*chunk)&0x7FFFFFFF
+                renderer._gpu_pump_prebuilt(state,n_rays=n)
+            clock=time.perf_counter()
+            repeats=max(1,rays//len(roots))
+            sensor_arrivals.last=sensor_arrivals.capture_population(state['prog'],
+                lambda rows:photon_map.emit_from(state,rows),roots,ordinary,
+                flux_scale(len(roots),len(roots)*repeats),
+                [2.99792458e17/nm for nm in DichroicPrismBack.LINE_NM],index,repeats=repeats,
+                progress=lambda p:print(f"  [arrivals] pass {p['population']} chunk {p['chunk']}: roots "
+                    f"{p['roots'][0]}..{p['roots'][1]} of {p['of']} x{repeats} = {p['rays']} rays -> "
+                    f"{p['arrivals']} arrivals{' OVERFLOW, retrace at half' if p['overflow'] else ''}; "
+                    f"{time.perf_counter()-clock:.1f} s",flush=True))
+            photon_pass=dict(photon_pass,sensor_arrivals=sensor_arrivals.captures[-1])
+            photon_pass['seconds']['arrivals']=time.perf_counter()-clock
         # Tiles retrace the same populations (passes restart per tile): record each once.
         if vector_back is not None and index not in vector_events:
-            vector_events[index]=vector_back.accept(photon_map.photons(),index)
+            accepted=vector_back.accept(photon_map.photons(),index)
+            vector_events[index]=vector_back.integrate_population(accepted) if vector_back.integrate else accepted
         return photon_pass
     if response_requested:
         state["response_lineage"]=response_lineage
@@ -1065,11 +1247,14 @@ def run(payload: Path, config_path: Path, output: Path, *,
           f"{bounce_diagnostic.get('warning', '')}", flush=True)
     camera = initial_config.get("camera", {})
     resolution = int(camera.get("resolution", 256))
-    if not tiles and resolution not in (128, 256, 512, 768, 1024, 2048, 4096):
+    if bare_sensor_payload is None and not tiles and resolution not in (128, 256, 512, 768, 1024, 2048, 4096):
         raise ValueError("preview resolution must be 128, 256, 512, 768, 1024, 2048, or 4096")
     live = config.get("live")
     width = int(live["width"]) if live else tiles["width"] if tiles else resolution
     height = int(live["height"]) if live else tiles["height"] if tiles else resolution
+    if bare_sensor_payload is not None and not tiles:
+        # the sensor's own mosaic: (u, v) macro-pixels of direction cells
+        width,height=geometry_stats['bare_sensor']['layout']['width'],geometry_stats['bare_sensor']['layout']['height']
     if live:
         from camera_designer.sensor_history import SensorHistoryLayout
         if transport != "fixed:3" or total_frames != 1 or width > 512 or height > 512:
@@ -1091,12 +1276,20 @@ def run(payload: Path, config_path: Path, output: Path, *,
         next_response_lineage={} if response_requested else None
         next_scene, next_spheres, next_stats, _ = prepare_photo_geometry(
             next_config, vertices, material_ids, pbr, **({"material_lineage_out": next_lineage} if next_lineage is not None else {}), **({"response_lineage_out":next_response_lineage} if response_requested else {}))
+        # The worker's own entries (caustic photons, vector back, bare sensor) follow from the
+        # config, not the camera pose: a re-prepared scene keeps them.
+        next_stats = {**{k: v for k, v in geometry_stats.items() if k not in next_stats}, **next_stats}
         next_geom, next_shade, next_mat, next_tris, next_ctx, _, next_bounds, _ = next_scene
         next_bounds = (next_bounds[0] - margin, next_bounds[1] + margin)
         next_nodes, next_ids = renderer._build_gpu_bvh(next_tris)
+        if wave_route is not None:
+            # The painted regions stay in the forward pass's contexts across camera changes.
+            next_ctx = wave_route.append_to(next_ctx)
         renderer._update_prebuilt_geometry(state, next_geom, next_shade, next_mat,
             next_nodes, next_ids, next_ctx, next_bounds, next_spheres,
             native_pbr=MaterialDatabase.instance().build_tensors()["pbr"])
+        if wave_route is not None:
+            wave_route.bind_forward(state['prog'])
         if receive_light_field:
             state["directional_record"]["material_lineage"] = next_lineage
         if response_requested:state["response_lineage"]=next_response_lineage
@@ -1134,7 +1327,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
         sensor_spheres = lane['spheres'] if lane is not None else sphere_regions
         sensor_stats = lane['stats'] if lane is not None else geometry_stats
         optical_mode = frame_camera.get('optical_mode', 'analytical')
-        if optical_mode not in ('analytical', 'compound-four-group', 'compound-manifest-four-group'):
+        if optical_mode not in ('analytical', 'compound-four-group', 'compound-manifest-four-group', 'bare-sensor'):
             raise ValueError('unsupported Studio optical_mode')
         compound_lens_spec = None
         if optical_mode in ('compound-four-group', 'compound-manifest-four-group'):
@@ -1166,6 +1359,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
             response_owner._retention_reserved_bytes=response_consumer.memory_budget_bytes+application_bytes
             response_owner.identity['film_response']=film_response
             sensor_state['response_camera_owner']=response_owner
+        from camera_designer.studio_sensor_interest import PixelInterest
         accumulator = renderer.SensorAccumulator(
             ssbo_tris=sensor_state["ssbo"][0], ssbo_nodes=sensor_state["ssbo"][1],
             ssbo_ids=sensor_state["ssbo"][2], ssbo_shade=sensor_state["ssbo"][9],
@@ -1193,7 +1387,11 @@ def run(payload: Path, config_path: Path, output: Path, *,
             volume_extinction=sensor_state.get("volume_extinction"),
             surface_transport=surface_transport,
             compound_lens_spec=compound_lens_spec,
+            **({"bare_sensor_payload":bare_sensor_payload} if optical_mode=='bare-sensor' else {}),
             caustic_photons=photon_map if lane is None else None,
+            wave_route=wave_route if lane is None else None,
+            pixel_interest=(None if pixel_interest_options is None or lane is not None else
+                            PixelInterest(*((width, height) if window else (sensor_width, sensor_height)))),
             **({"light_field_information":response_owner} if response_owner is not None else {}),
         )
         if response_requested:sensor_state['response_camera_accumulator']=accumulator
@@ -1341,11 +1539,68 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     lane['installed_fixture_geometry']=active_fixture_geometry
                     lane['installed_geometry_revision']=0
                     lane['installed_spheres']=lane['spheres']
-                for interval_index, interval in enumerate(timed_frames):
+                timed_photon_passes = []
+                # Streamed exposure (studio_exposure_loops): the shutter interval integrated once
+                # per loop, each loop its own time samples; the published image is the mean loop.
+                exposure_loops = ExposureLoops(len(timed_programs), **exposure_convergence)
+                loop_timing = {}
+                published_status = None
+                # The parts of the light state that never change (studio_static_light): when only
+                # named emitter gains vary across every declared slice, each lane's scene is
+                # prepared once (plus once per varying emitter) and a slice only rewrites emission.
+                from camera_designer.studio_static_light import StaticLightScenes, varying_emitter_gains
+                gain_only = varying_emitter_gains(
+                    [item for loop_intervals, _ in timed_programs for item in loop_intervals])
+                static_light = None
+                if gain_only is not None:
+                    first_interval = timed_programs[0][0][0]
+                    def prepare_static_scene(lane_camera, profiles):
+                        lane_scene, lane_spheres, _, _ = prepare_photo_geometry(
+                            {**config, 'camera': lane_camera,
+                             'fixtures': {**config['fixtures'], **active_fixture_geometry,
+                                          'pbr': first_interval['pbr'], 'emitter_profiles': profiles},
+                             'transport': lane_camera.get('sensor_transport', transport)},
+                            vertices, material_ids, pbr, prepare_sources=False)
+                        return lane_scene, lane_spheres
+                    static_light = StaticLightScenes(gain_only, prepare_static_scene)
+                # The per-emitter basis (studio_static_light.basis_frames): each loop traced as one
+                # term per light group weighted by its integrated gain, instead of per time slice.
+                from camera_designer.studio_static_light import BASIS, basis_declared, basis_frames, term_label
+                basis_terms = None
+                if basis_declared(config):
+                    if static_light is None:
+                        raise ValueError('exposure_basis needs an exposure whose slices change only emitter gains')
+                    basis_records = timed_programs[0][0][0]['emitter_profiles']['records']
+                    def constant_light(pattern):
+                        return static_light.constant_light(lane_records[0]['camera'], basis_records, pattern)
+                    def slice_sweeps(item):
+                        return max(1, int(round((float(item['t1']) - float(item['t0'])) * exposure_substeps / seconds)))
+                    loop_terms = [basis_frames(loop_intervals, gain_only, slice_sweeps, constant_light)
+                                  for loop_intervals, _ in timed_programs]
+                    timed_programs = [_timed_exposure_program(terms, {**config['fixtures'], 'trigger_emitters': []},
+                                                              terms[-1]['t1']) for terms in loop_terms]
+                    basis_terms = {}
+                    basis_readback = None
+                    interest_work = {}
+                    print(f"  [exposure] basis: {len(timed_programs[0][0])} terms per loop "
+                          + ", ".join(term_label(item) + f" {item['basis_weight_s']*1e6:.3f} us"
+                                      for item in timed_programs[0][0])
+                          + f", {timed_programs[0][0][0]['basis_sweeps']} sweeps each", flush=True)
+                print(f"  [exposure] static light: "
+                      + (f"only the gains of emitter materials {gain_only} vary; each lane's scene is "
+                         f"prepared once per on-pattern plus once per emitter on in it" if static_light is not None
+                         else "geometry or materials change across slices; every slice is prepared"),
+                      flush=True)
+                def timed_schedule():
+                    for loop_index, (loop_intervals, loop_barrier) in enumerate(timed_programs):
+                        for interval_index, interval in enumerate(loop_intervals):
+                            yield (loop_index, interval_index, interval, loop_barrier,
+                                   interval_index + 1 == len(loop_intervals))
+                for loop_index, interval_index, interval, loop_barrier, loop_end in timed_schedule():
                     dt = float(interval['t1']) - float(interval['t0'])
                     if not np.isfinite(dt) or dt <= 0:
                         raise ValueError('timed exposure needs positive finite state intervals')
-                    held_key=interval.get('_held_frame_key',interval_index)
+                    held_key=(loop_index,interval.get('_held_frame_key',interval_index))
                     if 'vertices' in interval and held_key!=last_geometry_capture:
                         active_fixture_geometry={'vertices':interval['vertices'],
                                                  'material_ids':interval['material_ids']}
@@ -1354,7 +1609,12 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     fixture = {**config['fixtures'], **active_fixture_geometry, 'pbr': interval['pbr'],
                                'emitter_profiles': interval['emitter_profiles']}
                     def prepare_lane_scene(lane_camera, fallback_geometry=None):
-                        held_key = interval.get('_held_frame_key', interval_index)
+                        if 'basis_term' in interval and fallback_geometry is None:
+                            return static_light.term_scene(lane_camera, interval['emitter_profiles']['records'],
+                                                           interval['basis_pattern'], interval['basis_term'])
+                        if static_light is not None and fallback_geometry is None:
+                            return static_light.scene(lane_camera, interval['emitter_profiles']['records'])
+                        held_key = (loop_index, interval.get('_held_frame_key', interval_index))
                         if prepared_scene_cache['key'] != held_key:
                             prepared_scene_cache['key'] = held_key
                             prepared_scene_cache['scenes'].clear()
@@ -1367,12 +1627,48 @@ def run(payload: Path, config_path: Path, output: Path, *,
                             vertices, material_ids, pbr, prepare_sources=False)
                             prepared_scene_cache['scenes'][lane_key]=(lane_scene,lane_spheres)
                         return prepared_scene_cache['scenes'][lane_key]
-                    sweeps = max(1, int(round(dt * exposure_substeps / seconds)))
+                    sweeps = (int(interval['basis_sweeps']) if 'basis_sweeps' in interval
+                              else max(1, int(round(dt * exposure_substeps / seconds))))
+                    from camera_designer.studio_native_emitters import (sampling_settings as _slice_sampling,
+                                                                        reseeded_population)
+                    def slice_population(lane):
+                        # A new native root set per slice and lane (seed + lane index, as prepared):
+                        # each slice's area NEE and forward roots are an independent estimate.
+                        lane['population_index'] = lane.get('population_index', -1) + 1
+                        settings = _slice_sampling(config)
+                        settings = {**settings, 'seed': (settings['seed'] + int(lane['index'])) % 2147483648}
+                        return reseeded_population(lane['scene'], transport_wavelengths(lane['transport']),
+                                                   settings, lane['population_index'])
+                    slice_rebake = None
+                    if photon_map is not None:
+                        # The photon map is the first lane's (its camera gathers it).
+                        if len(lane_records) != 1:
+                            raise ValueError('timed caustic photons serve one sensor lane')
+                        def slice_rebake(lane, slice_scene):
+                            photon_pass = rebake_photons(lane['accumulator'], slice_scene)
+                            timed_photon_passes.append(dict(photon_pass, loop=loop_index, slice=interval_index,
+                                                            t0=float(interval['t0']), t1=float(interval['t1'])))
+                            return photon_pass['rays']
+                    interest_fraction = None
+                    if pixel_interest_options is not None:
+                        # This term's q from its own earlier loops (studio_sensor_interest.interest).
+                        from camera_designer.studio_sensor_interest import interest as pixel_interest_map
+                        total, total_sq, count = basis_terms.get(term_label(interval), (0.0, 0.0, 0))
+                        lane_interest = lane_records[0]['accumulator']._pixel_interest
+                        lane_interest.set(np.ones((lane_interest.height, lane_interest.width), np.float32)
+                                          if count < 2 else
+                                          pixel_interest_map(total, total_sq, count,
+                                                             target=exposure_convergence['relative_error'],
+                                                             floor=pixel_interest_options['floor']))
+                        interest_fraction = lane_interest.work_fraction
+                        interest_work[term_label(interval)] = interest_fraction
+                    timing_before = dict(loop_timing)
                     launched, submitted = _dispatch_timed_sensor_lanes(
                         lane_records, interval, interval_index,
                         prepare_scene=prepare_lane_scene, renderer=renderer,
-                        barrier=timed_barrier, sweeps=sweeps, finish=glFinish,
-                        geometry_revision=geometry_revision)
+                        barrier=loop_barrier, sweeps=sweeps, finish=glFinish,
+                        geometry_revision=geometry_revision, rebake=slice_rebake, timing=loop_timing,
+                        population=slice_population)
                     if any(lane.get('installed_geometry_revision')==geometry_revision and
                            lane.get('unsupported_geometry_revision')!=geometry_revision for lane in lane_records):
                         for lane in lane_records:
@@ -1381,9 +1677,44 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     field_ray_jobs += launched
                     sensor_sites += submitted
                     epoch += 1
+                    if sensor_arrivals is not None and getattr(sensor_arrivals, 'last', None) is not None:
+                        sensor_arrivals.add(sensor_arrivals.last, dt)      # power x seconds: J per cell
+                        sensor_arrivals.last = None
+                    if basis_terms is not None:
+                        # The term's unit image: its sensor increment over its weight (per unit gain).
+                        readback = _sensor_sum(accumulator, transport)
+                        increment = readback if basis_readback is None else readback - basis_readback
+                        basis_readback = readback
+                        term = term_label(interval)
+                        unit = increment / float(interval['basis_weight_s'])
+                        total, total_sq, count = basis_terms.get(term, (0.0, 0.0, 0))
+                        basis_terms[term] = (total + unit, total_sq + unit * unit, count + 1)
+                    slice_parts = {key: value - timing_before.get(key, 0.0) for key, value in loop_timing.items()}
+                    progress = dict(loop=loop_index + 1, max_loops=exposure_loops.max_loops,
+                                    slice=interval_index + 1, slices=len(timed_programs[loop_index][0]),
+                                    t0_s=float(interval['t0']), t1_s=float(interval['t1']), sweeps=sweeps,
+                                    slice_seconds=slice_parts, elapsed_s=round(time.monotonic() - frame_start, 1),
+                                    max_wall_seconds=exposure_loops.max_wall_seconds,
+                                    loops_done=exposure_loops.loops)
+                    span = (term_label(interval) + f" x {interval['basis_weight_s']*1e6:.3f} us"
+                            if 'basis_term' in interval
+                            else f"{interval['t0']*1e6:.2f}-{interval['t1']*1e6:.2f} us")
+                    print(f"  [exposure] loop {progress['loop']}/{progress['max_loops']} "
+                          f"{'term' if 'basis_term' in interval else 'slice'} "
+                          f"{progress['slice']}/{progress['slices']} ({span}): "
+                          + ", ".join(f"{k} {v:.1f} s" for k, v in slice_parts.items())
+                          + ("" if interest_fraction is None else f", pixel work {interest_fraction:.3f}")
+                          + f" | elapsed {progress['elapsed_s']} s of {progress['max_wall_seconds']}", flush=True)
+                    _atomic_json(output / 'status.json', {**(published_status or preparation_status),
+                                                         'state': 'exposing', 'progress': progress})
+                    if loop_end:
+                        exposure_loops.add(_sensor_sum(accumulator, transport), loop_timing)
+                        loop_timing = {}
                     now = time.monotonic()
-                    done = interval_index + 1 == len(timed_frames)
-                    if done or now - last_snapshot >= snapshot_seconds:
+                    done = loop_end and exposure_loops.finished
+                    # A streamed exposure publishes whole loops only (their mean).
+                    if done or (now - last_snapshot >= snapshot_seconds
+                                and (loop_end or exposure_loops.max_loops == 1)):
                         lane_statuses = []
                         for lane in lane_records[1:]:
                             lane_output = output / f"lane-{lane['index']:02d}"
@@ -1393,6 +1724,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
                                 transport=lane['transport'], gamma=gamma,
                                 film_response=film_response, display_params=display_params,
                                 frame_elapsed=now-frame_start, publish_status=False,
+                                exposure_scale=exposure_loops.scale,
                                 monochrome=lane['camera'].get('sensor_output')=='mono',
                                 calibration_regions=(config.get('calibration_regions') or [None] * len(lane_records))[lane['index']])
                             lane_statuses.append(dict(index=lane['index'],
@@ -1411,6 +1743,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
                             transport=transport, gamma=gamma, film_response=film_response,
                             display_params=display_params,
                             frame_elapsed=now-frame_start,
+                            exposure_scale=exposure_loops.scale,
                             calibration_regions=(config.get('calibration_regions') or [None] * len(lane_records))[0])
                         if lane_statuses:
                             status['sensor_lanes'] = [dict(index=0, camera=lane_records[0]['camera'],
@@ -1422,11 +1755,44 @@ def run(payload: Path, config_path: Path, output: Path, *,
                             status['sensor_lanes'][0]['calibration_regions'] = status.get('calibration_regions')
                         status['exposure_state_frames'] = interval_index + 1
                         status['stale_geometry_slices'] = sum(lane.get('stale_geometry_slices',0) for lane in lane_records)
-                        status['exposure_integrated_seconds'] = float(interval['t1'])
+                        status['exposure_integrated_seconds'] = seconds if basis_terms is not None else float(interval['t1'])
+                        if timed_photon_passes:
+                            status['timed_caustic_photons'] = timed_photon_passes
+                        status['exposure_loops'] = exposure_loops.report()
+                        if static_light is not None:
+                            status['static_light'] = static_light.report()
+                        published_status = status
+                        print(f"  [exposure] loop {exposure_loops.loops} done: band errors "
+                              f"{exposure_loops.band_relative_errors()}, {exposure_loops.loop_seconds[-1]:.1f} s"
+                              if loop_end else "", flush=True)
+                        if pixel_interest_options is not None:
+                            status['exposure_pixel_interest'] = dict(pixel_interest_options,
+                                version=1, last_pixel_work_by_term=dict(interest_work))
+                        if basis_terms is not None and done:
+                            labels = sorted(basis_terms)
+                            np.savez(output / 'exposure_basis.npz',
+                                     terms=np.array(labels),
+                                     unit_images=np.stack([basis_terms[term][0] / basis_terms[term][2] for term in labels]),
+                                     unit_image_squares=np.stack([basis_terms[term][1] / basis_terms[term][2]
+                                                                  for term in labels]),
+                                     loops_per_term=np.array([basis_terms[term][2] for term in labels]),
+                                     weights_s=np.array([[next((item['basis_weight_s'] for item in intervals
+                                                               if term_label(item) == term), 0.0)
+                                                         for term in labels] for intervals, _ in timed_programs[:exposure_loops.loops]]),
+                                     normalization=np.array('mean over the loops that traced it of the sensor sum per gain-second of each term; '
+                                                            'an exposure is sum_term weight_s x unit_image'))
+                            status['exposure_basis'] = dict(file='exposure_basis.npz', version=BASIS,
+                                terms=labels)
+                        if sensor_arrivals is not None and done:
+                            sensor_arrivals.save(output / 'mesh_sensor_arrivals.npz', exposure_loops.loops,
+                                'mean over loops of sum over slices of seconds x arrival power: J per cell')
+                            status['mesh_sensor_arrivals'] = dict(file='mesh_sensor_arrivals.npz',
+                                captures=len(sensor_arrivals.captures),
+                                arrivals=int(sum(c['arrivals'] for c in sensor_arrivals.captures)))
                         if config.get('calibration_regions'):
                             calibration_history.append({
                                 'epoch': epoch,
-                                'exposure_integrated_seconds': float(interval['t1']),
+                                'exposure_integrated_seconds': seconds if basis_terms is not None else float(interval['t1']),
                                 'sensor_lanes': [
                                     {'index': item['index'],
                                      'calibration_regions': item.get('calibration_regions')}
@@ -1435,6 +1801,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
                             status['calibration_history'] = calibration_history
                         _atomic_json(output/'status.json', status)
                         last_snapshot = now
+                    if done:
+                        break
                 completed_frames = status['frames']
                 for lane in lane_records:
                     lane['accumulator'].destroy()
@@ -1460,11 +1828,20 @@ def run(payload: Path, config_path: Path, output: Path, *,
             last_snapshot = frame_start - snapshot_seconds
             frame_epochs = 0
             tile_sensor_sites = 0
+            # Serial tiles: strips sized to a measured GPU time (studio_dispatch_guard); a ray
+            # history needs its fixed 16-row dispatches and keeps them.
+            dispatch_guard = None
+            if tiles and not accumulator._history_samples and accumulator._sample_evidence is None:
+                from camera_designer.studio_dispatch_guard import DispatchGuard
+                dispatch_guard = DispatchGuard(accumulator)
             while True:
                 if photon_map is not None:
                     if accumulator._row_off == 0:
                         photon_pass=rebake_photons(accumulator)
                         field_ray_jobs += photon_pass['rays']
+                        if sensor_arrivals is not None:
+                            sensor_arrivals.add(sensor_arrivals.last, 1.0)
+                            sensor_arrivals.last = None
                 elif not tiles:
                     renderer._gpu_pump_prebuilt(state, n_rays=8192)
                     field_ray_jobs += 8192 if state.get('n_sources') else 0
@@ -1482,7 +1859,10 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     if response_requested:
                         from camera_designer.studio_response_factory import rebind_response_owner
                         rebind_response_owner(accumulator,state,accumulator._frame_camera)
-                    accumulator.tick(strips=1 if tiles else 4)
+                    if tiles and dispatch_guard is not None:
+                        dispatch_guard.tick(accumulator)
+                    else:
+                        accumulator.tick(strips=1 if tiles else 4)
                 epoch += 1
                 frame_epochs += 1
                 if epoch % 8 == 0:
@@ -1559,6 +1939,11 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     print(json.dumps(status, sort_keys=True), flush=True)
                     last_snapshot = now
                 if done:
+                    if sensor_arrivals is not None:
+                        if tiles:
+                            raise ValueError('bare-sensor arrivals are an untiled shot')
+                        sensor_arrivals.save(work_output / 'mesh_sensor_arrivals.npz', len(sensor_arrivals.captures),
+                            'mean per photon pass of arrival power: W per cell')
                     if tiles:
                         assembly.add(window, work_output / f"exposure-{epoch:06d}.npz",
                                      accumulator._pass * accumulator._samples_per_pixel)
@@ -1573,7 +1958,16 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     accumulator.destroy()
                     accumulator = None
                     break
-        if vector_back is not None:
+        if wave_route is not None:
+            _atomic_json(output / "wave_route.json", wave_route.summary())
+        if vector_back is not None and vector_back.integrate:
+            keys=sorted(vector_events)
+            np.savez(output / "sensor_image.npz",
+                     photons=np.stack([vector_events[k]['photons'] for k in keys]) if keys else np.zeros((0,vector_back.res_h,vector_back.res_w)),
+                     wavelength_nm_x_photons=np.stack([vector_events[k]['wavelength_nm_x_photons'] for k in keys]) if keys else np.zeros((0,vector_back.res_h,vector_back.res_w)),
+                     events=np.array([vector_events[k]['events'] for k in keys],np.int64),
+                     sensor=np.array(json.dumps(vector_back.mapping())), populations=np.int64(len(keys)))
+        if vector_back is not None and not vector_back.integrate:
             events=np.concatenate([vector_events[k] for k in sorted(vector_events)]) if vector_events else np.zeros((0,len(VectorBack.EVENT_FIELDS)))
             np.savez(output / "vector_events.npz", events=events, fields=np.array(VectorBack.EVENT_FIELDS),
                      sensor=np.array(json.dumps(vector_back.mapping())), populations=np.int64(len(vector_events)))

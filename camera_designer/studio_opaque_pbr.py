@@ -134,6 +134,16 @@ CAMERA=r'''
             }
 '''
 
+CAMERA_FLOOR='            for (int i = 0; i < nl; i++) tp_max = max(tp_max, throughput[i]);\n'
+CAMERA_LOBE_FLOOR='                for (int i = 0; i < nl; i++) tp_after = max(tp_after, throughput[i]);\n'
+
+def _roulette(variable,floor):
+    """GLSL placed before the floor's own break: a survivor is lifted to the floor."""
+    pad=' '*(16 if variable=='tp_after' else 12)
+    guard=f'{variable}>0.0&&{variable}<{floor}'+('&&hit_id>=0' if variable=='tp_max' else '')
+    return (f'{pad}if({guard}){{float studio_survive={variable}/{floor};'
+            f'if(rand01(rng)<studio_survive){{for(int i=0;i<nl;++i)throughput[i]/=studio_survive;{variable}={floor};}}}}\n')
+
 def _once(source,old,new):
     if source.count(old)!=1:raise ValueError('opaque PBR shader seam changed: '+old[:80])
     return source.replace(old,new,1)
@@ -182,6 +192,12 @@ def with_opaque_pbr(source,*,camera=False):
         source=_once(source,'                vec3 direct_bands = vec3(0.0);','                vec3 direct_bands = vec3(0.0),direct_direction;')
         source=_once(source,'sample_direct_light(hp, n, rng, direct_freq, direct_bands, area_factor, area_tri)','sample_direct_light(hp, n, rng, direct_freq, direct_bands, area_factor, area_tri,direct_direction)')
         source=_once(source,'            vec3  surf_albedo = tri.albedo.rgb;','            vec3  surf_albedo = tri.albedo.rgb;\n'+CAMERA)
+        # The camera's absolute throughput floors (0.003 per bounce, 0.005 after a legacy
+        # lobe) become Russian roulette (owner, 2026-12-05): a path below the floor survives
+        # with p = throughput / floor and is weighed 1/p, so no energy is dropped and the
+        # work bound stays where it was.  Paths above the floor draw nothing: unchanged.
+        for line,variable,floor in ((CAMERA_FLOOR,'tp_max','0.003'),(CAMERA_LOBE_FLOOR,'tp_after','0.005')):
+            source=_once(source,line,line+_roulette(variable,floor))
     else:
         anchor='        if(spectral_reflector)reflectivity=studio_reflector_rho(tri,packet.x,cos_i);'
         if source.count(anchor)!=2:raise ValueError('forward/reactive opaque material seam changed')

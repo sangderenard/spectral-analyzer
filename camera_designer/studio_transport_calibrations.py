@@ -14,6 +14,8 @@ compares the products with a law that does not come from the renderer under test
   prism         three laser lines through an n=1.5 prism: spot positions vs single-index Snell
                 (what is authored) and vs BK7 dispersion (what a scientific glass needs).
   convergence   the mirror ratio's error and its error bar against sample count.
+  painted_iris  the Studio -> T4 route: a laser through a painted iris, its far field read from
+                the screen's vector back against the native calibration's rows.
 
 Error bars are delete-one-tile jackknife standard errors over contiguous 32-pixel image tiles
 (pixels inside one photon gather radius are correlated; tiles are not).  Every result row carries
@@ -666,6 +668,67 @@ def check_newton_vector(img, packets, engine="studio-glsl", vector=None):
     return rows
 
 
+def check_painted_iris(img, packets, engine="studio-glsl", vector=None, route=None):
+    """The Studio -> T4 route (camera_designer.studio_wave_route) on painted_iris's iris.
+
+    A Studio laser lights the iris; the rays entering its painted regions (patches along the
+    blade edges, the join's opening) are solved by native T4 and return as caustic photons; the
+    screen behind is a vector back.  The far field is the arrivals' directions in the iris frame,
+    read by the native calibration's own reader (wave_t4_calibrations.iris_far_field) and held to
+    the same rows: the spike count, each spike's azimuth against its edge normal, and the spike
+    envelope's exponent and between-spike contrast against the full-aperture Fourier pattern.
+    Energy: the power arriving on the screen against the power the route's exits carried (the
+    screen spans +-0.46 rad; the far field beyond it carries a part of the diffracted share).
+    Each photon population is counted once (tiles retrace populations; the route records
+    each solve with its population)."""
+    from camera_software.sensor_back import VectorBack
+    from .studio_wave_route import ApertureFrame, aperture_from_parameters
+    from .wave_t4_calibrations import iris_far_field
+    if vector is None or route is None:
+        raise ValueError("painted_iris needs the vector back's events and the route's ledger")
+    rows = []
+    for name in sorted(packets):
+        g = packets[name]["geometry"]["painted_iris"]
+        iris = aperture_from_parameters(g["aperture"]); n = int(iris.element_count)
+        if tuple(vector[name]["fields"]) != VectorBack.EVENT_FIELDS:
+            raise ValueError("vector back event fields changed")
+        ev = np.asarray(vector[name]["events"])
+        frame = ApertureFrame(g["center"], g["axis"])
+        d = frame.to_local(np.column_stack([VectorBack.field(ev, k) for k in ("dx", "dy", "dz")]), direction=True)
+        power = VectorBack.field(ev, "power").astype(np.float64)
+        lam = float(np.average(VectorBack.field(ev, "wavelength_nm"), weights=power)) * 1e-9
+        ff = iris_far_field(iris, lam, d, power, join=True, seed=1)
+        del d
+        peaks, normals, env, w = ff["peaks"], ff["normals"], ff["env"], ff["w"]
+        passes = {}
+        for record in route[name]["passes"]:
+            passes.setdefault(record.get("pass_index"), record)
+        solves = [s for record in passes.values() for s in record["solves"]]
+        exit_power = float(sum(s["exit_power"] for s in solves))
+        submitted = float(sum(s["submitted_power"] for s in solves))
+        prefix = f"{n} blades (Studio route)"
+        rows.append(_row(f"{prefix}: far-field spikes (count)", len(peaks), len(normals), float("nan"), 0,
+                         relative=False, events=int(len(ev)), populations=len(passes)))
+        rows.append(_row(f"{prefix}: spike azimuth - edge normal (deg), each spike", ff["offsets"],
+                         np.zeros(len(normals)), ff["ses"], 2.0, relative=False))
+        rows.append(_info(_row(f"{prefix}: spike azimuth by density peak - edge normal (deg), each spike",
+                               ff["peak_offsets"], np.zeros(len(normals)), ff["peak_ses"], 2.0, relative=False)))
+        rows.append(_row(f"{prefix}: spike envelope exponent (power per unit angle ~ theta^p) vs full-aperture Fourier",
+                         env["p_w2"], env["p_fourier"], env["p_w2_se"], .05))
+        rows.append(_row(f"{prefix}: between-spike / on-spike power, 20-100 mrad, vs full-aperture Fourier",
+                         env["contrast_w2"], env["contrast_fourier"], env["contrast_w2_se"], .05))
+        rows.append(_row(f"{prefix}: power on the screen / power of the route's exits", float(power.sum()) / exit_power,
+                         1.0, float("nan"), .02))
+        rows.append(_info(_row(f"{prefix}: edge-diffracted share of power on the screen",
+                               float(w.sum() / max(power.sum(), 1e-300)), float("nan"), float("nan"), 0.0)))
+        rows.append(_info(_row(f"{prefix}: route exits / route crossings (power)", exit_power / max(submitted, 1e-300),
+                               float("nan"), float("nan"), 0.0,
+                               crossings=int(sum(s["crossings"] for s in solves)),
+                               exit_rays=int(sum(s["exit_rays"] for s in solves)),
+                               solve_seconds=round(float(sum(s["seconds"] for s in solves)), 1))))
+    return rows
+
+
 CALIBRATIONS = {
     "mirror": (("mirror", "virtual", "direct"), check_mirror),
     "furnace": (("furnace",), check_furnace),
@@ -677,6 +740,7 @@ CALIBRATIONS = {
     "prism_line": (("prism_line_633", "prism_line_532", "prism_line_405"), check_prism_line),
     "newton": (("newton_sf5", "newton_sf5_card"), check_newton),
     "newton_vector": (("newton_sf5_vector",), check_newton_vector),
+    "painted_iris": (("painted_iris_6", "painted_iris_5"), check_painted_iris),
 }
 CONVERGENCE_SPP = (16, 64, 256, 1024)
 

@@ -4,7 +4,7 @@ usage: python tests/studio_transport_calibration_check.py [--calibrations furnac
            [--engine studio-glsl] [--seeds 1,2] [--out DIR] [--tier preview|check|reference]
 
 Calibrations (camera_software/calibration_modes.py, routine "transport-orders"): mirror, glass,
-furnace, reciprocity, superposition, prism, prism_bk7, prism_line, newton, newton_vector, convergence.  Every scene is a transport-parity work
+furnace, reciprocity, superposition, prism, prism_bk7, prism_line, newton, newton_vector, painted_iris, convergence.  Every scene is a transport-parity work
 order (camera_designer.studio_transport_parity); products are cached in --out by order hash.
 Each calibration prints one line per measurement (verdict PASS / PASS-TOL / INCONCLUSIVE / FAIL /
 INFO), the scenes' render seconds, and writes <out>/<calibration>.png and .json.  What makes an
@@ -20,7 +20,7 @@ from camera_designer import studio_parity_scenes as scenes
 from camera_designer import studio_transport_calibrations as cal
 from camera_designer import studio_transport_parity as tp
 
-ORDER = ("furnace", "reciprocity", "superposition", "mirror", "glass", "prism", "prism_bk7", "prism_line", "newton", "newton_vector", "convergence")
+ORDER = ("furnace", "reciprocity", "superposition", "mirror", "glass", "prism", "prism_bk7", "prism_line", "newton", "newton_vector", "painted_iris", "convergence")
 
 
 # Detail tiers (STUDIO_CALIBRATION_IMAGE_STANDARD.md): samples per pixel as a multiple of the
@@ -47,12 +47,15 @@ def render(names, engine, seeds, out, spp=None, tier="check"):
         images[name] = merged["image"]
         if "vector" in merged:
             VECTOR[name] = merged["vector"]
+        if "wave_route" in merged["meta"]:
+            ROUTE[name] = merged["meta"]["wave_route"]
         SECONDS[name] = float(merged["meta"]["seconds"])
     return packets, images
 
 
 VECTOR = {}    # vector back events per scene (camera_software.sensor_back.VectorBack)
 SECONDS = {}   # render seconds per scene (cached products keep their original render time)
+ROUTE = {}     # Studio -> T4 route ledger per scene (camera_designer.studio_wave_route)
 
 
 def report(key, rows, out, names=(), tier="check"):
@@ -102,6 +105,8 @@ def main():
                         rows = check(images, packets, a.engine, reference=(z["arr_0"], z["arr_1"], z["arr_2"]))
                 elif key == "newton_vector":
                     rows = check(images, packets, a.engine, vector=VECTOR)
+                elif key == "painted_iris":
+                    rows = check(images, packets, a.engine, vector=VECTOR, route=ROUTE)
                 else:
                     rows = check(images, packets, a.engine)
                 cal.picture([images[n] for n in names], out / f"{key}.png")

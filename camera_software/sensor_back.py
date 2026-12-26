@@ -1438,6 +1438,13 @@ class VectorBack(SensorBack):
     Geometry: a rectangle with ``center``, front ``normal`` (toward the light),
     ``tangent`` (the s axis) and ``half_extent`` (s, t); t runs along
     normal x tangent.
+
+    Owner: a back may name the subject triangles it is the face of
+    (``owner``: ``{"start", "count"}``, a subject triangle range as
+    ``boundary_media`` names one).  The photograph resolves that range to the
+    packed material its triangles carry (``bind_owner_material``) and the back
+    then accepts only photons that landed on that material: it reads the light
+    that fell on that mesh, not on a plane that happens to pass through it.
     """
 
     EVENT_FIELDS: Tuple[str, ...] = ("s_m", "t_m", "x_m", "y_m", "z_m", "dx", "dy", "dz",
@@ -1448,8 +1455,19 @@ class VectorBack(SensorBack):
                  center, normal, tangent, half_extent,
                  profile: Optional[SensorBackProfile] = None,
                  res_w: int = 64,
-                 res_h: int = 64) -> None:
+                 res_h: int = 64,
+                 integrate: bool = False,
+                 owner: Optional[dict] = None) -> None:
         super().__init__(profile, res_w=res_w, res_h=res_h, n_channels=1)
+        # Integrating: the back keeps each population's pixel image (photon number) and
+        # its photon-weighted wavelength sum, never the events -- a fixed memory per pass.
+        self.integrate = bool(integrate)
+        if owner is not None and (not isinstance(owner, dict) or set(owner) != {"start", "count"}
+                                  or not all(isinstance(owner[k], int) for k in owner)
+                                  or owner["start"] < 0 or owner["count"] < 1):
+            raise ValueError("vector back owner must be a subject triangle range {start, count}")
+        self.owner = None if owner is None else dict(owner)
+        self.owner_material: Optional[int] = None
         self.center = np.asarray(center, np.float64).reshape(3)
         n = np.asarray(normal, np.float64).reshape(3)
         tg = np.asarray(tangent, np.float64).reshape(3)
@@ -1467,17 +1485,50 @@ class VectorBack(SensorBack):
     # ── Declaration (scene config) ───────────────────────────────────────────
 
     def mapping(self) -> dict:
-        return {"version": self.MAPPING_VERSION, "center": self.center.tolist(),
-                "normal": self.normal.tolist(), "tangent": self.tangent.tolist(),
-                "half_extent": self.half_extent.tolist()}
+        out = {"version": self.MAPPING_VERSION, "center": self.center.tolist(),
+               "normal": self.normal.tolist(), "tangent": self.tangent.tolist(),
+               "half_extent": self.half_extent.tolist()}
+        if self.integrate:
+            out["integrate"] = {"res_w": int(self.res_w), "res_h": int(self.res_h)}
+        if self.owner is not None:
+            out["owner"] = dict(self.owner)
+        return out
 
     @classmethod
     def from_mapping(cls, value) -> "VectorBack":
-        if (not isinstance(value, dict)
-                or set(value) != {"version", "center", "normal", "tangent", "half_extent"}
+        keys = {"version", "center", "normal", "tangent", "half_extent"}
+        if (not isinstance(value, dict) or not keys <= set(value) <= keys | {"integrate", "owner"}
                 or value["version"] != cls.MAPPING_VERSION):
             raise ValueError("invalid vector_back declaration")
-        return cls(value["center"], value["normal"], value["tangent"], value["half_extent"])
+        grid = value.get("integrate")
+        if grid is not None and (not isinstance(grid, dict) or set(grid) != {"res_w", "res_h"}
+                                 or not all(isinstance(grid[k], int) and 0 < grid[k] <= 4096
+                                            for k in grid)):
+            raise ValueError("invalid vector_back integrate grid")
+        extra = dict(res_w=grid["res_w"], res_h=grid["res_h"], integrate=True) if grid else {}
+        if value.get("owner") is not None:
+            extra["owner"] = value["owner"]
+        return cls(value["center"], value["normal"], value["tangent"], value["half_extent"], **extra)
+
+    def bind_owner_material(self, material: int) -> None:
+        """The packed material the owner's triangles carry, as the photograph
+        resolved it from the owner range."""
+        if self.owner is None:
+            raise ValueError("this vector back names no owner")
+        self.owner_material = int(material)
+
+    def integrate_population(self, events) -> dict:
+        """One population's integrated readout: photon number per pixel (H, W) and the
+        photon-weighted wavelength sum per pixel (nm x photons), row 0 at +t."""
+        ev = np.asarray(events)
+        w = self.photon_weight(ev) if len(ev) else np.zeros(0)
+        rng = ((-self.half_extent[1], self.half_extent[1]), (-self.half_extent[0], self.half_extent[0]))
+        coords = ((-self.field(ev, "t_m"), self.field(ev, "s_m")) if len(ev)
+                  else (np.zeros(0), np.zeros(0)))
+        photons, _, _ = np.histogram2d(*coords, bins=(self.res_h, self.res_w), range=rng, weights=w)
+        nm_sum, _, _ = np.histogram2d(*coords, bins=(self.res_h, self.res_w), range=rng,
+                                      weights=w * (self.field(ev, "wavelength_nm") if len(ev) else w))
+        return {"photons": photons, "wavelength_nm_x_photons": nm_sum, "events": int(len(ev))}
 
     # ── Detection ────────────────────────────────────────────────────────────
 
@@ -1489,9 +1540,12 @@ class VectorBack(SensorBack):
         A photon is detected when it lies on the sensor plane, inside the
         rectangle, on its front face.
         """
-        r = np.asarray(records, np.float32).reshape(-1, 12).astype(np.float64)
+        raw = np.ascontiguousarray(np.asarray(records, np.float32).reshape(-1, 12))
+        r = raw.astype(np.float64)
         if not len(r):
             return np.zeros((0, len(self.EVENT_FIELDS)))
+        if self.owner is not None and self.owner_material is None:
+            raise ValueError("vector back owner is not bound to its packed material")
         p, facing, wi = r[:, 0:3], r[:, 3:6], r[:, 6:9]
         d = p - self.center
         plane = d @ self.normal
@@ -1499,6 +1553,9 @@ class VectorBack(SensorBack):
         tol = 1e-4 * float(self.half_extent.max())
         hit = ((np.abs(plane) <= tol) & (np.abs(s) <= self.half_extent[0]) & (np.abs(t) <= self.half_extent[1])
                & (facing @ self.normal >= 0.99) & (r[:, 10] > 0))
+        if self.owner_material is not None:
+            # the record's material word is the packed material id's bits
+            hit &= raw[:, 11].view(np.uint32) == np.uint32(self.owner_material)
         r, s, t, p, wi = r[hit], s[hit], t[hit], p[hit], wi[hit]
         nm = LIGHT_SPEED_M_S * 1e9 / np.maximum(r[:, 9], 1.0)
         direction = -wi / np.linalg.norm(wi, axis=1, keepdims=True)
@@ -1552,3 +1609,205 @@ class VectorBack(SensorBack):
     def __repr__(self) -> str:
         return (f"VectorBack(center={self.center.tolist()}, half_extent={self.half_extent.tolist()}, "
                 f"hooks={len(self._hooks)})")
+
+
+class MeshBack(SensorBack):
+    """Any mesh as a sensor: every arrival on declared triangles, located by their UVs.
+
+    A camera back, a film plane, a card, a glass envelope: the sensor is the
+    triangles the scene names, exactly -- an arrival is a transport hit on one
+    of them, so the image stops where the mesh stops.  Each triangle carries a
+    (u, v) per vertex; an arrival at barycentrics (b1, b2) reads
+    uv = (1 - b1 - b2) uv0 + b1 uv1 + b2 uv2.  The surface keeps its own
+    material; the back only observes (camera_software.multisensor).
+
+    Each arrival keeps its propagation direction, wavelength (its own, from its
+    frequency), power and optical path length from its emitter root, tagged
+    with its population.  Direction is read in the triangle's frame: normal
+    n = e1 x e2 (the authored winding), tangent along dP/du, bitangent n x t.
+    ``cos_theta`` = wi . n and ``phi`` = atan2(wi . b, wi . t), where wi points
+    back toward the light; arrivals on the back face have cos_theta < 0.
+
+    ``bins`` sets the integrated texture: ``u``, ``v`` (pixels) and optionally
+    ``direction`` [n_cos, n_phi] (equal solid angle over the whole sphere),
+    ``wavelength_nm`` [lo, hi, n] and ``path_m`` [lo, hi, n].  The (v, u) image
+    has row 0 at v = 1.  Flat case: a rectangle with planar UVs bins exactly as
+    ``VectorBack`` with s = (2u - 1) hw, t = (2v - 1) hh.
+    """
+
+    EVENT_FIELDS: Tuple[str, ...] = ("u", "v", "x_m", "y_m", "z_m", "dx", "dy", "dz",
+                                     "cos_theta", "phi", "wavelength_nm", "power",
+                                     "photons_per_power_s", "path_m", "triangle", "population")
+    MAPPING_VERSION = 1
+    MAX_CELLS = 1 << 24
+
+    def __init__(self, triangles, uv, bins, profile: Optional[SensorBackProfile] = None) -> None:
+        tri = np.asarray(triangles)
+        if (tri.ndim != 1 or not len(tri) or not np.issubdtype(tri.dtype, np.integer)
+                or np.any(tri < 0) or len(np.unique(tri)) != len(tri)):
+            raise ValueError("mesh back triangles must be distinct subject ordinals")
+        uvs = np.asarray(uv, np.float64)
+        if uvs.shape != (len(tri), 3, 2) or not np.all(np.isfinite(uvs)) or np.any(uvs < 0) or np.any(uvs > 1):
+            raise ValueError("mesh back uv must be (triangles, 3, 2) in [0, 1]")
+        self.bins = self._checked_bins(bins)
+        super().__init__(profile, res_w=self.bins["u"], res_h=self.bins["v"], n_channels=1)
+        self.triangles = tri.astype(np.int64)
+        self.uv = uvs
+        self.packed_rows: Optional[np.ndarray] = None
+
+    @classmethod
+    def _checked_bins(cls, bins) -> dict:
+        if not isinstance(bins, dict) or not {"u", "v"} <= set(bins) <= {"u", "v", "direction", "wavelength_nm", "path_m"}:
+            raise ValueError("mesh back bins: u, v and optionally direction, wavelength_nm, path_m")
+        out = {}
+        for k in ("u", "v"):
+            if not isinstance(bins[k], int) or not 0 < bins[k] <= 4096:
+                raise ValueError(f"mesh back bins.{k} must be 1..4096")
+            out[k] = bins[k]
+        cells = out["u"] * out["v"]
+        if bins.get("direction") is not None:
+            d = bins["direction"]
+            if not isinstance(d, (list, tuple)) or len(d) != 2 or not all(isinstance(x, int) and 0 < x <= 1024 for x in d):
+                raise ValueError("mesh back bins.direction must be [n_cos, n_phi]")
+            out["direction"] = [int(d[0]), int(d[1])]
+            cells *= d[0] * d[1]
+        for k in ("wavelength_nm", "path_m"):
+            if bins.get(k) is not None:
+                lo, hi, n = bins[k]
+                if not (np.isfinite(lo) and np.isfinite(hi) and 0 <= lo < hi and isinstance(n, int) and 0 < n <= 4096):
+                    raise ValueError(f"mesh back bins.{k} must be [lo, hi, n] with 0 <= lo < hi")
+                out[k] = [float(lo), float(hi), int(n)]
+                cells *= n
+        if cells > cls.MAX_CELLS:
+            raise ValueError(f"mesh back texture has {cells} cells (limit {cls.MAX_CELLS})")
+        return out
+
+    # ── Declaration (scene config) ───────────────────────────────────────────
+
+    def mapping(self) -> dict:
+        return {"version": self.MAPPING_VERSION, "triangles": self.triangles.tolist(),
+                "uv": self.uv.tolist(), "bins": {k: (list(v) if isinstance(v, list) else v)
+                                                 for k, v in self.bins.items()}}
+
+    @classmethod
+    def from_mapping(cls, value) -> "MeshBack":
+        if (not isinstance(value, dict) or set(value) != {"version", "triangles", "uv", "bins"}
+                or value["version"] != cls.MAPPING_VERSION):
+            raise ValueError("invalid mesh back declaration")
+        return cls(np.asarray(value["triangles"], np.int64), value["uv"], value["bins"])
+
+    def bind_packed(self, rows, v0, e1, e2) -> None:
+        """The packed rows the photograph resolved the triangles to, in declaration order,
+        with their geometry (packed v0, e1, e2 keep the subject's vertex order)."""
+        rows = np.asarray(rows, np.int64)
+        v0, e1, e2 = (np.asarray(a, np.float64).reshape(-1, 3) for a in (v0, e1, e2))
+        if rows.shape != self.triangles.shape or not (len(v0) == len(e1) == len(e2) == len(rows)):
+            raise ValueError("mesh back binding must give one packed row and frame per triangle")
+        if len(np.unique(rows)) != len(rows):
+            raise ValueError("mesh back triangles resolved to repeated packed rows")
+        cross = np.cross(e1, e2)
+        area2 = np.linalg.norm(cross, axis=1)
+        if not np.all(area2 > 0):
+            raise ValueError("mesh back triangle has no area")
+        n = cross / area2[:, None]
+        du1, du2 = self.uv[:, 1] - self.uv[:, 0], self.uv[:, 2] - self.uv[:, 0]
+        det = du1[:, 0] * du2[:, 1] - du2[:, 0] * du1[:, 1]
+        if not np.all(np.abs(det) > 0):
+            raise ValueError("mesh back triangle has degenerate uv")
+        dpdu = (e1 * du2[:, 1, None] - e2 * du1[:, 1, None]) / det[:, None]
+        t = dpdu - n * np.sum(dpdu * n, axis=1, keepdims=True)
+        tl = np.linalg.norm(t, axis=1)
+        if not np.all(tl > 0):
+            raise ValueError("mesh back uv tangent lies along the normal")
+        t = t / tl[:, None]
+        self.packed_rows = rows
+        self._sorted = np.argsort(rows)
+        self._v0, self._e1, self._e2 = v0, e1, e2
+        self._frame = np.stack([t, np.cross(n, t), n], axis=1)       # (k, 3, 3): t, b, n
+
+    def geometry(self):
+        """The bound triangles: v0, e1, e2 (k, 3) and the frame (k, 3, 3) rows t, b, n."""
+        if self.packed_rows is None:
+            raise ValueError("mesh back is not bound to its packed triangles")
+        return self._v0, self._e1, self._e2, self._frame
+
+    # ── Detection ────────────────────────────────────────────────────────────
+
+    def events(self, rows, pos, direction, wavelength_nm, power, path_m, population: int):
+        """Events of arrivals given as arrays (camera_software.multisensor reads them from
+        PathVertex / EndpointRecord): ``rows`` the packed triangle row of each hit, ``pos``
+        the hit point, ``direction`` the propagation direction.  Returns (mine, events):
+        ``mine`` marks the arrivals on this back's triangles, ``events`` holds theirs."""
+        if self.packed_rows is None:
+            raise ValueError("mesh back is not bound to its packed triangles")
+        rows = np.asarray(rows, np.int64).reshape(-1)
+        srt = self.packed_rows[self._sorted]
+        at = np.searchsorted(srt, rows)
+        mine = (at < len(srt)) & (srt[np.minimum(at, len(srt) - 1)] == rows)
+        k = self._sorted[at[mine]]
+        out = np.empty((len(k), len(self.EVENT_FIELDS)))
+        if not len(k):
+            return mine, out
+        p = np.asarray(pos, np.float64).reshape(-1, 3)[mine]
+        d = np.asarray(direction, np.float64).reshape(-1, 3)[mine]
+        d = d / np.linalg.norm(d, axis=1, keepdims=True)
+        e1, e2, q = self._e1[k], self._e2[k], p - self._v0[k]
+        a11, a12, a22 = (np.sum(e1 * e1, 1), np.sum(e1 * e2, 1), np.sum(e2 * e2, 1))
+        q1, q2 = np.sum(q * e1, 1), np.sum(q * e2, 1)
+        den = a11 * a22 - a12 * a12
+        b1, b2 = (a22 * q1 - a12 * q2) / den, (a11 * q2 - a12 * q1) / den
+        uv = ((1 - b1 - b2)[:, None] * self.uv[k, 0] + b1[:, None] * self.uv[k, 1]
+              + b2[:, None] * self.uv[k, 2])
+        local = np.einsum("kij,kj->ki", self._frame[k], -d)                 # wi in (t, b, n)
+        nm = np.asarray(wavelength_nm, np.float64).reshape(-1)[mine]
+        out[:, 0:2], out[:, 2:5], out[:, 5:8] = uv, p, d
+        out[:, 8], out[:, 9] = local[:, 2], np.arctan2(local[:, 1], local[:, 0])
+        out[:, 10], out[:, 11] = nm, np.asarray(power, np.float64).reshape(-1)[mine]
+        out[:, 12] = DichroicPrismBack.photons(1.0, nm)
+        out[:, 13] = np.asarray(path_m, np.float64).reshape(-1)[mine]
+        out[:, 14] = self.triangles[k]
+        out[:, 15] = int(population)
+        return mine, out
+
+    @classmethod
+    def field(cls, events, name: str) -> np.ndarray:
+        return np.asarray(events)[:, cls.EVENT_FIELDS.index(name)]
+
+    @classmethod
+    def photon_weight(cls, events) -> np.ndarray:
+        return cls.field(events, "power") * cls.field(events, "photons_per_power_s")
+
+    def texture_axes(self) -> List[Tuple[str, float, float, int]]:
+        """(field, lo, hi, n) for each axis of the light-field texture, (v, u) first."""
+        axes = [("v", 0.0, 1.0, self.bins["v"]), ("u", 0.0, 1.0, self.bins["u"])]
+        if "direction" in self.bins:
+            axes += [("cos_theta", -1.0, 1.0, self.bins["direction"][0]),
+                     ("phi", -math.pi, math.pi, self.bins["direction"][1])]
+        for name in ("wavelength_nm", "path_m"):
+            if name in self.bins:
+                axes.append((name, *self.bins[name]))
+        return axes
+
+    def integrate_population(self, events) -> dict:
+        """One population: photon number per (v, u) pixel, its photon-weighted wavelength
+        sum, and the photon number per light-field texture cell (row 0 at v = 1)."""
+        ev = np.asarray(events)
+        w = self.photon_weight(ev) if len(ev) else np.zeros(0)
+        axes = self.texture_axes()
+        coords = []
+        for name, lo, hi, _ in axes:
+            c = self.field(ev, name) if len(ev) else np.zeros(0)
+            coords.append((lo + hi) - c if name == "v" else c)          # row 0 at v = 1
+        rng = [(lo, hi) for _, lo, hi, _ in axes]
+        photons, _, _ = np.histogram2d(coords[0], coords[1], bins=(self.res_h, self.res_w), range=rng[:2], weights=w)
+        nm_sum, _, _ = np.histogram2d(coords[0], coords[1], bins=(self.res_h, self.res_w), range=rng[:2],
+                                      weights=w * (self.field(ev, "wavelength_nm") if len(ev) else w))
+        light_field = None
+        if len(axes) > 2:
+            light_field, _ = np.histogramdd(np.stack(coords, axis=1) if len(ev) else np.zeros((0, len(axes))),
+                                            bins=[n for *_, n in axes], range=rng, weights=w)
+        return {"photons": photons, "wavelength_nm_x_photons": nm_sum, "light_field": light_field,
+                "events": int(len(ev))}
+
+    def __repr__(self) -> str:
+        return f"MeshBack(triangles={len(self.triangles)}, bins={self.bins})"

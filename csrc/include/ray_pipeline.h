@@ -110,7 +110,39 @@ struct RayIntent {
      * The GPU dispatch pack loop checks this and skips the heap pointer. */
     float            amp_scalar        = 0.0f;
     int8_t           amp_n_bands       = 0;    /* 0 = use amp VXcd; >0 = use amp_scalar */
+
+    /* Ray differentials (Igehy 1999): the tangent map from the root's launch
+     * tube to this ray.  Columns are d/du, d/dv (launch position, metres
+     * along the two launch transverse axes) and d/ds, d/dt (launch direction,
+     * radians about the same axes).  A reception's footprint is
+     * |det A| a0 + |det B| w on its window (A: the position columns, B: the
+     * direction columns, a0 / w the bundle's declared tube per ray).
+     * diff_valid = 0: none carried (GPU-produced intents, diffuse and GGX
+     * scatter, wave-arena exits); reception then uses the free-space law. */
+    Eigen::Matrix<float, 3, 4, Eigen::DontAlign> dpos =
+        Eigen::Matrix<float, 3, 4, Eigen::DontAlign>::Zero();
+    Eigen::Matrix<float, 3, 4, Eigen::DontAlign> ddir =
+        Eigen::Matrix<float, 3, 4, Eigen::DontAlign>::Zero();
+    uint8_t          diff_valid        = 0u;
 };
+
+/* A root ray's differentials at launch: position and direction each move
+ * along two unit axes transverse to dir. */
+inline void ray_intent_seed_differentials(RayIntent& ri)
+{
+    const Eigen::Vector3d d = ri.dir.normalized();
+    const Eigen::Vector3d seed = std::abs(d.x()) < 0.9
+        ? Eigen::Vector3d::UnitX() : Eigen::Vector3d::UnitY();
+    const Eigen::Vector3d e1 = d.cross(seed).normalized();
+    const Eigen::Vector3d e2 = d.cross(e1);
+    ri.dpos.setZero();
+    ri.ddir.setZero();
+    ri.dpos.col(0) = e1.cast<float>();
+    ri.dpos.col(1) = e2.cast<float>();
+    ri.ddir.col(2) = e1.cast<float>();
+    ri.ddir.col(3) = e2.cast<float>();
+    ri.diff_valid = 1u;
+}
 
 struct HitRecord {
     RayIntent        ray;
@@ -1018,6 +1050,12 @@ struct WaveArena {
         double geometric_power = 0.0;      /* carried by geometric exits       */
         double diffracted_power = 0.0;     /* carried by spectrum-drawn exits  */
         double evanescent_power = 0.0;     /* non-propagating spectrum, kept   */
+        /* Declared tubes as the class fields deposited them (own samples, not
+         * a join's halo): their count, how many a carried tangent map sized
+         * (the rest by the free-space law), and their footprints on the window. */
+        uint64_t tube_samples = 0;
+        uint64_t tube_samples_mapped = 0;
+        double tube_area_sum_m2 = 0.0;
         /* Keller exits: the shadow line fitted by projection, one per class lane
          * (m, + = the opening moved inward). A fit at the search's end (thickness
          * plus a wavelength) is counted: the true line may lie beyond it. */

@@ -48,6 +48,9 @@ struct RayTracerState;
  * sensor/BDPT-backward path.  Bit 0 remains sensor ownership; bit 6 selects
  * only the lens traversal direction. */
 static constexpr uint8_t RT_COLOR_FLAG_REVERSE_OPTICS = 1u << 6;
+/* Path-history ownership for the first non-delta Studio photon receiver.
+ * Context kinds occupy low interaction bits; this high bit survives children. */
+static constexpr uint32_t RAY_INTERACTION_NON_DELTA = 1u << 31;
 
 struct RayIntent {
     Eigen::Vector3d  pos, dir;
@@ -67,6 +70,10 @@ struct RayIntent {
     int              bounces_left      = 0;
     double           min_amplitude     = 1e-6;
     uint64_t         tag               = 0;
+    /* Native branch identity: a root or spawned child owns one path id.
+     * Ordinary stage continuations retain it; a child names its parent. */
+    uint64_t         path_id           = 0;
+    uint64_t         parent_path_id    = 0;
     uint8_t          color_flag        = 0;  /* user-supplied; carried through all stages */
     float            priority          = 1.0f; /* auxin/sugar scheduling weight; higher = sooner */
     /* Original sensor pixel position for backward rays (color_flag==1).
@@ -103,6 +110,11 @@ struct RayIntent {
      * surface index is the first surface after the wave region. */
     int              lens_resume_hit_tri = -1;
     int              lens_resume_si = -1;
+    /* Stable context id of the embedded exact T2 lens sphere currently crossed. */
+    int              active_lens_context_id = -1;
+    /* After a completed T2 transfer, ignore only this context's trigger faces
+     * until the ray leaves its sphere; other scene geometry remains live. */
+    int              completed_lens_context_id = -1;
 
     /* Scalar amplitude fast-path: when amp_n_bands > 0 the amp Eigen vector
      * is NOT allocated.  All bands carry (amp_scalar, 0i).  Only valid for
@@ -337,6 +349,8 @@ enum class RayRecordKind : uint8_t {
 struct RayRecord {
     RayRecordKind kind              = RayRecordKind::TERMINAL;
     uint64_t      tag               = 0;
+    uint64_t      path_id           = 0;
+    uint64_t      parent_path_id    = 0;
     int32_t       src_id            = 0;
     int32_t       bounce            = 0;
     float         seg_start[3]      = {};  /* ray origin entering this segment */
@@ -345,6 +359,7 @@ struct RayRecord {
     float         normal[3]         = {};  /* surface normal at hit (STRIKE)    */
     float         path_len          = 0.f; /* cumulative path length at hit     */
     float         path_at_seg_start = 0.f;
+    uint32_t      interaction_flags = 0u;  /* completed native context transfers */
     /* Root ray's launch time (seconds). Local time at this record =
      * launch_time + path_len / speed_m_s. 0 for GPU-compute-path records
      * (the GPU hit buffer does not carry launch_time through its SSBO
@@ -353,6 +368,7 @@ struct RayRecord {
     int32_t       hit_tri           = -1;
     int32_t       hit_group_id      = -1;  /* tri_param_group_of_tri[hit_tri], or -1 */
     int32_t       mat_idx           = -1;
+    int32_t       segment_medium_mat_idx = -2; /* resolved medium during the incoming segment; -1 exterior, -2 unknown */
     float         bary_u            = 0.f; /* Möller–Trumbore u at hit (STRIKE) */
     float         bary_v            = 0.f; /* Möller–Trumbore v at hit (STRIKE) */
     int32_t       arena_id          = -1;  /* FIELD: which wave arena           */
@@ -404,6 +420,32 @@ struct RayTransitionRecordV1 {
 };
 static_assert(std::is_standard_layout_v<RayTransitionRecordV1>);
 static_assert(std::is_trivially_copyable_v<RayTransitionRecordV1>);
+
+/* Noninteracting calibration shell observation. T1 samples its ordinary
+ * propagation law at the crossing without splitting or redirecting the ray.
+ * Complex amplitudes remain float64; RayRecord's display floats are not a
+ * sufficient phase/energy archive for spectral transform fitting. */
+struct RayBoundarySampleV1 {
+    uint32_t version = 1;
+    uint32_t n_bands = 0;
+    uint64_t tag = 0;
+    uint64_t path_id = 0;
+    uint64_t parent_path_id = 0;
+    int32_t src_id = 0;
+    int32_t bounce = 0;
+    int32_t orientation = 0; /* -1 ingress, +1 egress */
+    int32_t segment_medium_mat_idx = -2;
+    double point_m[3] = {};
+    double direction[3] = {};
+    double normal[3] = {};
+    double path_len_m = 0.;
+    double frequency_hz[RAY_RECORD_MAX_BANDS] = {};
+    double frequency_pdf_hz = 0.;
+    double amp_re[RAY_RECORD_MAX_BANDS] = {};
+    double amp_im[RAY_RECORD_MAX_BANDS] = {};
+};
+static_assert(std::is_standard_layout_v<RayBoundarySampleV1>);
+static_assert(std::is_trivially_copyable_v<RayBoundarySampleV1>);
 
 /* ─── Thread-safe pipeline queue ────────────────────────────────────────── */
 
@@ -1287,6 +1329,9 @@ enum class FlashModifierType : int {
 /* ─── Pipeline config ───────────────────────────────────────────────────── */
 
 struct RayPipelineConfig {
+    /* Radius zero disables the passive native calibration shell. */
+    double observation_center_m[3] = {};
+    double observation_radius_m = 0.;
     double wave_grid_dx_m   = 2e-6;
     /* T4 cohort lane budget per arena. Fixed-band rays queued for the same
      * arena and direction are seeded side by side into disjoint n_bands-wide
@@ -1299,6 +1344,9 @@ struct RayPipelineConfig {
     int    wave_cohort_lanes = 32;
     int    max_children     = 2;
     int    seed             = 42;
+    /* A native host drives the five CPU stages individually. No internal
+     * stage threads run, and the host must drain output between ticks. */
+    bool   external_stage_steps = false;
     /* Pipeline-wide amplitude floor. */
     double min_amplitude    = 1e-6;
     /* Bounded intent queue capacity (0 = unbounded). */
@@ -1331,7 +1379,7 @@ struct RayPipelineConfig {
     int    bdpt_max_spectral = 25000000;  /* BdptSpectralWeightRecord cap */
     int    bdpt_max_pdfs     = 10000000;  /* BdptPdfRecord cap */
     int    bdpt_max_optical  = 10000000;  /* BdptOpticalEventRecord cap */
-    int    bdpt_max_connections = 10000000; /* BdptConnectionRecord cap */
+    int    bdpt_max_connections = 10000000; /* BdptConnectionRecord cap; 0 omits diagnostic records */
 
     /* Total float budget for the GPU BDPT record SSBO (verts+spectral+pdfs+
      * optical sections combined).  Auto-grown caps are rebalanced to fit this
@@ -1742,6 +1790,10 @@ int ray_pipeline_drain_transitions(RayPipelineState* ps,
                                   std::vector<RayTransitionRecordV1>& out,
                                   int max_n);
 
+int ray_pipeline_drain_boundary_samples(RayPipelineState* ps,
+                                        std::vector<RayBoundarySampleV1>& out,
+                                        int max_n);
+
 /* ── BDPT side-data drains (non-blocking, pop up to max_n each) ─────────────
  * Each function is independent of the others.  Returns count appended (0 if
  * the corresponding queue is empty).  These queues are never affected by
@@ -1844,7 +1896,8 @@ int ray_pipeline_submit_sensor_sweep(RayPipelineState* ps,
                                      double shutter_center_u,
                                      double shutter_center_v,
                                      double shutter_softness,
-                                     double exposure_weight);
+                                     double exposure_weight,
+                                     std::vector<RayIntent>* sampled_roots = nullptr);
 
 /* Sensor-batching: call begin before multi-pass sensor sweeps on the same
  * flash, end (or frame reset) when done.  begin clears any stash; end clears
@@ -1858,6 +1911,18 @@ RayPipelineState* ray_pipeline_create(
     const RayPipelineConfig* cfg);
 
 void ray_pipeline_destroy(RayPipelineState* ps);
+
+/* Native board entry for a host-owned pipeline configured for stage steps.
+ * Stage is 1 (geometry) through 5 (connection). Positive means work was
+ * performed, zero means idle, and a negative value reports an error.
+ * Calls on one pipeline are serialized by the owning host. */
+extern "C"
+#ifdef _WIN32
+__declspec(dllexport)
+#else
+SK_API
+#endif
+int spectral_ray_stage_tick(void* pipeline, int stage);
 
 /* Non-blocking submit: push intents into the T1 input queue. */
 void ray_pipeline_submit(

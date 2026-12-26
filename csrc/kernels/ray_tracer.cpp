@@ -54,6 +54,7 @@
 #include "thread_pool.h"
 #include "optical_handlers.h"
 #include "bdpt_record.h"
+#include "studio_beam_scatter.h"
 /* t5_hash_grid.h removed — full brute-force GPU path; no hash needed */
 
 #include <mutex>
@@ -370,7 +371,8 @@ static void bvh_query(
     const std::vector<int>&      tri_ids,
     const std::vector<Triangle>& tris,
     const V3d& orig, const V3d& dir, const V3d& inv_dir,
-    double& t_min, int& hit_tri, double min_t = T_SELF)
+    double& t_min, int& hit_tri, double min_t = T_SELF,
+    const std::vector<int>* parametric_groups = nullptr, int skip_group = -1)
 {
     int stack[64];
     int sp = 0;
@@ -386,6 +388,10 @@ static void bvh_query(
             /* Leaf: test each triangle. */
             for (int i = node.tri_start; i < node.tri_end; ++i) {
                 int ti = tri_ids[static_cast<size_t>(i)];
+                if (skip_group >= 0 && parametric_groups
+                    && static_cast<size_t>(ti) < parametric_groups->size()
+                    && (*parametric_groups)[static_cast<size_t>(ti)] == skip_group)
+                    continue;
                 double t;
                 if (ray_triangle_hit(orig, dir, tris[static_cast<size_t>(ti)], t, min_t)
                     && t > min_t && t < t_min)
@@ -669,15 +675,12 @@ struct RtStudioSphere {
 
 /* World placement of a PLENS group owned by a T2 parametric context
  * (SCALE_CONTEXT_KIND_PARAMETRIC_GROUP).  context_id < 0: the group is not
- * owned and its payload is read in world coordinates, as before. */
+ * owned and its payload is placed by its own frame trailer, if any.  T2 traces
+ * both through NativePlensFrame. */
 struct RtParametricContextFrame {
     int context_id = -1;
     V3d origin = V3d::Zero();
     Eigen::Matrix3d world_from_lens = Eigen::Matrix3d::Identity();
-    V3d to_lens_point(const V3d& p) const { return world_from_lens.transpose() * (p - origin); }
-    V3d to_lens_vector(const V3d& v) const { return world_from_lens.transpose() * v; }
-    V3d to_world_point(const V3d& p) const { return origin + world_from_lens * p; }
-    V3d to_world_vector(const V3d& v) const { return world_from_lens * v; }
 };
 
 /* Ray differentials in double for transport (RayIntent stores them in float).
@@ -749,6 +752,9 @@ struct RayTracerState {
     int                         n_bands = 0;
     Eigen::VectorXd             k_real;      /* 2π f_n / c  (wavenumber, ambient) */
     Eigen::VectorXd             atmo_abs;    /* Np/m per band */
+    std::vector<float>          studio_air_sigma_t; /* optional z/y/x m^-1 */
+    std::array<float, 6>        studio_air_bounds{};
+    int                         studio_air_nx = 0, studio_air_ny = 0, studio_air_nz = 0;
     /* ── Unified material buffer (Phase 2 cutover) ────────────────────────
      * Flat (N_mat * MAX_SPECTRAL_BANDS, 12) float32, identical bytes to the
      * GLSL MatBuf SSBO (binding 10).  Each Triangle::mat_idx selects a
@@ -930,6 +936,18 @@ struct RayTracerState {
         double mean_focus_error = 0.0;
     } camera_event_telemetry;
 };
+
+static double studio_air_depth(const RayTracerState& st,
+                               const Eigen::Vector3d& a,
+                               const Eigen::Vector3d& b)
+{
+    if (st.studio_air_sigma_t.empty()) return 0.0;
+    const double start[3] = {a.x(), a.y(), a.z()};
+    const double end[3] = {b.x(), b.y(), b.z()};
+    return studio_volume_optical_depth(
+        st.studio_air_sigma_t.data(), st.studio_air_bounds.data(),
+        st.studio_air_nx, st.studio_air_ny, st.studio_air_nz, start, end);
+}
 
 static inline uint64_t rt_steady_now_ns()
 {
@@ -1375,6 +1393,13 @@ static inline bool apply_parametric_surface_point(
         return false;
 
     const Triangle& tri = st.tris[static_cast<size_t>(tri_id)];
+    for (const auto& sphere : st.studio_spheres) {
+        if (sphere.owner_triangle == tri_id) {
+            const V3d radial = hit_pos - sphere.center;
+            out_normal = radial.normalized();
+            return false;
+        }
+    }
     out_normal = tri.normal;
 
     if (tri_id >= static_cast<int>(st.tri_param_group_of_tri.size()))
@@ -1642,7 +1667,8 @@ static inline const float* tri_manifold_payload(
         if (out_bytes) *out_bytes = 0;
         return &_disabled_neural_sentinel;
     }
-    if (kind != TRI_PARAM_SURFACE_PARAMETRIC_LENS)
+    if (kind != TRI_PARAM_SURFACE_PARAMETRIC_LENS
+        && kind != TRI_PARAM_SURFACE_PARAMETRIC_PRISM)
         return nullptr;
     const auto& pb = st.tri_group_parametric_payload[(size_t)gid];
     if (out_bytes) *out_bytes = (int)pb.size();
@@ -1686,7 +1712,7 @@ static inline bool apply_parametric_lens_from_f32(
     ParametricLensTraceInfo* trace_info = nullptr,
     const std::deque<WaveArena>* wave_arenas = nullptr,
     int start_si = 0,
-    const RtParametricContextFrame* frame = nullptr,
+    const RtParametricContextFrame* context_frame = nullptr,
     RtRayDifferentials* diff = nullptr);
 
 static inline void apply_manifold_transfer_from_payload(
@@ -2418,9 +2444,12 @@ RayTracerState* ray_tracer_create(
 static inline double mat_field_at_frequency(
     const RayTracerState& st, int mat_idx, int lane, double frequency_hz, int field)
 {
-    if (!st.spectral_lut_cache.enabled || !(frequency_hz > 0.0))
+    if (!(frequency_hz > 0.0) ||
+            (!st.spectral_lut_cache.enabled &&
+             frequency_hz == st.freq_hz_vec[static_cast<size_t>(lane)]))
         return static_cast<double>(mat_band_record(st, mat_idx, lane)[field]);
-    /* MatBuf's 32 rows are the cached material LUT in continuous mode. */
+    /* Resolve an off-centre sampled root at its own frequency even when no
+     * global spectral LUT is installed. Keep fixed-band root values exact. */
     int last = 0;
     while (last + 1 < MAX_SPECTRAL_BANDS
            && mat_band_record(st, mat_idx, last + 1)[0] > 0.0f)
@@ -4394,6 +4423,7 @@ static inline void propagate_ms(
     const int    scale_t = (ctx && ctx->scale_type == RT_SCALE_WAVE)
                              ? RT_SCALE_WAVE : RT_SCALE_GEOMETRIC;
     const double c       = st.speed_m_s;
+    const double studio_tau = medium_mat_idx < 0 ? studio_air_depth(st, p0, p1) : 0.0;
 
     for (int b = 0; b < n_bands; ++b) {
         double f_hz = st.freq_hz_vec[b];
@@ -4416,7 +4446,7 @@ static inline void propagate_ms(
         double alpha = TWO_PI * f_hz * n_im / c + st.atmo_abs[b];
 
         double kt     = k_ctx * dist;
-        double decay  = std::exp(-alpha * dist);
+        double decay  = std::exp(-alpha * dist - studio_tau);
         double spread;
         if (scale_t == RT_SCALE_WAVE) {
             double r_tot = path_len_start + dist;
@@ -4832,11 +4862,17 @@ int ray_tracer_add_scale_context(RayTracerState* st, RtScaleContext* ctx)
             || st->tri_group_context_frame[static_cast<size_t>(t2_group)].context_id >= 0)
             return SK_ERR_DIM_MISMATCH;
         {
-            float magic = 0.0f;
-            std::memcpy(&magic,
-                st->tri_group_parametric_payload[static_cast<size_t>(t2_group)].data(),
-                sizeof(float));
-            if (magic != 14949.0f) return SK_ERR_DIM_MISMATCH;
+            const auto& bytes = st->tri_group_parametric_payload[static_cast<size_t>(t2_group)];
+            float head[8] = {};
+            std::memcpy(head, bytes.data(), sizeof(head));
+            if (head[0] != 14949.0f) return SK_ERR_DIM_MISMATCH;
+            /* A payload with its own frame trailer is already placed: only the
+             * canonical conic/spectral tables may follow the header. */
+            const double tables = head[5] > 0.0f
+                ? double(head[6]) + double(head[1]) * double(head[7])
+                : 8.0 + 8.0 * double(head[1]);
+            if (double(bytes.size()) != tables * double(sizeof(float)))
+                return SK_ERR_DIM_MISMATCH;
         }
         t2_frame.origin = V3d(p[2], p[3], p[4]);
         for (int c = 0; c < 3; ++c)
@@ -5161,6 +5197,27 @@ int ray_tracer_set_studio_spheres(
         resolved.push_back({center, source.radius, source.owner_triangle});
     }
     st->studio_spheres = std::move(resolved);
+    return SK_OK;
+}
+
+int ray_tracer_set_studio_air_extinction(
+    RayTracerState* st, int nx, int ny, int nz,
+    const float* sigma_t_m_inv, const float* bounds_m)
+{
+    if (!st || !sigma_t_m_inv || !bounds_m) return SK_ERR_NULL_STATE;
+    if (nx < 1 || ny < 1 || nz < 1 || nx > 64 || ny > 64 || nz > 64)
+        return SK_ERR_DIM_MISMATCH;
+    const size_t count = static_cast<size_t>(nx) * ny * nz;
+    for (size_t i = 0; i < count; ++i)
+        if (!std::isfinite(sigma_t_m_inv[i]) || sigma_t_m_inv[i] < 0.f)
+            return SK_ERR_DIM_MISMATCH;
+    for (int k = 0; k < 3; ++k)
+        if (!std::isfinite(bounds_m[k]) || !std::isfinite(bounds_m[k+3])
+            || !(bounds_m[k+3] > bounds_m[k]))
+            return SK_ERR_DIM_MISMATCH;
+    st->studio_air_sigma_t.assign(sigma_t_m_inv, sigma_t_m_inv + count);
+    std::copy(bounds_m, bounds_m + 6, st->studio_air_bounds.begin());
+    st->studio_air_nx = nx; st->studio_air_ny = ny; st->studio_air_nz = nz;
     return SK_OK;
 }
 
@@ -6706,7 +6763,8 @@ extern "C" SK_API int ray_tracer_register_tri_group(
     if (desc->parametric_surface_kind != TRI_PARAM_SURFACE_NONE) {
         const bool can_overwrite =
             (desc->parametric_surface_kind == TRI_PARAM_SURFACE_NEURAL_ASSEMBLY ||
-             desc->parametric_surface_kind == TRI_PARAM_SURFACE_PARAMETRIC_LENS);
+             desc->parametric_surface_kind == TRI_PARAM_SURFACE_PARAMETRIC_LENS ||
+             desc->parametric_surface_kind == TRI_PARAM_SURFACE_PARAMETRIC_PRISM);
         for (int t : st->tri_group_indices.back()) {
             if (t >= 0 && t < (int)st->tri_param_group_of_tri.size()
                 && (st->tri_param_group_of_tri[(size_t)t] < 0 || can_overwrite))
@@ -7144,15 +7202,15 @@ static BounceStepResult ray_bounce_step_bdpt(
     res.hit_pos = pos + t_hit * dir;
     res.hit_n_param = st.tris[(size_t)res.hit_tri].normal;
     apply_parametric_surface_point(st, res.hit_tri, res.hit_pos, res.hit_pos, res.hit_n_param);
-    /* Optical path: n*t at the carrying band, the T2/T4 convention. */
-    int path_band = 0;
-    for (int b = 1; b < n_bands && b < (int)amp.size(); ++b)
-        if (std::norm(amp[b]) > std::norm(amp[path_band])) path_band = b;
+    /* Optical path: n*t at the fixed-band reference lane (0), as the T1
+     * pipeline stage and the T4 exit accumulator keep it. */
     const double path_n = (current_medium_mat_idx >= 0 && n_bands > 0)
-        ? std::max(1.0, mat_n_real(st, current_medium_mat_idx, path_band)) : 1.0;
+        ? std::max(1.0, mat_n_real(st, current_medium_mat_idx, 0)) : 1.0;
     double total_path = path_len + path_n * t_hit;
 
     /* ─ Phase + atmospheric attenuation along segment ─ */
+    const double studio_tau = current_medium_mat_idx < 0
+        ? studio_air_depth(st, pos, res.hit_pos) : 0.0;
     for (int b = 0; b < n_bands; ++b) {
         double n_re = 1.0, n_im = 0.0;
         if (current_medium_mat_idx >= 0) {
@@ -7165,7 +7223,7 @@ static BounceStepResult ray_bounce_step_bdpt(
         if (current_medium_mat_idx >= 0) {
             alpha += TWO_PI * st.freq_hz_vec[b] * n_im / st.speed_m_s;
         }
-        double atten = std::exp(-alpha * t_hit);
+        double atten = std::exp(-alpha * t_hit - studio_tau);
         double spread = is_backward ? 1.0 : 1.0 / (1.0 + total_path);
         amp[b] *= std::polar(atten * spread, k_medium * t_hit);  /* exp(+i k n t), as T2/T4 */
     }
@@ -8075,18 +8133,39 @@ static inline void apply_neural_mlp_from_f32(
     kill_ray_amplitudes(amp);
 }
 
+static constexpr float PLENS_FRAME_MAGIC = 14953.0f;
+
+struct NativePlensFrame {
+    V3d origin;
+    V3d axis_x, axis_y, axis_z;
+
+    V3d to_local_point(const V3d& p) const {
+        const V3d d = p - origin;
+        return V3d(d.dot(axis_x), d.dot(axis_y), d.dot(axis_z));
+    }
+    V3d to_local_vector(const V3d& d) const {
+        return V3d(d.dot(axis_x), d.dot(axis_y), d.dot(axis_z));
+    }
+    V3d to_world_point(const V3d& p) const {
+        return origin + axis_x*p.x() + axis_y*p.y() + axis_z*p.z();
+    }
+    V3d to_world_vector(const V3d& d) const {
+        return axis_x*d.x() + axis_y*d.y() + axis_z*d.z();
+    }
+};
+
 /* ── apply_parametric_lens_from_f32 ─────────────────────────────────────────
  * CPU equivalent of GPU T2 parametric_lens_teleport().
  * Reads CompoundLens.build_gpu_payload() float32 payload (magic 14949),
  * evaluates exact conic intersection + vector Snell at each surface, and
  * teleports pos/dir to the assembly exit.  Returns true if the ray was
  * absorbed (vignetted, TIR, degenerate), false if teleported successfully.
- * Optical axis is scene-X (same convention as CompoundLens). */
+ * Its working coordinates are the canonical local +X lens frame. */
 #pragma optimize("", off)  /* MSVC ICE workaround: optimizer overflows on this function */
 /* The exact conic trace in the PLENS payload's own frame (axis +X through
  * y = z = 0).  `frame` (may be null) is used only to bring world-space wave
  * arenas into that frame for the interior-stop handoff. */
-static inline bool apply_parametric_lens_local(
+static inline bool apply_parametric_lens_local_from_f32(
     const RayTracerState& st,
     const float* p, int payload_bytes,
     V3d& pos, V3d& dir, VXcd& amp,
@@ -8095,7 +8174,7 @@ static inline bool apply_parametric_lens_local(
     ParametricLensTraceInfo* trace_info,
     const std::deque<WaveArena>* wave_arenas,
     int start_si,
-    const RtParametricContextFrame* frame,
+    const NativePlensFrame* frame,
     RtRayDifferentials* diff)
 {
     ParametricLensTraceInfo local_trace{};
@@ -8178,26 +8257,30 @@ static inline bool apply_parametric_lens_local(
         if (is_stop && start_si == 0 && wave_arenas) {
             for (const WaveArena& arena : *wave_arenas) {
                 /* Arenas live in world space; the trace runs in the lens frame. */
-                const V3d a_center = frame ? frame->to_lens_point(arena.center) : arena.center;
-                const V3d a_axis_x = frame ? frame->to_lens_vector(arena.axis_x) : arena.axis_x;
-                const V3d a_axis_y = frame ? frame->to_lens_vector(arena.axis_y) : arena.axis_y;
-                const V3d a_axis_z = frame ? frame->to_lens_vector(arena.axis_z) : arena.axis_z;
-                if (std::abs(a_axis_z.x()) < 0.999
+                const V3d arena_center = frame
+                    ? frame->to_local_point(arena.center) : arena.center;
+                const V3d arena_axis_z = frame
+                    ? frame->to_local_vector(arena.axis_z) : arena.axis_z;
+                const V3d arena_axis_x = frame
+                    ? frame->to_local_vector(arena.axis_x) : arena.axis_x;
+                const V3d arena_axis_y = frame
+                    ? frame->to_local_vector(arena.axis_y) : arena.axis_y;
+                if (std::abs(arena_axis_z.x()) < 0.999
                     || std::abs(rd.x()) <= 1e-12)
                     continue;
-                if (std::abs(a_center.x() - x_v) > arena.half_depth + 1e-6)
+                if (std::abs(arena_center.x() - x_v) > arena.half_depth + 1e-6)
                     continue;
-                const double axial = rd.dot(a_axis_z);
+                const double axial = rd.dot(arena_axis_z);
                 if (std::abs(axial) <= 1e-12) continue;
                 const double sign = axial > 0.0 ? 1.0 : -1.0;
-                const V3d entry = a_center
-                    - sign * arena.half_depth * a_axis_z;
-                const double t = (entry - rp).dot(a_axis_z) / axial;
+                const V3d entry = arena_center
+                    - sign * arena.half_depth * arena_axis_z;
+                const double t = (entry - rp).dot(arena_axis_z) / axial;
                 if (t <= 2e-7 || t >= (x_v-rp.x())/rd.x()) continue;
                 const V3d crossing = rp + t*rd;
                 const V3d radial = crossing - entry;
-                const double u = radial.dot(a_axis_x);
-                const double v = radial.dot(a_axis_y);
+                const double u = radial.dot(arena_axis_x);
+                const double v = radial.dot(arena_axis_y);
                 if (std::abs(u) > arena.radius || std::abs(v) > arena.radius)
                     continue;
                 if (arena.id < 0 || arena.id >= 65535) {
@@ -8451,10 +8534,11 @@ static inline bool apply_parametric_lens_local(
 }
 #pragma optimize("", on)
 
-/* PLENS through T2: with a T2 parametric context's frame, the ray (and every
- * optical event it records) moves into the lens frame for the exact trace
- * and back into the world after it.  Without one the payload is read in
- * world coordinates, unchanged. */
+/* PLENS through T2: a lens placed in the world -- by its payload's own frame
+ * trailer, or by a T2 parametric context owning its group -- moves the ray, its
+ * differentials and every optical event it records into the lens frame for the
+ * exact trace and back into the world after it.  Without either the payload is
+ * read in world coordinates, unchanged. */
 static inline bool apply_parametric_lens_from_f32(
     const RayTracerState& st,
     const float* p, int payload_bytes,
@@ -8464,41 +8548,259 @@ static inline bool apply_parametric_lens_from_f32(
     ParametricLensTraceInfo* trace_info,
     const std::deque<WaveArena>* wave_arenas,
     int start_si,
-    const RtParametricContextFrame* frame,
+    const RtParametricContextFrame* context_frame,
     RtRayDifferentials* diff)
 {
-    if (!frame || frame->context_id < 0)
-        return apply_parametric_lens_local(
+    if (!p || payload_bytes < 8 * (int)sizeof(float)
+        || p[0] != 14949.0f)
+        return true;
+    const int n_surf = static_cast<int>(p[1]);
+    const int n_spectral = static_cast<int>(p[5]);
+    const int spectral_offset = static_cast<int>(p[6]);
+    const int spectral_stride = static_cast<int>(p[7]);
+    if (n_surf < 1 || n_surf > 64 || n_spectral < 0
+        || spectral_offset < 0 || spectral_stride < 0)
+        return true;
+    const int surface_end = 8 + n_surf * 8;
+    const int payload_end = n_spectral > 0
+        ? spectral_offset + n_surf * spectral_stride : surface_end;
+    if (payload_end < surface_end
+        || payload_bytes < payload_end * (int)sizeof(float))
+        return true;
+    const bool canonical = payload_bytes == payload_end * (int)sizeof(float);
+    const bool context_placed = context_frame && context_frame->context_id >= 0;
+    if (canonical && !context_placed)
+        return apply_parametric_lens_local_from_f32(
             st, p, payload_bytes, pos, dir, amp, path_len, is_backward,
             trace_info, wave_arenas, start_si, nullptr, diff);
-    V3d lens_pos = frame->to_lens_point(pos);
-    V3d lens_dir = frame->to_lens_vector(dir);
-    if (diff) diff->rotate(frame->world_from_lens.transpose());
-    const bool absorbed = apply_parametric_lens_local(
-        st, p, payload_bytes, lens_pos, lens_dir, amp, path_len, is_backward,
-        trace_info, wave_arenas, start_si, frame, diff);
-    if (diff) diff->rotate(frame->world_from_lens);
-    if (trace_info) {
-        auto world_point = [&](float* f) {
-            const V3d w = frame->to_world_point(V3d(f[0], f[1], f[2]));
-            f[0] = static_cast<float>(w.x()); f[1] = static_cast<float>(w.y()); f[2] = static_cast<float>(w.z());
-        };
-        auto world_vector = [&](float* f) {
-            const V3d w = frame->to_world_vector(V3d(f[0], f[1], f[2]));
-            f[0] = static_cast<float>(w.x()); f[1] = static_cast<float>(w.y()); f[2] = static_cast<float>(w.z());
-        };
-        for (BdptOpticalEventRecord& ev : trace_info->events) {
-            world_point(ev.pos);
-            world_vector(ev.normal);
-            world_vector(ev.dir_in);
-            world_vector(ev.dir_out);
+
+    NativePlensFrame frame;
+    if (context_placed) {
+        /* One placement per lens: registration refuses a framed payload. */
+        if (!canonical) return true;
+        const Eigen::Matrix3d& R = context_frame->world_from_lens;
+        frame = {context_frame->origin, R.col(0), R.col(1), R.col(2)};
+    } else {
+        /* Native rigid-frame trailer after the canonical conic/spectral tables:
+         * magic, origin xyz, local X/Y/Z axes in world coordinates. Refuse any
+         * unknown trailer so a framed lens cannot silently run on the +X rail. */
+        if (payload_bytes != (payload_end + 13) * (int)sizeof(float)
+            || p[payload_end] != PLENS_FRAME_MAGIC)
+            return true;
+        const float* f = p + payload_end + 1;
+        frame = {
+            V3d(f[0], f[1], f[2]),
+            V3d(f[3], f[4], f[5]),
+            V3d(f[6], f[7], f[8]),
+            V3d(f[9], f[10], f[11])};
+        const V3d* axes[] = {&frame.axis_x, &frame.axis_y, &frame.axis_z};
+        for (const V3d* axis : axes) {
+            if (!axis->allFinite() || std::abs(axis->squaredNorm() - 1.0) > 3e-5)
+                return true;
         }
+        if (!frame.origin.allFinite()
+            || std::abs(frame.axis_x.dot(frame.axis_y)) > 3e-5
+            || std::abs(frame.axis_x.dot(frame.axis_z)) > 3e-5
+            || std::abs(frame.axis_y.dot(frame.axis_z)) > 3e-5
+            || (frame.axis_x.cross(frame.axis_y)).dot(frame.axis_z) < 1.0 - 3e-5)
+            return true;
     }
+
+    V3d local_pos = frame.to_local_point(pos);
+    V3d local_dir = frame.to_local_vector(dir);
+    Eigen::Matrix3d world_from_lens;
+    world_from_lens << frame.axis_x, frame.axis_y, frame.axis_z;
+    if (diff) diff->rotate(world_from_lens.transpose());
+    ParametricLensTraceInfo local_trace{};
+    const bool absorbed = apply_parametric_lens_local_from_f32(
+        st, p, payload_bytes, local_pos, local_dir, amp, path_len,
+        is_backward, trace_info ? &local_trace : nullptr,
+        wave_arenas, start_si, &frame, diff);
+    if (diff) diff->rotate(world_from_lens);
     if (!absorbed) {
-        pos = frame->to_world_point(lens_pos);
-        dir = frame->to_world_vector(lens_dir);
+        pos = frame.to_world_point(local_pos);
+        dir = frame.to_world_vector(local_dir);
+    }
+    if (trace_info) {
+        for (BdptOpticalEventRecord& event : local_trace.events) {
+            const auto point = frame.to_world_point(V3d(
+                event.pos[0], event.pos[1], event.pos[2]));
+            const auto normal = frame.to_world_vector(V3d(
+                event.normal[0], event.normal[1], event.normal[2]));
+            const auto dir_in = frame.to_world_vector(V3d(
+                event.dir_in[0], event.dir_in[1], event.dir_in[2]));
+            const auto dir_out = frame.to_world_vector(V3d(
+                event.dir_out[0], event.dir_out[1], event.dir_out[2]));
+            for (int i = 0; i < 3; ++i) {
+                event.pos[i] = static_cast<float>(point[i]);
+                event.normal[i] = static_cast<float>(normal[i]);
+                event.dir_in[i] = static_cast<float>(dir_in[i]);
+                event.dir_out[i] = static_cast<float>(dir_out[i]);
+            }
+        }
+        *trace_info = std::move(local_trace);
     }
     return absorbed;
+}
+
+/* Exact convex prism T2: three declared planar edges, two end faces, and
+ * catalogue indices per transport lane. The trigger triangles locate the
+ * first face; every optical crossing is resolved from these planes. */
+static inline bool apply_parametric_prism_from_f32(
+    const RayTracerState& st, const float* p, int payload_bytes,
+    V3d& pos, V3d& dir, VXcd& amp, double* path_len,
+    ParametricLensTraceInfo* trace_info)
+{
+    if (!p || payload_bytes < 22 * (int)sizeof(float)
+        || p[0] != 14954.0f || p[1] != 1.0f)
+        return true;
+    const int lanes = static_cast<int>(p[2]);
+    if (lanes < 1 || lanes != st.n_bands
+        || payload_bytes != (22 + lanes) * (int)sizeof(float)
+        || !(p[3] > 0.0f))
+        return true;
+    const float* f = p + 10 + lanes;
+    NativePlensFrame frame{
+        V3d(f[0], f[1], f[2]),
+        V3d(f[3], f[4], f[5]),
+        V3d(f[6], f[7], f[8]),
+        V3d(f[9], f[10], f[11])};
+    if (!frame.origin.allFinite()
+        || !frame.axis_x.allFinite() || !frame.axis_y.allFinite()
+        || !frame.axis_z.allFinite()
+        || std::abs(frame.axis_x.squaredNorm() - 1.0) > 3e-5
+        || std::abs(frame.axis_y.squaredNorm() - 1.0) > 3e-5
+        || std::abs(frame.axis_z.squaredNorm() - 1.0) > 3e-5
+        || std::abs(frame.axis_x.dot(frame.axis_y)) > 3e-5
+        || std::abs(frame.axis_y.dot(frame.axis_z)) > 3e-5
+        || std::abs(frame.axis_z.dot(frame.axis_x)) > 3e-5
+        || frame.axis_x.cross(frame.axis_y).dot(frame.axis_z) < 1.0 - 3e-5)
+        return true;
+
+    V3d vertices[3] = {
+        V3d(p[4], 0.0, p[5]), V3d(p[6], 0.0, p[7]),
+        V3d(p[8], 0.0, p[9])};
+    const double height = p[3];
+    const double area_y =
+        (vertices[1] - vertices[0]).cross(vertices[2] - vertices[0]).y();
+    if (!(area_y > 0.0)) return true;
+    struct PrismPlane { V3d point; V3d outward; };
+    PrismPlane faces[5];
+    for (int i = 0; i < 3; ++i) {
+        const V3d edge = vertices[(i + 1) % 3] - vertices[i];
+        V3d outward(-edge.z(), 0.0, edge.x());
+        if (!(outward.norm() > 0.0)) return true;
+        faces[i] = {vertices[i], outward.normalized()};
+    }
+    faces[3] = {vertices[0], V3d(0.0, -1.0, 0.0)};
+    faces[4] = {vertices[0] + V3d(0.0, height, 0.0),
+                V3d(0.0, 1.0, 0.0)};
+    V3d local_pos = frame.to_local_point(pos);
+    V3d local_dir = frame.to_local_vector(dir).normalized();
+    int entry = -1;
+    double best_incidence = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        const double incidence = -local_dir.dot(faces[i].outward);
+        if (incidence > best_incidence
+            && std::abs((local_pos - faces[i].point).dot(faces[i].outward))
+                < 2e-5) {
+            entry = i;
+            best_incidence = incidence;
+        }
+    }
+    if (entry < 0) return true;
+    int active_lane = 0;
+    double active_power = -1.0;
+    for (int b = 0; b < amp.size(); ++b) {
+        const double power = std::norm(amp[b]);
+        if (power > active_power) {
+            active_power = power;
+            active_lane = b;
+        }
+    }
+    if (active_lane >= lanes || !(p[10 + active_lane] > 1.0f))
+        return true;
+    const double n_glass = p[10 + active_lane];
+    ParametricLensTraceInfo local_trace{};
+    auto refract = [&](const V3d& incoming, const V3d& normal,
+                       double ni, double nt, V3d& outgoing,
+                       int face_id, const V3d& at, double segment_opl,
+                       double segment_len) -> bool {
+        const double ci = -incoming.dot(normal);
+        const double eta = ni / nt;
+        const double sin2 = eta*eta*std::max(0.0, 1.0-ci*ci);
+        if (!(ci > 0.0) || sin2 > 1.0) return false;
+        const double ct = std::sqrt(1.0-sin2);
+        outgoing = (eta*incoming + (eta*ci-ct)*normal).normalized();
+        if (trace_info) {
+            BdptOpticalEventRecord ev{};
+            ev.element_index = static_cast<uint16_t>(face_id);
+            ev.reason = BDPT_OPT_REFRACTION;
+            const V3d world_pos = frame.to_world_point(at);
+            const V3d world_normal = frame.to_world_vector(normal);
+            const V3d world_in = frame.to_world_vector(incoming);
+            const V3d world_out = frame.to_world_vector(outgoing);
+            for (int k = 0; k < 3; ++k) {
+                ev.pos[k] = static_cast<float>(world_pos[k]);
+                ev.normal[k] = static_cast<float>(world_normal[k]);
+                ev.dir_in[k] = static_cast<float>(world_in[k]);
+                ev.dir_out[k] = static_cast<float>(world_out[k]);
+            }
+            ev.cos_incident = static_cast<float>(ci);
+            ev.cos_transmitted = static_cast<float>(ct);
+            ev.eta_i = static_cast<float>(ni);
+            ev.eta_t = static_cast<float>(nt);
+            ev.fresnel_reflectance =
+                static_cast<float>(fresnel_R(ci, ct, ni, nt));
+            ev.transmittance = 1.0f - ev.fresnel_reflectance;
+            ev.throughput_multiplier = ev.transmittance;
+            ev.phase_space_jacobian =
+                static_cast<float>(eta*eta*ct/ci);
+            ev.opl = static_cast<float>(segment_opl);
+            ev.geom_len = static_cast<float>(segment_len);
+            local_trace.events.push_back(ev);
+        }
+        return true;
+    };
+    V3d inside_dir;
+    if (!refract(local_dir, faces[entry].outward, 1.0, n_glass,
+                 inside_dir, entry, local_pos, 0.0, 0.0))
+        return true;
+    int exit = -1;
+    double distance = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < 5; ++i) {
+        const double denominator = inside_dir.dot(faces[i].outward);
+        if (denominator <= 1e-12) continue;
+        const double candidate =
+            (faces[i].point - local_pos).dot(faces[i].outward)
+            / denominator;
+        if (candidate > 1e-7 && candidate < distance) {
+            exit = i;
+            distance = candidate;
+        }
+    }
+    if (exit < 0 || !std::isfinite(distance)) return true;
+    const V3d exit_pos = local_pos + distance*inside_dir;
+    for (const PrismPlane& face : faces)
+        if ((exit_pos-face.point).dot(face.outward) > 2e-5)
+            return true;
+    V3d exit_dir;
+    if (!refract(inside_dir, -faces[exit].outward, n_glass, 1.0,
+                 exit_dir, exit, exit_pos, n_glass*distance, distance))
+        return true;
+    const double opl = n_glass*distance;
+    if (path_len) *path_len += opl;
+    const double c0 = st.speed_m_s > EPS ? st.speed_m_s : 299792458.0;
+    for (int b = 0; b < amp.size() && b < st.n_bands; ++b) {
+        const double phase = TWO_PI*st.freq_hz_vec[b]*opl/c0;
+        amp[b] *= cd(std::cos(phase), std::sin(phase));
+    }
+    local_trace.geom_len = distance;
+    local_trace.opl = opl;
+    if (trace_info) *trace_info = std::move(local_trace);
+    pos = frame.to_world_point(exit_pos + exit_dir*(EPS*200.0));
+    dir = frame.to_world_vector(exit_dir);
+    return false;
 }
 
 /* ── apply_manifold_transfer_from_payload ───────────────────────────────────
@@ -8698,6 +9000,11 @@ static inline uint32_t dispatch_scale_context_entry(
             return 1u << SCALE_CONTEXT_KIND_NEURAL_SURFACE;
         case SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC:
             return 1u << SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC;
+        case SCALE_CONTEXT_KIND_PARAMETRIC_LENS:
+            /* Exact transfer remains in T2 at the registered conic proxy. */
+            return 1u << SCALE_CONTEXT_KIND_PARAMETRIC_LENS;
+        case SCALE_CONTEXT_KIND_PARAMETRIC_PRISM:
+            return 1u << SCALE_CONTEXT_KIND_PARAMETRIC_PRISM;
         default:
             return 0u;
     }
@@ -8757,6 +9064,14 @@ struct ComplexSourceStateBlock {
     }
 };
 
+struct EmbeddedParametricLensContext {
+    int context_id = -1;
+    int group_id = -1;
+    int context_kind = SCALE_CONTEXT_KIND_PARAMETRIC_LENS;
+    V3d center = V3d::Zero();
+    double radius = 0.0;
+};
+
 struct RayPipelineState {
     RayTracerState*      st  = nullptr;
     RayPipelineConfig    cfg;
@@ -8765,8 +9080,10 @@ struct RayPipelineState {
     PipelineQueue<HitRecord>  Q_hit;
     PipelineQueue<RefinedHit> Q_refined;
     PipelineQueue<RayTransitionRecordV1> Q_transitions;
+    PipelineQueue<RayBoundarySampleV1> Q_boundary_samples;
     PipelineQueue<WaveIntent> Q_wave;
     PipelineQueue<RayRecord>  Q_out;    /* output records drained by the caller */
+    std::atomic<uint64_t> next_path_id{1}; /* zero denotes unavailable GPU lineage */
     PipelineQueue<WaveExitStateRecord> Q_wave_exit_states;
 
     /* Cold-built, solid contiguous Jones source state. Ray tags are the
@@ -8904,8 +9221,9 @@ struct RayPipelineState {
     }
 
     std::atomic<int>          in_flight{0};
-    /* CPU T1 intersector threads started (0 when every T1 stage is on the GPU). */
+    /* CPU T1 threads, excluding externally stepped intersectors. */
     std::atomic<int>          cpu_intersectors{0};
+    std::mt19937_64           external_material_rng;
     /* Rays held in coherent reception pools (a subset of in_flight), and the
      * latch that keeps at most one closure credit queued. */
     std::atomic<int>          reception_pooled{0};
@@ -8922,6 +9240,7 @@ struct RayPipelineState {
     std::atomic<uint64_t>     gpu_hit_readback_bytes{0};
     std::atomic<uint64_t>     gpu_hit_readback_count{0};
 
+    std::vector<EmbeddedParametricLensContext> lens_contexts;
     std::deque<WaveArena>     arenas;   /* deque: never moves elements, claim words stay stable */
     /* Every connected field graph shares one claim word: the component root
      * arena's WaveArena::claim. One CAS owns the whole component, so linked
@@ -9304,7 +9623,7 @@ static void wave_arena_complete(RayPipelineState& ps,
                                 WaveArena& arena,
                                 int state_lane = -1,
                                 int lane_count = 0);
-static void pipeline_finish_ray(RayPipelineState& ps, uint8_t color_flag = 255);
+static void pipeline_finish_ray(RayPipelineState& ps, uint8_t color_flag);
 static bool wave_reception_accept(RayPipelineState& ps, WaveArena& arena, WaveIntent& wi);
 static bool wave_reception_close_epoch(RayPipelineState& ps);
 static void wave_reception_request_closure(RayPipelineState& ps);
@@ -13527,7 +13846,7 @@ public:
             uloc_vcm_grid.base   = glc_GetUniformLocation(prog_vcm_grid, "dispatch_base");
             uloc_vcm_merge.mask   = glc_GetUniformLocation(prog_vcm_merge, "hash_mask");
             uloc_vcm_merge.radius = glc_GetUniformLocation(prog_vcm_merge, "merge_radius");
-            uloc_vcm_merge.nmats  = glc_GetUniformLocation(prog_vcm_merge, "vcm_n_mats");
+            uloc_vcm_merge.nmats  = glc_GetUniformLocation(prog_vcm_merge, "t5_n_mats");
             uloc_vcm_merge.base   = glc_GetUniformLocation(prog_vcm_merge, "dispatch_base");
         }
 
@@ -15938,7 +16257,38 @@ public:
                 par.n_cam_verts = n_tile_cam;
                 par.light_offset = 0u;
                 par.light_batch_size = n_light;
+                auto vcm_pixel_sum = [&]() {
+                    std::vector<uint32_t> bits(3u * n_tile_pix);
+                    glc_MemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+                    glc_BindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo_t5_pix);
+                    glc_GetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                                         (GLsizeiptr)(bits.size() * sizeof(uint32_t)), bits.data());
+                    glc_BindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+                    double sum = 0.0;
+                    for (uint32_t word : bits) {
+                        float value;
+                        std::memcpy(&value, &word, sizeof(float));
+                        if (std::isfinite(value)) sum += value;
+                    }
+                    return sum;
+                };
+                const double vcm_before = (ps.cfg.t5_profile && vcm_buckets)
+                    ? vcm_pixel_sum() : 0.0;
                 dispatch_vcm_merge(ps, par, n_tile_cam, vcm_buckets, vcm_radius);
+                if (ps.cfg.t5_profile && vcm_buckets && ssbo_vcm_debug) {
+                    const double vcm_after = vcm_pixel_sum();
+                    uint32_t vd[8] = {};
+                    glc_BindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo_vcm_debug);
+                    glc_GetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(vd), vd);
+                    glc_BindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+                    fprintf(stderr,
+                            "[VCM-debug] stored=%u receivers=%u hash-visits=%u "
+                            "surface-matches=%u spectral-merges=%u splatted-receivers=%u "
+                            "density-valid=%u first-surface-response=%u energy-rgb=%.9g\n",
+                            vd[0], vd[1], vd[2], vd[3], vd[4], vd[5], vd[6], vd[7],
+                            vcm_after - vcm_before);
+                    fflush(stderr);
+                }
 
                 /* ── Readback tile pixel accum and scatter into full result ── *
                  * Skipped in production GPU mode; result stays zeroed and the   *
@@ -17853,6 +18203,8 @@ static void pipeline_finish_ray(RayPipelineState& ps, uint8_t color_flag)
 
 static void pipeline_spawn_child(RayPipelineState& ps, RayIntent child)
 {
+    child.parent_path_id = child.path_id;
+    child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
     const uint8_t cf = child.color_flag;
     ++ps.in_flight;
     bdpt_family_spawn(ps, cf);
@@ -17885,6 +18237,8 @@ static void pipeline_spawn_wave_child(RayPipelineState& ps, RayIntent child)
         return;
     }
     const uint8_t cf = child.color_flag;
+    child.parent_path_id = child.path_id;
+    child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
     ++ps.in_flight;
     bdpt_family_spawn(ps, cf);
     if (!ps.Q_intent.push_bounded(std::move(child), WAVE_EXIT_INTENT_BOUND))
@@ -17975,10 +18329,13 @@ static void wave_arena_publish_terminal(
     RayRecord rec;
     rec.kind       = RayRecordKind::FIELD;
     rec.tag        = wi.ray.tag;
+    rec.path_id    = wi.ray.path_id;
+    rec.parent_path_id = wi.ray.parent_path_id;
     rec.src_id     = wi.ray.src_id;
     rec.bounce     = wi.ray.bounce;
     rec.arena_id   = terminal_arena;
     rec.color_flag = wi.ray.color_flag;
+    rec.interaction_flags = child.intent.interaction_flags;
     rec.sensor_origin_y = wi.ray.sensor_origin_y;
     rec.sensor_origin_z = wi.ray.sensor_origin_z;
     rec.seg_start[0] = static_cast<float>(wi.ray.pos.x());
@@ -20268,7 +20625,105 @@ static bool wave_reception_close_epoch(RayPipelineState& ps)
 
 /* ── T1: intersector ──────────────────────────────────────────────────────── */
 
-static void pipeline_intersector(RayPipelineState& ps)
+/* The one T1 amplitude law used by both the transport event and an optional
+ * passive calibration shell. Sampling a shorter segment does not change the
+ * queued intent, hit, or child rays. */
+static VXcd t1_amplitude_at(
+    const RayTracerState& st, const RayIntent& intent,
+    const V3d& pos0, const V3d& dir, double distance,
+    const RtResolvedStudioMedium& segment_medium, int segment_base,
+    double path_n)
+{
+    VXcd amplitude = intent.amp;
+    const int nb = std::min((int)amplitude.size(), st.n_bands);
+    const V3d point = pos0 + distance * dir;
+    const double studio_tau = segment_base < 0
+        ? studio_air_depth(st, pos0, point) : 0.0;
+    const double total_path = intent.path_len + path_n * distance;
+    for (int b = 0; b < nb; ++b) {
+        double n_re = 1.0, n_im = 0.0;
+        if (segment_base >= 0) {
+            n_re = mat_n_real_for_ray(st, segment_base, b, intent);
+            n_im = mat_n_imag_for_ray(st, segment_base, b, intent);
+            if (n_re < 1.0) n_re = 1.0;
+        }
+        for (int dye : segment_medium.dye_materials)
+            n_im += mat_n_imag_for_ray(st, dye, b, intent);
+        const double frequency_hz = ray_frequency(st, intent, b);
+        const double k_med = TWO_PI * frequency_hz / st.speed_m_s * n_re;
+        double alpha = st.atmo_abs[b];
+        if (segment_base >= 0)
+            alpha += TWO_PI * frequency_hz * n_im / st.speed_m_s;
+        const double atten = std::exp(-alpha * distance - studio_tau);
+        const double spread = ((intent.color_flag & 1u) != 0u)
+            ? 1.0 : 1.0 / (1.0 + total_path);
+        /* exp(+i k n t): the convention of T2 (OPL phase), T4 (the angular-
+         * spectrum transfer), the RS kernel and the coherent accumulator, so
+         * phase is continuous across stages. */
+        amplitude[b] *= std::polar(atten * spread, k_med * distance);
+    }
+    return amplitude;
+}
+
+static void t1_observe_boundary(
+    RayPipelineState& ps, const RayIntent& intent,
+    const V3d& pos0, const V3d& dir, double segment_limit)
+{
+    if (!(ps.cfg.observation_radius_m > 0.)) return;
+    RayTracerState& st = *ps.st;
+    const V3d center(ps.cfg.observation_center_m[0],
+                     ps.cfg.observation_center_m[1],
+                     ps.cfg.observation_center_m[2]);
+    double enter = 0., leave = 0.;
+    if (!ray_sphere_intersect(pos0, dir, center,
+                              ps.cfg.observation_radius_m, enter, leave)
+        || leave - enter <= 1e-9) return;
+    const bool authored = !st.studio_regions.empty();
+    const RtResolvedStudioMedium medium = authored
+        ? studio_region_medium_at(st, pos0, dir) : RtResolvedStudioMedium{};
+    if (!medium.valid) {
+        ps.cancel.store(true, std::memory_order_release);
+        return;
+    }
+    const int base = authored ? medium.base_material : intent.medium_mat_idx;
+    const int nb = std::min((int)intent.amp.size(), st.n_bands);
+    const int path_lane = intent.spectral_resolved
+        ? std::min<int>(intent.spectral_lane_id, std::max(0, nb - 1)) : 0;
+    const double path_n = base >= 0
+        ? std::max(1.0, mat_n_real_for_ray(st, base, path_lane, intent)) : 1.0;
+    for (int side = 0; side < 2; ++side) {
+        const double distance = side == 0 ? enter : leave;
+        if (!(distance > 1e-7 && distance <= segment_limit + 1e-7)) continue;
+        const V3d point = pos0 + distance * dir;
+        const V3d normal = (point - center) / ps.cfg.observation_radius_m;
+        const VXcd amplitude = t1_amplitude_at(
+            st, intent, pos0, dir, distance, medium, base, path_n);
+        RayBoundarySampleV1 sample;
+        sample.tag = intent.tag;
+        sample.path_id = intent.path_id;
+        sample.parent_path_id = intent.parent_path_id;
+        sample.src_id = intent.src_id;
+        sample.bounce = intent.bounce;
+        sample.orientation = side == 0 ? -1 : 1;
+        sample.segment_medium_mat_idx = base;
+        sample.path_len_m = intent.path_len + path_n * distance;
+        sample.frequency_pdf_hz = intent.spectral_resolved ? intent.spectral_pdf : 0.;
+        sample.n_bands = static_cast<uint32_t>(nb);
+        for (int axis = 0; axis < 3; ++axis) {
+            sample.point_m[axis] = point[axis];
+            sample.direction[axis] = dir[axis];
+            sample.normal[axis] = normal[axis];
+        }
+        for (int b = 0; b < nb; ++b) {
+            sample.frequency_hz[b] = ray_frequency(st, intent, b);
+            sample.amp_re[b] = amplitude[b].real();
+            sample.amp_im[b] = amplitude[b].imag();
+        }
+        ps.Q_boundary_samples.push_bounded(std::move(sample), ps.cfg.caller_queue_bound);
+    }
+}
+
+static int pipeline_intersector(RayPipelineState& ps)
 {
     using Clock = std::chrono::high_resolution_clock;
     RayTracerState& st      = *ps.st;
@@ -20277,22 +20732,22 @@ static void pipeline_intersector(RayPipelineState& ps)
     std::vector<RayRecord> out_batch;
     std::vector<HitRecord> hit_batch;
     std::vector<WaveIntent> wave_batch;
-    int finish_count = 0;
+    std::vector<uint8_t> finished_colors;
     while (true) {
         batch.clear();
         int bsz = ps.stats[0].batch_sz.load(std::memory_order_relaxed);
-        int n = ps.Q_intent.pop_batch_exclusive_priority(
-            batch,
-            bsz,
-            [](const RayIntent& ri) { return ri.priority; },
-            1.0f);
-        if (n == 0) break;
+        const auto priority = [](const RayIntent& ri) { return ri.priority; };
+        const int n = ps.cfg.external_stage_steps
+            ? ps.Q_intent.drain_exclusive_priority(batch,bsz,priority)
+            : ps.Q_intent.pop_batch_exclusive_priority(batch,bsz,priority);
+        if (n == 0) return 0;
 
         auto t0 = Clock::now();
         out_batch.clear();
         hit_batch.clear();
         wave_batch.clear();
-        finish_count = 0;
+        finished_colors.clear();
+        finished_colors.reserve(static_cast<size_t>(n));
         out_batch.reserve(static_cast<size_t>(n));
         hit_batch.reserve(static_cast<size_t>(n));
         wave_batch.reserve(static_cast<size_t>(n));
@@ -20320,12 +20775,25 @@ static void pipeline_intersector(RayPipelineState& ps)
 
             double t_hit   = 1e18;
             int    hit_tri = -1;
+            int skip_proxy_group = -1;
+            if (intent.completed_lens_context_id >= 0
+                && intent.completed_lens_context_id == intent.active_lens_context_id)
+                for (const auto& lens : ps.lens_contexts)
+                    if (lens.context_id == intent.completed_lens_context_id) {
+                        skip_proxy_group = lens.group_id;
+                        break;
+                    }
             if (has_bvh) {
                 V3d inv = dir.cwiseInverse();
                 bvh_query(st.bvh_nodes, st.bvh_tri_ids, st.tris,
-                          pos0, dir, inv, t_hit, hit_tri);
+                          pos0, dir, inv, t_hit, hit_tri, T_SELF,
+                          &st.tri_param_group_of_tri, skip_proxy_group);
             } else {
                 for (size_t ti = 0; ti < st.tris.size(); ++ti) {
+                    if (skip_proxy_group >= 0
+                        && ti < st.tri_param_group_of_tri.size()
+                        && st.tri_param_group_of_tri[ti] == skip_proxy_group)
+                        continue;
                     double tt;
                     if (ray_triangle_hit(pos0, dir, st.tris[ti], tt) && tt > T_SELF && tt < t_hit) {
                         t_hit = tt;  hit_tri = (int)ti;
@@ -20382,12 +20850,55 @@ static void pipeline_intersector(RayPipelineState& ps)
                 }
             }
 
-            if (hit_tri < 0 && wave_id < 0) {
+            /* Embedded T2 spheres are transport boundaries. The proxy still
+             * wins the actual surface hit and is refined by the existing T2
+             * conic path; T1 only carries the ray to the sphere boundary. */
+            int lens_event_id = -1;
+            bool lens_entering = false;
+            double t_lens = 1e18;
+            if (intent.active_lens_context_id < 0) {
+                for (const auto& lens : ps.lens_contexts) {
+                    if ((pos0 - lens.center).squaredNorm()
+                        < (lens.radius - EPS*200.0)*(lens.radius - EPS*200.0)) {
+                        intent.active_lens_context_id = lens.context_id;
+                        break;
+                    }
+                }
+            }
+            for (const auto& lens : ps.lens_contexts) {
+                const bool active = intent.active_lens_context_id == lens.context_id;
+                if (intent.active_lens_context_id >= 0 && !active) continue;
+                double enter = 0.0, leave = 0.0;
+                if (!ray_sphere_intersect(
+                        pos0, dir, lens.center, lens.radius, enter, leave))
+                    continue;
+                const double candidate = active ? leave : enter;
+                if (candidate <= EPS || candidate >= t_lens
+                    || candidate >= t_hit) continue;
+                lens_event_id = lens.context_id;
+                lens_entering = !active;
+                t_lens = candidate;
+            }
+            /* On a coincident crossing T4 owns the field before T2; T2
+             * owns a sphere boundary before ordinary T1 geometry. */
+            if (wave_id >= 0 && t_wave <= t_lens) lens_event_id = -1;
+            else if (lens_event_id >= 0) wave_id = -1;
+
+            const double flight_limit = lens_event_id >= 0 ? t_lens
+                : (wave_id >= 0 ? t_wave : t_hit);
+            t1_observe_boundary(ps, intent, pos0, dir, flight_limit);
+
+            if (hit_tri < 0 && wave_id < 0 && lens_event_id < 0) {
                 RayRecord rec;
                 rec.kind      = RayRecordKind::MISS;
                 rec.tag       = intent.tag;
+                rec.path_id   = intent.path_id;
+                rec.parent_path_id = intent.parent_path_id;
                 rec.src_id    = intent.src_id;
                 rec.bounce    = intent.bounce;
+                rec.seg_start[0] = static_cast<float>(pos0.x());
+                rec.seg_start[1] = static_cast<float>(pos0.y());
+                rec.seg_start[2] = static_cast<float>(pos0.z());
                 rec.pos[0]    = static_cast<float>(pos0.x());
                 rec.pos[1]    = static_cast<float>(pos0.y());
                 rec.pos[2]    = static_cast<float>(pos0.z());
@@ -20397,17 +20908,28 @@ static void pipeline_intersector(RayPipelineState& ps)
                 rec.path_len  = static_cast<float>(intent.path_len);
                 rec.launch_time = static_cast<float>(intent.launch_time);
                 rec.color_flag = intent.color_flag;
+                rec.interaction_flags = intent.interaction_flags;
                 rec.sensor_origin_y = intent.sensor_origin_y;
                 rec.sensor_origin_z = intent.sensor_origin_z;
+                if (st.studio_regions.empty()) rec.segment_medium_mat_idx = intent.medium_mat_idx;
+                else {
+                    const RtResolvedStudioMedium resolved = studio_region_medium_at(st, pos0, dir);
+                    rec.segment_medium_mat_idx = resolved.valid ? resolved.base_material : -2;
+                }
+                rec.n_bands = std::min((int)intent.amp.size(), st.n_bands);
+                for (int b = 0; b < rec.n_bands; ++b) {
+                    rec.amp_re[b] = static_cast<float>(intent.amp[b].real());
+                    rec.amp_im[b] = static_cast<float>(intent.amp[b].imag());
+                }
                 out_batch.push_back(std::move(rec));
-                ++finish_count;
+                finished_colors.push_back(intent.color_flag);
                 continue;
             }
 
-            const double t_event = wave_id >= 0 ? t_wave : t_hit;
+            const double t_event = lens_event_id >= 0 ? t_lens
+                : (wave_id >= 0 ? t_wave : t_hit);
             const V3d event_pos  = pos0 + t_event * dir;
-            VXcd amp_prop        = intent.amp;
-            const int nb         = std::min((int)amp_prop.size(), st.n_bands);
+            const int nb         = std::min((int)intent.amp.size(), st.n_bands);
             const bool authored_regions = !st.studio_regions.empty();
             const RtResolvedStudioMedium segment_medium = authored_regions
                 ? studio_region_medium_at(st, pos0, dir)
@@ -20415,52 +20937,52 @@ static void pipeline_intersector(RayPipelineState& ps)
             if (!segment_medium.valid) {
                 fprintf(stderr, "[Studio-region] unresolved native medium at ray segment; cancelling pipeline\n");
                 ps.cancel.store(true, std::memory_order_release);
-                ++finish_count;
+                finished_colors.push_back(intent.color_flag);
                 continue;
             }
             const int segment_base = authored_regions
                 ? segment_medium.base_material : intent.medium_mat_idx;
-
-            /* path_len is optical path length in every stage (T2 adds n*t
-             * per glass segment, T4 adds distance*n): the segment adds n*t
-             * at the ray's carrying band, the band T2 also uses. */
-            int path_band = 0;
-            for (int b = 1; b < nb; ++b)
-                if (std::norm(amp_prop[b]) > std::norm(amp_prop[path_band]))
-                    path_band = b;
-            double path_n = 1.0;
-            if (segment_base >= 0 && nb > 0)
-                path_n = std::max(1.0, mat_n_real_for_ray(st, segment_base, path_band, intent));
+            /* A RayIntent carries one scalar OPL. Continuous paths use their
+             * resolved lane; fixed-band paths use the same reference lane as
+             * the T4 exit accumulator. Phase remains per band below. */
+            const int path_lane = intent.spectral_resolved
+                ? std::min<int>(intent.spectral_lane_id, std::max(0, nb - 1)) : 0;
+            const double path_n = segment_base >= 0
+                ? std::max(1.0, mat_n_real_for_ray(st, segment_base, path_lane, intent))
+                : 1.0;
             const double tot_len = intent.path_len + path_n * t_event;
-
-            for (int b = 0; b < nb; ++b) {
-                double n_re = 1.0, n_im = 0.0;
-                if (segment_base >= 0) {
-                    n_re = mat_n_real_for_ray(st, segment_base, b, intent);
-                    n_im = mat_n_imag_for_ray(st, segment_base, b, intent);
-                    if (n_re < 1.0) n_re = 1.0;
-                }
-                for (int dye : segment_medium.dye_materials)
-                    n_im += mat_n_imag_for_ray(st, dye, b, intent);
-                const double frequency_hz = ray_frequency(st, intent, b);
-                double k_med  = TWO_PI * frequency_hz / st.speed_m_s * n_re;
-                double alpha  = st.atmo_abs[b];
-                if (segment_base >= 0)
-                    alpha += TWO_PI * frequency_hz * n_im / st.speed_m_s;
-                double atten  = std::exp(-alpha * t_event);
-                /* Backward (sensor-cast) rays are importance-sampling paths, not
-                 * physical power carriers — skip 1/r² spherical spread so they
-                 * are not culled by the amplitude threshold before reaching the
-                 * scene emitters on the far side of the lens stack. */
-                double spread = ((intent.color_flag & 1u) != 0u) ? 1.0 : 1.0 / (1.0 + tot_len);
-                /* exp(+i k n t): the convention of T2 (OPL phase), T4 (the
-                 * angular-spectrum transfer), the RS kernel and the coherent
-                 * accumulator, so phase is continuous across stages. */
-                amp_prop[b] *= std::polar(atten * spread, k_med * t_event);
-            }
+            VXcd amp_prop = t1_amplitude_at(
+                st, intent, pos0, dir, t_event, segment_medium, segment_base, path_n);
 
             if (st.camera_field_grid)
                 accumulate_field_capture_segment(st, pos0, event_pos, amp_prop);
+
+            if (lens_event_id >= 0) {
+                RayIntent next = intent;
+                next.pos = event_pos + dir * (EPS * 200.0);
+                next.amp = std::move(amp_prop);
+                next.path_len = tot_len;
+                if (next.diff_valid)
+                    next.dpos += static_cast<float>(t_event + EPS * 200.0) * next.ddir;
+                if (authored_regions) next.medium_mat_idx = segment_base;
+                if (lens_entering) {
+                    next.active_lens_context_id = lens_event_id;
+                    next.completed_lens_context_id = -1;
+                } else {
+                    next.active_lens_context_id = -1;
+                    next.completed_lens_context_id = -1;
+                    for (const auto& lens : ps.lens_contexts)
+                        if (lens.context_id == lens_event_id) {
+                            next.interaction_flags |= (1u << lens.context_kind);
+                            break;
+                        }
+                }
+                if (next.priority > 1.0f)
+                    ps.Q_intent.push_front(std::move(next));
+                else
+                    ps.Q_intent.push(std::move(next));
+                continue;
+            }
 
             if (wave_id >= 0) {
                 WaveIntent wi;
@@ -20524,6 +21046,8 @@ static void pipeline_intersector(RayPipelineState& ps)
                 RayRecord rec;
                 rec.kind              = RayRecordKind::STRIKE;
                 rec.tag               = intent.tag;
+                rec.path_id           = intent.path_id;
+                rec.parent_path_id    = intent.parent_path_id;
                 rec.src_id            = intent.src_id;
                 rec.bounce            = intent.bounce;
                 rec.seg_start[0]      = static_cast<float>(pos0.x());
@@ -20545,9 +21069,11 @@ static void pipeline_intersector(RayPipelineState& ps)
                 rec.hit_group_id      = (hit_tri >= 0 && (size_t)hit_tri < st.tri_param_group_of_tri.size())
                                         ? st.tri_param_group_of_tri[(size_t)hit_tri] : -1;
                 rec.mat_idx           = tri.mat_idx;
+                rec.segment_medium_mat_idx = segment_base;
                 rec.bary_u            = bu;
                 rec.bary_v            = bv;
                 rec.color_flag        = intent.color_flag;
+                rec.interaction_flags = intent.interaction_flags;
                 rec.sensor_origin_y   = intent.sensor_origin_y;
                 rec.sensor_origin_z   = intent.sensor_origin_z;
                 const int rnb = std::min(nb, RAY_RECORD_MAX_BANDS);
@@ -20649,19 +21175,20 @@ static void pipeline_intersector(RayPipelineState& ps)
         ps.Q_out.push_many_bounded(out_batch, ps.cfg.caller_queue_bound);
         ps.Q_wave.push_many(wave_batch);
         ps.Q_hit.push_many(hit_batch);
-        for (int i = 0; i < finish_count; ++i)
-            pipeline_finish_ray(ps);
+        for (uint8_t color : finished_colors)
+            pipeline_finish_ray(ps, color);
 
         auto t1 = Clock::now();
         ps.stats[0].record(n,
             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
             ps.Q_intent.size());
+        if (ps.cfg.external_stage_steps) return n;
     }
 }
 
 /* ── T2: refiner ──────────────────────────────────────────────────────────── */
 
-static void pipeline_refiner(RayPipelineState& ps)
+static int pipeline_refiner(RayPipelineState& ps)
 {
     using Clock = std::chrono::high_resolution_clock;
     RayTracerState& st = *ps.st;
@@ -20670,12 +21197,11 @@ static void pipeline_refiner(RayPipelineState& ps)
     while (true) {
         batch.clear();
         int bsz = ps.stats[1].batch_sz.load(std::memory_order_relaxed);
-        int n   = ps.Q_hit.pop_batch_exclusive_priority(
-            batch,
-            bsz,
-            [](const HitRecord& hr) { return hr.ray.priority; },
-            1.0f);
-        if (n == 0) break;
+        const auto priority = [](const HitRecord& hr) { return hr.ray.priority; };
+        const int n = ps.cfg.external_stage_steps
+            ? ps.Q_hit.drain_exclusive_priority(batch,bsz,priority)
+            : ps.Q_hit.pop_batch_exclusive_priority(batch,bsz,priority);
+        if (n == 0) return 0;
         auto t0 = Clock::now();
 
         std::vector<RefinedHit> refined_batch;
@@ -20704,9 +21230,27 @@ static void pipeline_refiner(RayPipelineState& ps)
                 int nb_mfld = 0;
                 const float* mpp = tri_manifold_payload(st, hr.hit_tri, &nb_mfld);
                 if (mpp) {
+                    if (hr.ray.active_lens_context_id >= 0) {
+                        bool owned = false;
+                        const int group = hr.hit_tri >= 0
+                            && static_cast<size_t>(hr.hit_tri)
+                                < st.tri_param_group_of_tri.size()
+                            ? st.tri_param_group_of_tri[
+                                static_cast<size_t>(hr.hit_tri)] : -1;
+                        for (const auto& lens : ps.lens_contexts)
+                            if (lens.context_id == hr.ray.active_lens_context_id
+                                && lens.group_id == group)
+                                owned = true;
+                        if (!owned) {
+                            fprintf(stderr, "[T2] lens proxy does not belong to active context\n");
+                            ps.cancel.store(true, std::memory_order_release);
+                            pipeline_finish_ray(ps, hr.ray.color_flag);
+                            continue;
+                        }
+                    }
                     if (nb_mfld < (int)(8 * sizeof(float))) {
                         /* Interior absorber (no payload or stub) — terminate. */
-                        pipeline_finish_ray(ps);
+                        pipeline_finish_ray(ps, hr.ray.color_flag);
                         continue;
                     }
                     V3d   tpos = rh.refined_pos;
@@ -20752,6 +21296,14 @@ static void pipeline_refiner(RayPipelineState& ps)
                                 ? 0 : hr.ray.lens_resume_si,
                             t2_frame, &t2_diff);
                         lens_trace_valid = true;
+                    } else if (magic == 14954.0f) {
+                        absorbed = apply_parametric_prism_from_f32(
+                            st, mpp, nb_mfld, tpos, tdir, tamp, &tpl,
+                            &lens_trace);
+                        lens_trace_valid = true;
+                        /* The prism trace maps no differentials: its exit
+                         * carries none (free-space law at a reception). */
+                        t2_diff.valid = false;
                     } else if (magic == 14946.0f || magic == 14947.0f ||
                                magic == 14950.0f || magic == 14951.0f) {
                         /* Deferred LUT transport: absorb rather than fabricate
@@ -20808,7 +21360,7 @@ static void pipeline_refiner(RayPipelineState& ps)
                         }
                     }
                     if (absorbed) {
-                        pipeline_finish_ray(ps);
+                        pipeline_finish_ray(ps, hr.ray.color_flag);
                         continue;
                     }
                     if (lens_trace.pause_arena_id >= 0) {
@@ -20861,6 +21413,21 @@ static void pipeline_refiner(RayPipelineState& ps)
                     ri.path_len       = tpl;
                     ri.medium_mat_idx = -1;
                     t2_diff.store(ri);
+                    if (ri.active_lens_context_id >= 0) {
+                        ri.completed_lens_context_id = ri.active_lens_context_id;
+                        for (const auto& lens : ps.lens_contexts) {
+                            if (lens.context_id != ri.active_lens_context_id)
+                                continue;
+                            if ((ri.pos - lens.center).squaredNorm()
+                                >= lens.radius * lens.radius) {
+                                ri.active_lens_context_id = -1;
+                                ri.completed_lens_context_id = -1;
+                                ri.interaction_flags |=
+                                    (1u << lens.context_kind);
+                            }
+                            break;
+                        }
+                    }
                     /* The transfer out of a T2 parametric context is flagged;
                      * path_len (OPL) gives its time of flight, launch_time +
                      * path_len / speed_m_s. */
@@ -20960,16 +21527,16 @@ static void pipeline_refiner(RayPipelineState& ps)
         ps.stats[1].record(n,
             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
             ps.Q_hit.size());
+        if (ps.cfg.external_stage_steps) return n;
     }
 }
 
 /* ── T3: material handler ─────────────────────────────────────────────────── */
 
-static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
+static int pipeline_material(RayPipelineState& ps, std::mt19937_64& rng)
 {
     using Clock = std::chrono::high_resolution_clock;
     RayTracerState& st = *ps.st;
-    std::mt19937_64 rng(rng_seed);
     std::uniform_real_distribution<double> U01(0.0, 1.0);
     std::vector<RayRecord> out_batch;
     std::vector<RayIntent> child_batch;
@@ -20982,6 +21549,8 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         RayRecord rec;
         rec.kind              = RayRecordKind::TERMINAL;
         rec.tag               = h.ray.tag;
+        rec.path_id           = h.ray.path_id;
+        rec.parent_path_id    = h.ray.parent_path_id;
         rec.src_id            = h.ray.src_id;
         rec.bounce            = h.ray.bounce;
         rec.seg_start[0]      = static_cast<float>(h.seg_start.x());
@@ -21003,6 +21572,7 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         rec.mat_idx           = (h.hit_tri >= 0)
             ? st.tris[static_cast<size_t>(h.hit_tri)].mat_idx : -1;
         rec.color_flag        = h.ray.color_flag;
+        rec.interaction_flags = h.ray.interaction_flags;
         rec.sensor_origin_y   = h.ray.sensor_origin_y;
         rec.sensor_origin_z   = h.ray.sensor_origin_z;
         const int nb = std::min((int)h.amp_propagated.size(), RAY_RECORD_MAX_BANDS);
@@ -21019,12 +21589,11 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
     while (true) {
         batch.clear();
         int bsz = ps.stats[2].batch_sz.load(std::memory_order_relaxed);
-        int n   = ps.Q_refined.pop_batch_exclusive_priority(
-            batch,
-            bsz,
-            [](const RefinedHit& rh) { return rh.base.ray.priority; },
-            1.0f);
-        if (n == 0) break;
+        const auto priority = [](const RefinedHit& rh) { return rh.base.ray.priority; };
+        const int n = ps.cfg.external_stage_steps
+            ? ps.Q_refined.drain_exclusive_priority(batch,bsz,priority)
+            : ps.Q_refined.pop_batch_exclusive_priority(batch,bsz,priority);
+        if (n == 0) return 0;
         auto t0 = Clock::now();
         out_batch.clear();
         child_batch.clear();
@@ -21035,7 +21604,16 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         child_batch.reserve(static_cast<size_t>(n) * static_cast<size_t>(std::max(1, ps.cfg.max_children)));
         finish_batch.reserve(static_cast<size_t>(n));
 
+        auto above_child_floor = [](const VXcd& amplitudes, double floor) {
+            double max_abs = 0.0;
+            for (int band = 0; band < amplitudes.size(); ++band)
+                max_abs = std::max(max_abs, std::abs(amplitudes[band]));
+            return max_abs >= floor;
+        };
         auto enqueue_child = [&](RayIntent child) {
+            if (!above_child_floor(child.amp, child.min_amplitude)) return;
+            child.parent_path_id = child.path_id;
+            child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
             const uint8_t cf = child.color_flag;
             ++ps.in_flight;
             bdpt_family_spawn(ps, cf);
@@ -21249,7 +21827,8 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         auto emit_scatter = [&](const V3d& dir_out, const VXcd& child_amp,
                                 uint8_t domain, float pdf_fwd, float pdf_rev,
                                 uint32_t extra_flags = 0u) {
-            if (hr.ray.bdpt_subpath_id == 0u) return;
+            if (hr.ray.bdpt_subpath_id == 0u ||
+                !above_child_floor(child_amp, hr.ray.min_amplitude)) return;
             /* Geometry term at this vertex. */
             const double cos_in  = std::max(0.0, -in_dir.dot(hit_n));
             const double cos_out_v = std::max(0.0, dir_out.dot(hit_n));
@@ -21452,15 +22031,11 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                 {
                     VXcd ra = amp;
                     double R0 = 0.0;
-                    /* ── B.0 INVARIANT: propagate amplitude UN-NORMALISED ────
-                     * Each child amplitude is scaled by the interface factor
-                     * ONLY (reflection ×√R_b, transmission ×√(1-R_b)) and NEVER
-                     * divided by the scatter/sampling PDF.  The MIS density is
-                     * recorded separately (emit_scatter) and all normalisation
-                     * is deferred to T5's single `contrib = f / denom`.  This
-                     * T3 amplitude scale and the T5 `/denom` are a MATCHED PAIR
-                     * — dividing the beta by a PDF here double-counts and biases
-                     * the estimator.  Change one only if you change the other. */
+                    /* The deterministic split carries physical Fresnel
+                     * amplitude: reflection ×sqrt(R_b), transmission
+                     * ×sqrt(1-R_b).  The PDF record describes strategy
+                     * selection for T5 MIS; T5 does not divide this already
+                     * propagated beta by the full path density. */
                     for (int b = 0; b < nb; ++b) {
                         const double n1b = has_pair ? medium_n_real_for_ray(st, medium_from, b, hr.ray)
                             : ((hr.ray.medium_mat_idx >= 0)
@@ -21610,10 +22185,13 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
                 emit_scatter(new_dir, na,
                              chose_diffuse ? BDPT_DOMAIN_PROJ_SOLID_ANGLE : BDPT_DOMAIN_SOLID_ANGLE,
                              scatter_pdf, scatter_pdf_rev, scatter_flags);
-                enqueue_child(make_child(new_dir, na, -2,
-                                         (chose_diffuse || chose_ggx)
-                                             ? RtSpecularChild::None
-                                             : RtSpecularChild::Reflect));
+                RayIntent child = make_child(new_dir, na, -2,
+                                             (chose_diffuse || chose_ggx)
+                                                 ? RtSpecularChild::None
+                                                 : RtSpecularChild::Reflect);
+                if (chose_diffuse || chose_ggx)
+                    child.interaction_flags |= RAY_INTERACTION_NON_DELTA;
+                enqueue_child(std::move(child));
             } else {
                 push_terminal(hr);  /* amplitude extinguished */
             }
@@ -21636,6 +22214,7 @@ static void pipeline_material(RayPipelineState& ps, uint64_t rng_seed)
         ps.stats[2].record(n,
             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
             ps.Q_refined.size());
+        if (ps.cfg.external_stage_steps) return n;
     }  /* end while pop_batch */
 }
 
@@ -21657,11 +22236,10 @@ static int pipeline_wave_solver_process_one_batch(RayPipelineState& ps,
      * share one march instead of trickling through one at a time. */
     int bsz = std::max(
         32, ps.stats[3].batch_sz.load(std::memory_order_relaxed));
-    int n   = ps.Q_wave.pop_batch_exclusive_priority(
-        batch,
-        bsz,
-        [](const WaveIntent& wi) { return wi.ray.priority; },
-        1.0f);
+    const auto priority = [](const WaveIntent& wi) { return wi.ray.priority; };
+    const int n = ps.cfg.external_stage_steps
+        ? ps.Q_wave.drain_exclusive_priority(batch,bsz,priority)
+        : ps.Q_wave.pop_batch_exclusive_priority(batch,bsz,priority);
     if (n == 0) return 0;
     {
         auto t0 = Clock::now();
@@ -21847,6 +22425,34 @@ int spectral_wave_t4_tick(void* pipeline)
         *static_cast<RayPipelineState*>(pipeline), batch);
 }
 
+int spectral_ray_stage_tick(void* pipeline, int stage)
+{
+    auto* ps = static_cast<RayPipelineState*>(pipeline);
+    if (!ps || !ps->cfg.external_stage_steps || stage < 1 || stage > 5)
+        return SK_ERR_DIM_MISMATCH;
+    try {
+        switch (stage) {
+        case 1: return pipeline_intersector(*ps);
+        case 2: return pipeline_refiner(*ps);
+        case 3: return pipeline_material(*ps,ps->external_material_rng);
+        case 4: return spectral_wave_t4_tick(ps);
+        case 5: {
+            std::vector<int> ready;
+            if (!ps->Q_t5_ready.drain(ready,1)) return 0;
+            ps->bdpt_t5_queued.store(false,std::memory_order_release);
+            ray_pipeline_run_bdpt_connection(ps);
+            return 1;
+        }
+        }
+    } catch (const std::exception& error) {
+        fprintf(stderr,"[ray-stage] T%d: %s\n",stage,error.what());
+        return SK_ERR_DIVERGED;
+    } catch (...) {
+        return SK_ERR_DIVERGED;
+    }
+    return SK_ERR_DIM_MISMATCH;
+}
+
 /* ── Public API ───────────────────────────────────────────────────────────── */
 
 /* (Re)scan mat_cache reflectances; flag materials whose max |refl| <
@@ -21876,6 +22482,13 @@ RayPipelineState* ray_pipeline_create(
     auto* ps  = new RayPipelineState();
     ps->st    = st;
     ps->cfg   = cfg ? *cfg : RayPipelineConfig{};
+    if (ps->cfg.external_stage_steps &&
+        (ps->cfg.use_gpu_compute || ps->cfg.gpu_skip_record_readback ||
+         ps->cfg.caller_queue_bound || ps->cfg.max_intent_queue)) {
+        fprintf(stderr,"[ray-stage] external CPU stages require nonblocking native queues\n");
+        delete ps;
+        return nullptr;
+    }
 
     if (!st->studio_regions.empty() && ps->cfg.use_gpu_compute) {
         fprintf(stderr,
@@ -21883,9 +22496,92 @@ RayPipelineState* ray_pipeline_create(
         delete ps;
         return nullptr;
     }
+    if (ps->cfg.use_gpu_compute) {
+        for (const RtParametricContextFrame& placed : st->tri_group_context_frame) {
+            if (placed.context_id < 0) continue;
+            fprintf(stderr,
+                "[T2] context-placed exact conic transport requires CPU stages\n");
+            delete ps;
+            return nullptr;
+        }
+        for (const auto& bytes : st->tri_group_parametric_payload) {
+            if (bytes.size() < 21 * sizeof(float)
+                || bytes.size() % sizeof(float) != 0)
+                continue;
+            const float* payload = reinterpret_cast<const float*>(bytes.data());
+            const size_t count = bytes.size() / sizeof(float);
+            if (payload[0] == 14949.0f
+                && payload[count - 13] == PLENS_FRAME_MAGIC) {
+                fprintf(stderr,
+                    "[T2] framed exact conic transport requires CPU stages\n");
+                delete ps;
+                return nullptr;
+            }
+        }
+    }
 
     for (int i = 0; i < (int)st->scale_contexts.size(); ++i) {
         const RtScaleContext& ctx = st->scale_contexts[static_cast<size_t>(i)];
+        if (ctx.context_kind == SCALE_CONTEXT_KIND_PARAMETRIC_LENS
+            || ctx.context_kind == SCALE_CONTEXT_KIND_PARAMETRIC_PRISM) {
+            const bool prism =
+                ctx.context_kind == SCALE_CONTEXT_KIND_PARAMETRIC_PRISM;
+            if (ps->cfg.use_gpu_compute || ctx.scale_type != RT_SCALE_GEOMETRIC
+                || !(ctx.radius > 0.0) || !ctx.payload
+                || ctx.payload_size_bytes < (prism ? 23 : 8) * (int)sizeof(float)) {
+                fprintf(stderr, "[T2] invalid embedded exact-lens context\n");
+                delete ps;
+                return nullptr;
+            }
+            const float* prescription = static_cast<const float*>(ctx.payload);
+            if (prescription[0] != (prism ? 14954.0f : 14949.0f)) {
+                fprintf(stderr, "[T2] context requires an exact PLENS prescription\n");
+                delete ps;
+                return nullptr;
+            }
+            int matched_group = -1;
+            for (size_t gid = 0;
+                 gid < st->tri_group_parametric_payload.size(); ++gid) {
+                if (gid >= st->tri_group_parametric_kind.size()
+                    || st->tri_group_parametric_kind[gid]
+                        != (prism ? TRI_PARAM_SURFACE_PARAMETRIC_PRISM
+                                  : TRI_PARAM_SURFACE_PARAMETRIC_LENS))
+                    continue;
+                const auto& bytes = st->tri_group_parametric_payload[gid];
+                if (bytes.size() != static_cast<size_t>(ctx.payload_size_bytes)
+                    || std::memcmp(bytes.data(), ctx.payload, bytes.size()) != 0)
+                    continue;
+                if (matched_group >= 0) {
+                    fprintf(stderr, "[T2] context matches more than one lens group\n");
+                    delete ps;
+                    return nullptr;
+                }
+                matched_group = static_cast<int>(gid);
+            }
+            bool has_proxy = false;
+            const V3d center(ctx.center[0], ctx.center[1], ctx.center[2]);
+            if (matched_group >= 0
+                && static_cast<size_t>(matched_group) < st->tri_group_indices.size()) {
+                for (int tri_id : st->tri_group_indices[
+                         static_cast<size_t>(matched_group)]) {
+                    if (tri_id >= 0 && static_cast<size_t>(tri_id) < st->tris.size()
+                        && studio_point_triangle_distance_sq(
+                            center, st->tris[static_cast<size_t>(tri_id)])
+                           <= ctx.radius * ctx.radius) {
+                        has_proxy = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_proxy) {
+                fprintf(stderr, "[T2] context has no matching conic proxy in its sphere\n");
+                delete ps;
+                return nullptr;
+            }
+            ps->lens_contexts.push_back(EmbeddedParametricLensContext{
+                ctx.context_id, matched_group, ctx.context_kind, center, ctx.radius});
+            continue;
+        }
         if (ctx.scale_type != RT_SCALE_WAVE) continue;
         if (!wave_t4::supports_band_count(st->n_bands)) {
             fprintf(stderr,
@@ -22120,6 +22816,10 @@ RayPipelineState* ray_pipeline_create(
     /* Pre-compute epsilon material flags before any CPU/GPU worker can consume
      * scene data.  GPU scene upload copies these flags once into ssbo_t3_meta. */
     pipeline_precompute_epsilon_flags(*ps);
+    if (ps->cfg.external_stage_steps) {
+        ps->external_material_rng.seed(base ^ 0xDEADBEEFULL);
+        return ps;
+    }
 
     /* When gpu_all_stages is requested we defer CPU T1/T2/T3 workers so the GPU
      * can take all work without competing.  They are added as a fallback below if
@@ -22135,7 +22835,10 @@ RayPipelineState* ray_pipeline_create(
         ps->workers.emplace_back([ps](){ pipeline_refiner(*ps); });
         for (int i = 0; i < n_t3; ++i) {
             uint64_t seed_i = base ^ (static_cast<uint64_t>(0xDEADBEEFULL) * static_cast<uint64_t>(i + 1));
-            ps->workers.emplace_back([ps, seed_i](){ pipeline_material(*ps, seed_i); });
+            ps->workers.emplace_back([ps, seed_i](){
+                std::mt19937_64 rng(seed_i);
+                pipeline_material(*ps,rng);
+            });
         }
     };
 
@@ -22229,6 +22932,7 @@ void ray_pipeline_destroy(RayPipelineState* ps)
     ps->Q_hit.set_done();
     ps->Q_refined.set_done();
     ps->Q_transitions.set_done();
+    ps->Q_boundary_samples.set_done();
     ps->Q_wave.set_done();
     ps->Q_bdpt_vertices.set_done();
     ps->Q_bdpt_spectral.set_done();
@@ -22428,6 +23132,8 @@ void ray_pipeline_submit(
             batch.reserve(static_cast<size_t>(n_intents));
             for (int i = 0; i < n_intents; ++i) {
                 RayIntent ri = intents[i];
+                ri.parent_path_id = 0;
+                ri.path_id = ps->next_path_id.fetch_add(1, std::memory_order_relaxed);
                 resolve_root_spectrum(ri, i);
                 if (min_amp > ri.min_amplitude) ri.min_amplitude = min_amp;
                 if ((ri.color_flag & 1u) != 0u) ++n_sensor; else ++n_flash;
@@ -22446,6 +23152,8 @@ void ray_pipeline_submit(
     /* Slow path: bounded queue, high-priority items, or mixed batch. */
     for (int i = 0; i < n_intents; ++i) {
         RayIntent ri = intents[i];
+        ri.parent_path_id = 0;
+        ri.path_id = ps->next_path_id.fetch_add(1, std::memory_order_relaxed);
         resolve_root_spectrum(ri, i);
         if (min_amp > ri.min_amplitude) ri.min_amplitude = min_amp;
         const uint8_t color_flag = ri.color_flag;
@@ -23108,6 +23816,14 @@ int ray_pipeline_drain_transitions(RayPipelineState* ps,
     return ps->Q_transitions.drain(out, max_n);
 }
 
+int ray_pipeline_drain_boundary_samples(RayPipelineState* ps,
+                                        std::vector<RayBoundarySampleV1>& out,
+                                        int max_n)
+{
+    if (!ps || max_n <= 0) return 0;
+    return ps->Q_boundary_samples.drain(out, max_n);
+}
+
 int ray_pipeline_drain_bdpt_vertices(RayPipelineState* ps,
                                       std::vector<BdptVertexRecord>& out,
                                       int max_n)
@@ -23217,7 +23933,8 @@ int ray_pipeline_submit_sensor_sweep(RayPipelineState* ps,
                                       double shutter_center_u,
                                       double shutter_center_v,
                                       double shutter_softness,
-                                      double exposure_weight)
+                                      double exposure_weight,
+                                      std::vector<RayIntent>* sampled_roots)
 {
     if (!ps || !ps->st || ps->sensor_res <= 0 || ps->sensor_half_w <= 0.0f || ps->sensor_half_h <= 0.0f)
         return 0;
@@ -23455,6 +24172,11 @@ int ray_pipeline_submit_sensor_sweep(RayPipelineState* ps,
     }
 
     if (intents.empty()) return 0;
+    if (sampled_roots) {
+        const int sampled = static_cast<int>(intents.size());
+        *sampled_roots = std::move(intents);
+        return sampled;
+    }
     {
         std::lock_guard<std::mutex> lk(ps->sensor_epoch_mu);
         for (int pix : sampled_epoch_pixels) {
@@ -23949,8 +24671,6 @@ void ray_pipeline_run_bdpt_connection(RayPipelineState* ps)
                 {
                     const BdptPdfRecord* pr17 = ctx.pdf_for(c.subpath_id, c.vertex_index);
                     uint32_t pf = pr17 ? pr17->flags : 0u;
-                    if (ci == 0 && c.stream == BDPT_SIDE_SENSOR)
-                        pf |= BDPT_PDF_FLAG_SENSOR;
                     std::memcpy(&p[17], &pf, sizeof(uint32_t));
                 }
                 /* optical_block [18] — set if any blocking optical event (absorb/TIR/clip) */
@@ -24046,7 +24766,10 @@ void ray_pipeline_run_bdpt_connection(RayPipelineState* ps)
         std::vector<float> spectral_weights(static_cast<size_t>(nb_gpu) * 3);
         for (int b = 0; b < nb_gpu; ++b) {
             double wr, wg, wb;
-            band_to_display_rgb(b, ctx.n_bands, ctx.t5_freq_hz, wr, wg, wb);
+            if (ps->st && !ps->st->sensor_observer.wavelength_nm.empty())
+                continuous_sample_rgb(*ps->st, ctx.t5_freq_hz[b], wr, wg, wb);
+            else
+                band_to_display_rgb(b, ctx.n_bands, ctx.t5_freq_hz, wr, wg, wb);
             spectral_weights[b * 3 + 0] = static_cast<float>(wr);
             spectral_weights[b * 3 + 1] = static_cast<float>(wg);
             spectral_weights[b * 3 + 2] = static_cast<float>(wb);
@@ -24079,6 +24802,7 @@ void ray_pipeline_run_bdpt_connection(RayPipelineState* ps)
                 n_lv, cam_items.size());
         fflush(stderr);
         run_t5_allpairs(ctx, cam_items, light_items, accums, t5_pool);
+        run_t5_merge(ctx, cam_items, light_items, accums, t5_pool);
     }
 
     uint64_t exact_total = 0;
@@ -24682,6 +25406,7 @@ struct RayPipelineQueueCheckpoint {
     PipelineQueue<HitRecord>::TransactionSnapshot hit;
     PipelineQueue<RefinedHit>::TransactionSnapshot refined;
     PipelineQueue<RayTransitionRecordV1>::TransactionSnapshot transitions;
+    PipelineQueue<RayBoundarySampleV1>::TransactionSnapshot boundary_samples;
     PipelineQueue<WaveIntent>::TransactionSnapshot wave;
     PipelineQueue<RayRecord>::TransactionSnapshot output;
     PipelineQueue<WaveExitStateRecord>::TransactionSnapshot wave_exit;
@@ -24713,6 +25438,7 @@ RayPipelineQueueCheckpoint* ray_pipeline_queue_checkpoint_create(
         checkpoint->hit = ps->Q_hit.copy_transaction_state();
         checkpoint->refined = ps->Q_refined.copy_transaction_state();
         checkpoint->transitions = ps->Q_transitions.copy_transaction_state();
+        checkpoint->boundary_samples = ps->Q_boundary_samples.copy_transaction_state();
         checkpoint->wave = ps->Q_wave.copy_transaction_state();
         checkpoint->output = ps->Q_out.copy_transaction_state();
         checkpoint->wave_exit =
@@ -24752,6 +25478,8 @@ int ray_pipeline_queue_checkpoint_restore(
     ps->Q_refined.restore_transaction_state(std::move(replacement->refined));
     ps->Q_transitions.restore_transaction_state(
         std::move(replacement->transitions));
+    ps->Q_boundary_samples.restore_transaction_state(
+        std::move(replacement->boundary_samples));
     ps->Q_wave.restore_transaction_state(std::move(replacement->wave));
     ps->Q_out.restore_transaction_state(std::move(replacement->output));
     ps->Q_wave_exit_states.restore_transaction_state(

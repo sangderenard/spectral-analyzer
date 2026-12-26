@@ -12,7 +12,9 @@ ROOT=Path(__file__).resolve().parents[1]
 # The three laser lines (one per fixed:3 band: 633 red, 532 green, 405 blue) tag a lamp so every
 # packet's origin is known from its band: energy outside the lamp's band is transport leakage.
 KEYS=('fluorescent_cool_white','fluorescent_warm_white','led_cool_white','led_warm_white',
-      'laser_633nm_HeNe','laser_532nm_green','laser_405nm_violet','studio_calibration_nir850')
+      'laser_633nm_HeNe','laser_532nm_green','laser_405nm_violet',
+      'laser_450nm_blue','laser_488nm_cyan','laser_594nm_amber','laser_650nm_red',
+      'studio_calibration_nir850','sodium_vapor_hps')
 
 
 def filter_transmission(filter_rgb,wavelengths_nm):
@@ -27,15 +29,25 @@ def filter_transmission(filter_rgb,wavelengths_nm):
 def named_emitter(key):
     if key not in KEYS:raise ValueError('unknown named Studio emitter profile')
     wavelengths=np.arange(380.,901. if key=='studio_calibration_nir850' else 751.,1.)
-    if key.startswith('fluorescent_') or key=='studio_calibration_nir850':
+    if key.startswith('fluorescent_') or key in ('studio_calibration_nir850','sodium_vapor_hps'):
         path=ROOT/'configs'/'lights'/f'{key}.yaml';raw=path.read_bytes();definition=yaml.safe_load(raw)
         # Same normalized Gaussian-mixture law as original LightSpec sampling.
         spec=definition['spectrum']
-        if spec.get('type')!='gaussian_peaks':raise ValueError('named fluorescent source law changed')
         density=np.zeros_like(wavelengths)
-        for peak in spec['peaks']:
-            sigma=float(peak['fwhm_nm'])/(2*math.sqrt(2*math.log(2)))
-            density+=float(peak['weight'])/sum(float(x['weight']) for x in spec['peaks'])*np.exp(-.5*((wavelengths-float(peak['nm']))/sigma)**2)/(sigma*math.sqrt(2*math.pi))
+        if spec['type']=='gaussian_peaks':
+            for peak in spec['peaks']:
+                sigma=float(peak['fwhm_nm'])/(2*math.sqrt(2*math.log(2)))
+                density+=float(peak['weight'])/sum(float(x['weight']) for x in spec['peaks'])*np.exp(-.5*((wavelengths-float(peak['nm']))/sigma)**2)/(sigma*math.sqrt(2*math.pi))
+        elif spec['type']=='lines':
+            # Deposit each spectral line in the adjacent wavelength bins,
+            # conserving both integrated power and its first moment.
+            for line in spec['lines']:
+                index=float(line['nm'])-wavelengths[0]
+                lower=math.floor(index)
+                fraction=index-lower
+                density[lower]+=float(line['weight'])*(1-fraction)
+                density[lower+1]+=float(line['weight'])*fraction
+        else: raise ValueError('unsupported named LightSpec spectrum')
         label=definition.get('description',key)
     else:
         from .emitter_profile import emitter_from_dict
@@ -83,9 +95,38 @@ def _named_ray_bundle(key,wavelengths):
     return surface_default_contract(key,wavelengths)
 
 
+def _phong_angular_preview(record):
+    """Energy-preserving cone projection of a named Gaussian beam's polar law."""
+    if record['definition'].get('directional', {}).get('model') != 'gaussian_beam':
+        return None
+    wavelength_um = float(np.average(record['wavelengths_nm'],
+                                     weights=record['spectral_power'])) / 1000.
+    law = named_ray_bundle(record['key'], (wavelength_um,)).angular
+    if law.lambertian:
+        return None
+    quantiles = np.linspace(0., 1., law.theta.shape[1])
+    inner, outer = (float(np.interp(q, quantiles, law.theta[0]))
+                    for q in (.5, .999))
+    cos_inner, cos_outer = math.cos(inner), math.cos(outer)
+    angles = np.linspace(0., outer, 4097)
+    t = np.clip((np.cos(angles) - cos_outer) / (cos_inner - cos_outer), 0., 1.)
+    cone = t * t * (3. - 2. * t)
+    solid_angle = float(2. * math.pi * np.trapezoid(cone * np.sin(angles), angles))
+    if not (0. < solid_angle < math.pi):
+        raise ValueError('named angular law cannot project to a Phong cone')
+    return dict(cos_inner=cos_inner, cos_outer=cos_outer,
+                radiance_gain=math.pi / solid_angle,
+                source='named RayBundleContract angular quantiles 0.5/0.999')
+
+
 def export_named_emitters():
+    records = []
+    for key in KEYS:
+        record = named_emitter(key)[0]
+        record['preview_phong_angular'] = _phong_angular_preview(record)
+        records.append(record)
     return {'version':1,'authority':'existing Spectral LightSpec/EmitterProfile definitions',
-            'records':[named_emitter(key)[0] for key in KEYS]}
+            'records':records}
 
 
 def transport_band_edges(wavelengths_um):

@@ -92,16 +92,69 @@ def native_t5_scene_inputs(scene: tuple, wavelengths_um, spheres=None) -> dict:
     }
 
 
-def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None):
+def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
+                            placed_lenses=(), placed_prisms=(), aperture_graph=None,
+                            camera=None, sensor_resolution=None, aperture_samples=1,
+                            record_t5_connections=False, film_response=None):
     """Install the verified Studio scene on the existing native T1–T5 tracer.
 
-    This is the CPU transport path while native GPU T1/T3 lacks the authored
-    region traversal. The renderer must still configure its camera and T5
-    schedule on the returned tracer before submitting work.
+    An optional Studio camera adds a physical pixel-cone sensor in the same
+    world frame as the authored T2 and T4 contexts. The caller owns T5 dispatch.
     """
     import _spectral_kernels as native
+    from .studio_optical_elements import scene_with_lens_proxies
 
-    inputs = native_t5_scene_inputs(scene, wavelengths_um, spheres)
+    placed_t2 = (*placed_lenses, *placed_prisms)
+    proxy_start = len(scene[3])
+    native_scene = scene_with_lens_proxies(scene, placed_t2)
+    inputs = native_t5_scene_inputs(native_scene, wavelengths_um, spheres)
+    sensor_ids = None
+    if camera is not None:
+        if sensor_resolution is None or not 1 <= int(sensor_resolution) <= 4096:
+            raise ValueError("native Studio camera needs a bounded sensor resolution")
+        if not 1 <= int(aperture_samples) <= 1024:
+            raise ValueError("native Studio camera needs bounded aperture samples")
+        eye = np.asarray(camera["eye_m"], np.float64)
+        target = np.asarray(camera["target_m"], np.float64)
+        up = np.asarray(camera.get("up_m", (0., 1., 0.)), np.float64)
+        fov = float(camera["fov_degrees"])
+        focal = float(camera.get("focal_length_m", .05))
+        aperture = float(camera.get("aperture_radius_m", 0.))
+        if (eye.shape != (3,) or target.shape != (3,) or up.shape != (3,)
+                or not np.isfinite([*eye, *target, *up, fov, focal, aperture]).all()
+                or not 0. < fov < 180. or focal <= 0. or aperture <= 0.):
+            raise ValueError("invalid native Studio camera pose or lens")
+        forward = target - eye
+        if np.linalg.norm(forward) <= 1e-12:
+            raise ValueError("native Studio camera eye and target coincide")
+        forward /= np.linalg.norm(forward)
+        up -= forward * np.dot(up, forward)
+        if np.linalg.norm(up) <= 1e-12:
+            raise ValueError("native Studio camera up is parallel to its view")
+        up /= np.linalg.norm(up)
+        right = np.cross(forward, up)
+        right /= np.linalg.norm(right)
+        up = np.cross(right, forward)
+        half = focal * np.tan(np.deg2rad(fov) * .5)
+        center = eye - focal * forward
+        corners = np.asarray((center - half * right - half * up,
+                              center + half * right - half * up,
+                              center + half * right + half * up,
+                              center - half * right + half * up))
+        sensor = np.asarray(((corners[0], corners[2], corners[1]),
+                             (corners[0], corners[3], corners[2])))
+        sensor_ids = np.asarray((len(inputs["mat_idx"]), len(inputs["mat_idx"]) + 1), np.int32)
+        inputs["verts"] = np.ascontiguousarray(
+            np.concatenate((inputs["verts"], sensor.reshape(2, 9))), np.float64)
+        inputs["normals"] = np.ascontiguousarray(
+            np.concatenate((inputs["normals"], np.tile(forward, (2, 1)))), np.float64)
+        inputs["mat_idx"] = np.ascontiguousarray(
+            np.r_[inputs["mat_idx"], inputs["mat_n_mats"], inputs["mat_n_mats"]], np.int32)
+        inputs["mat_buf"] = np.ascontiguousarray(
+            np.concatenate((inputs["mat_buf"], np.zeros((MAX_SPECTRAL_BANDS, 12), np.float32))))
+        inputs["mat_n_mats"] += 1
+        inputs["tri_flags"] = np.r_[inputs["tri_flags"], np.uint32(0), np.uint32(0)]
+        inputs["tri_region_ids"] = np.r_[inputs["tri_region_ids"], -1, -1].astype(np.int32)
     tracer = native.RayTracer(
         len(inputs["verts"]), inputs["verts"], inputs["normals"],
         inputs["mat_idx"], inputs["mat_buf"], inputs["mat_n_mats"],
@@ -109,6 +162,22 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None):
         np.zeros(len(inputs["freq_hz"]), np.float64),
     )
     try:
+        if film_response is not None:
+            from .marble_color_profile import response_matrix
+            from .spectral_sensor_basis import FIXED3_WAVELENGTHS_NM
+            nm = np.asarray(FIXED3_WAVELENGTHS_NM, np.float64)
+            if not np.array_equal(np.sort(np.asarray(wavelengths_um, np.float64) * 1000), np.sort(nm)):
+                raise ValueError("native T5 film response requires Studio fixed:3 transport")
+            weights = response_matrix(film_response).T
+            order = np.argsort(nm)
+            nm = nm[order]
+            weights = weights[order]
+            nm = np.r_[nm[0] - 1., nm, nm[-1] + 1.]
+            weights = np.vstack((weights[0], weights, weights[-1]))
+            tracer.configure_sensor_observer(
+                np.asarray(nm, np.float64), np.asarray(weights, np.float64))
+        if sensor_ids is not None and not record_t5_connections:
+            tracer.set_bdpt_connection_record_limit(0)
         flags = inputs["tri_flags"]
         edges = np.r_[0, np.flatnonzero(flags[1:] != flags[:-1]) + 1, len(flags)]
         for start, end in zip(edges[:-1], edges[1:]):
@@ -117,7 +186,418 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None):
             tracer.set_studio_regions(inputs["native_region_media"], inputs["tri_region_ids"])
         if len(inputs["exact_spheres"]):
             tracer.set_studio_spheres(inputs["exact_spheres"])
+        next_proxy = proxy_start
+        for optic in placed_t2:
+            count = len(optic.proxy_triangles_m())
+            optic.register_native_context(tracer, range(next_proxy, next_proxy + count))
+            next_proxy += count
+        if aperture_graph is not None:
+            from camera_software.optical_transport_graph import install_optical_graph
+
+            install_optical_graph(
+                tracer, aperture_graph,
+                exact_t2_registered=bool(placed_t2),
+                clear_existing_scale_contexts=False,
+            )
+        if sensor_ids is not None:
+            tracer.register_tri_group(
+                native.TRI_GROUP_ROLE_EMISSIVE, native.TRI_GROUP_SAMPLE_AREA,
+                inputs["emitter_tri_ids"])
+            tracer.register_tri_group(
+                native.TRI_GROUP_ROLE_SENSOR, native.TRI_GROUP_SAMPLE_PIXEL_CONE,
+                sensor_ids, sensor_camera={
+                    "pos": center, "fwd": forward, "up": up,
+                    "sensor_w_m": 2. * half, "sensor_h_m": 2. * half,
+                    "focal_m": focal, "aperture_radius_m": aperture,
+                    "n_px": int(sensor_resolution), "n_py": int(sensor_resolution),
+                    "n_aperture_samples": int(aperture_samples),
+                    "pixel_stream_divisor": 1, "pixel_stream_phase": 0,
+                    "pixel_stream_phase_from_seed": 0,
+                    "aperture_stop_group_id": -1,
+                })
+            tracer.configure_sensor_image(
+                float(center[0]), float(half), float(half), int(sensor_resolution),
+                0.002, float(eye[0]), float(aperture),
+                float(eye[1]), float(eye[2]), 0)
+            tracer.configure_sensor_pose(center, right, up, eye, right, up)
     except Exception:
         tracer.stop_pipeline()
         raise
     return tracer
+
+
+
+def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
+                              bounds_m, placed_lenses=(), placed_prisms=(),
+                              aperture_graph=None, participating_medium=None,
+                              max_bounces=8, top_k_per_bounce=32,
+                              source_groups=None, seed=42, timeout_s=20.,
+                              archive_output_root=None, archive_receipt=None,
+                              root_pdf_hz=None):
+    """Select visible paths from actual native Studio T5 emitter transport.
+
+    The caller supplies roots from native_emissive_sources, filtered to its
+    placed laser triangles. The native tracer owns hits, branching, media,
+    amplitudes and path lengths. This readout only clips completed segments
+    to the authored display bounds and keeps the strongest at each bounce.
+    """
+    import heapq
+    import time
+    from .studio_native_emitters import native_replay_origins
+    from .studio_scattering_segments import _clip
+
+    roots = np.asarray(roots, np.float32)
+    wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
+    bounds = np.asarray(bounds_m, np.float64)
+    if (roots.ndim != 2 or roots.shape[1] != 12 or not np.isfinite(roots).all()
+            or wavelengths.ndim != 1 or len(wavelengths) not in (1, 3, 4, 8)
+            or not np.isfinite(wavelengths).all() or np.any(wavelengths <= 0)
+            or bounds.shape != (2, 3) or not np.isfinite(bounds).all()
+            or np.any(bounds[1] <= bounds[0])
+            or type(max_bounces) is not int or not 1 <= max_bounces <= 16
+            or type(top_k_per_bounce) is not int or not 1 <= top_k_per_bounce <= 256
+            or type(seed) is not int or not 0 <= seed <= 2147483647
+            or not np.isfinite(timeout_s) or not 0 < timeout_s <= 60):
+        raise ValueError('invalid native Studio beam preview request')
+    active_mask = roots[:, 10] > 0
+    active = roots[active_mask]
+    pdf = None
+    if root_pdf_hz is not None:
+        all_pdf = np.asarray(root_pdf_hz, np.float64)
+        if (all_pdf.shape != (len(roots),) or not np.isfinite(all_pdf).all()
+                or np.any(all_pdf < 0.)):
+            raise ValueError('native Studio root PDFs must be finite nonnegative per-root values')
+        pdf = all_pdf[active_mask]
+    if source_groups is not None and (not isinstance(source_groups, dict) or
+            any(type(key) is not int or not isinstance(group, str) or not group
+                for key, group in source_groups.items())):
+        raise ValueError('native Studio beam source groups need triangle-to-laser identities')
+    if source_groups is not None and any(int(row[7]) - 1 not in source_groups for row in active):
+        raise ValueError('native Studio beam root has no placed laser identity')
+    if len(active) > 8192:
+        raise ValueError('native Studio beam preview is limited to 8192 emitter roots')
+    if not len(active):
+        return {'segments': [], 'roots': 0, 'records': 0,
+                'selection': 'native T5 amplitude top-k per bounce'}
+    frequency = 299792458. / (wavelengths * 1e-6)
+    if pdf is None:
+        lane = np.argmin(np.abs(active[:, 8, None] - frequency[None, :]), axis=1)
+        if not np.allclose(active[:, 8], frequency[lane], rtol=2e-6, atol=0.):
+            raise ValueError('native Studio beam root frequency differs from its optical lane')
+    else:
+        from .studio_named_emitters import transport_band_edges
+        order, edges = transport_band_edges(wavelengths)
+        root_nm = 299792458. / active[:, 8].astype(np.float64) * 1e9
+        slot = np.searchsorted(edges, root_nm, side='right') - 1
+        if np.any(slot < 0) or np.any(slot >= len(order)):
+            raise ValueError('continuous root wavelength is outside its transport bands')
+        lane = order[slot]
+        fixed = pdf == 0.
+        if not np.allclose(active[fixed, 8], frequency[lane[fixed]], rtol=2e-6, atol=0.):
+            raise ValueError('fixed-line root differs from its transport lane')
+    amplitudes = np.zeros((len(active), len(wavelengths)), np.complex128)
+    # SourceRec12 beta is power. Native photon amplitudes square to that power.
+    amplitudes[np.arange(len(active)), lane] = np.sqrt(active[:, 10].astype(np.float64))
+    tracer = create_native_t5_tracer(
+        scene, wavelengths, spheres, placed_lenses=placed_lenses,
+        placed_prisms=placed_prisms, aperture_graph=aperture_graph)
+    if (archive_output_root is None) != (archive_receipt is None):
+        raise ValueError('native Studio archive needs output root and receipt together')
+    writer = None
+    if archive_output_root is not None:
+        from .studio_transport_archive import NativeRunArchive
+        native_boundary = archive_receipt.get('boundary', {}).get('measurement') == 'native-t1-complex-v1'
+        if native_boundary:
+            boundary = archive_receipt['boundary']
+            tracer.set_observation_sphere(
+                np.asarray(boundary['center_m'], np.float64), float(boundary['radius_m']))
+        writer = NativeRunArchive(archive_output_root, archive_receipt, active,
+                                  tracer.studio_transition_layout(), root_pdf_hz=pdf,
+                                  boundary_layout=(tracer.boundary_sample_layout()
+                                                   if native_boundary else None))
+    heaps = {}
+    records_seen = 0
+    sequence = 0
+    try:
+        tracer.set_force_cpu_t5(True)
+        if participating_medium is not None:
+            from .studio_volume_extinction import ParticipatingMedium
+            if not isinstance(participating_medium, ParticipatingMedium):
+                raise ValueError('native Studio beam medium is not an authored participating medium')
+            tracer.set_studio_air_extinction(
+                participating_medium.extinction.sigma_t_m_inv,
+                participating_medium.extinction.bounds_m)
+        tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
+                               wave_cohort_lanes=len(wavelengths), seed=seed,
+                               caller_queue_bound=65536)
+        resolved = (dict(resolved_frequencies_hz=np.where(pdf > 0., active[:, 8], 0.).astype(np.float64),
+                         resolved_pdfs_hz=pdf)
+                    if pdf is not None else {})
+        tracer.submit_rays(native_replay_origins(active),
+                           active[:, 4:7].astype(np.float64), amplitudes,
+                           max_bounces=max_bounces, min_amplitude=1e-12,
+                           max_children=2, seed=seed, **resolved)
+        deadline = time.monotonic() + timeout_s
+        while True:
+            records = tracer.drain_records(65536)
+            transitions = tracer.drain_studio_transitions(65536) if writer else ()
+            boundary_samples = tracer.drain_boundary_samples(65536) if writer and writer.native_boundary else None
+            count = len(records['kind'])
+            if writer: writer.write(records, transitions, boundary_samples)
+            records_seen += count
+            for i in range(count):
+                kind = int(records['kind'][i])
+                if kind not in (0, 2) or bool(records['is_sensor'][i]):
+                    continue
+                start = np.asarray(records['seg_start'][i], np.float64)
+                if kind == 0:
+                    ray = np.asarray(records['pos'][i], np.float64) - start
+                    limit = 1.
+                else:
+                    ray = np.asarray(records['dir'][i], np.float64)
+                    limit = np.inf
+                if not np.isfinite(ray).all() or np.linalg.norm(ray) <= 1e-12:
+                    continue
+                clipped = _clip(start, ray, bounds[0], bounds[1], limit)
+                if clipped is None or clipped[1] <= clipped[0]:
+                    continue
+                real = np.asarray(records['amp_re'][i], np.float64)
+                imag = np.asarray(records['amp_im'][i], np.float64)
+                bands = np.hypot(real, imag)
+                if not np.isfinite(bands).all():
+                    raise RuntimeError('native Studio beam amplitude is nonfinite')
+                strength = float(np.linalg.norm(bands))
+                if strength <= 0:
+                    continue
+                bounce = int(records['bounce'][i])
+                if not 0 <= bounce < max_bounces:
+                    continue
+                first, last = clipped
+                source_id = int(records['src_id'][i])
+                if not 0 <= source_id < len(active):
+                    raise RuntimeError('native Studio beam source identity is invalid')
+                source_triangle = int(active[source_id, 7]) - 1
+                group = '' if source_groups is None else source_groups.get(source_triangle)
+                if group is None:
+                    raise RuntimeError('native Studio beam source has no placed laser identity')
+                segment = {'start_m': (start + first * ray).tolist(),
+                           'end_m': (start + last * ray).tolist(),
+                           'bands': bands.tolist(), 'strength': strength,
+                           'bounce': bounce, 'ray_tag': int(records['tag'][i]),
+                           'source_id': source_id,
+                           'source_triangle': source_triangle,
+                           'source_beta': float(active[source_id, 10]),
+                           'hit_triangle': int(records['hit_tri'][i]) if kind == 0 else None,
+                           'kind': 'strike' if kind == 0 else 'miss',
+                           'path_at_seg_m': float(records['path_at_seg'][i])}
+                heap = heaps.setdefault((group, bounce), [])
+                item = (strength, sequence, segment)
+                sequence += 1
+                if len(heap) < top_k_per_bounce:
+                    heapq.heappush(heap, item)
+                elif strength > heap[0][0]:
+                    heapq.heapreplace(heap, item)
+            if (not tracer.in_flight_count() and not count and not len(transitions)
+                    and (boundary_samples is None or not len(boundary_samples))):
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError('native Studio beam preview exceeded transport deadline')
+            if not count:
+                time.sleep(.001)
+        chosen = [item[2] for bucket in sorted(heaps)
+                  for item in sorted(heaps[bucket], key=lambda item: (-item[0], item[1]))]
+        archive = writer.publish() if writer else None
+        return {'segments': chosen, 'roots': len(active), 'records': records_seen,
+                'selection': 'native T5 amplitude top-k per laser per bounce' if source_groups is not None
+                             else 'native T5 amplitude top-k per bounce',
+                **({'archive_run': archive.name, 'archive_counts': writer.counts} if archive else {})}
+    finally:
+        tracer.stop_pipeline()
+        if writer: writer.abort()
+
+def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
+                            placed_lenses=(), placed_prisms=(), aperture_graph=None,
+                            camera: dict, sensor_resolution: int,
+                            film_response: dict, max_bounces: int,
+                            exposure_weight: float, seed: int,
+                            participating_medium=None, scatter_kernel_radius_m=None,
+                            timeout_s: float = 420., return_scatter: bool = False,
+                            cancel_requested=None, calibrated_boundary=None):
+    """Expose one Studio shutter slice on the exact native T2/T4 T5 camera.
+
+    The caller owns the canonical SourceRec12 population and the shutter
+    timeline. The returned image is linear film-sensor exposure in the same
+    channel order consumed by the ordinary Studio snapshot publisher.
+    """
+    import time
+
+    roots = np.asarray(roots, np.float32)
+    wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
+    if (roots.ndim != 2 or roots.shape[1] != 12 or not np.isfinite(roots).all()
+            or np.any(roots[:, 10] < 0) or len(wavelengths) != 3
+            or type(sensor_resolution) is not int or not 1 <= sensor_resolution <= 4096
+            or type(max_bounces) is not int or not 1 <= max_bounces <= 200
+            or not np.isfinite(exposure_weight) or exposure_weight <= 0
+            or type(seed) is not int or not 0 <= seed <= 2147483647
+            or not np.isfinite(timeout_s) or timeout_s <= 0):
+        raise ValueError('invalid native Studio T5 shutter slice')
+    if participating_medium is not None:
+        from .studio_volume_extinction import ParticipatingMedium
+        if (not isinstance(participating_medium, ParticipatingMedium)
+                or scatter_kernel_radius_m is None or not np.isfinite(scatter_kernel_radius_m)
+                or not 1e-4 <= scatter_kernel_radius_m <= 1.):
+            raise ValueError('native T5 scattering needs a participating medium and bounded kernel radius')
+    active = roots[roots[:, 10] > 0]
+    if not len(active):
+        empty = np.zeros((sensor_resolution, sensor_resolution, 3), np.float32)
+        receipt = {'emitter_roots': 0, 'sensor_roots': 0, 't5_fired': 0}
+        return (empty, receipt, empty.copy()) if return_scatter else (empty, receipt)
+    frequency = 299792458. / (wavelengths * 1e-6)
+    lane = np.argmin(np.abs(active[:, 8, None] - frequency[None, :]), axis=1)
+    if not np.allclose(active[:, 8], frequency[lane], rtol=2e-6, atol=0.):
+        raise ValueError('native Studio T5 root frequency differs from its optical lane')
+    amplitudes = np.zeros((len(active), len(wavelengths)), np.complex128)
+    # SourceRec12 stores the native emitter's linear spectral beta.  T5 uses
+    # path betas directly; the caustic photon estimator takes its square root
+    # only because that separate path later squares amplitude into flux.
+    amplitudes[np.arange(len(active)), lane] = active[:, 10].astype(np.float64)
+    calibrated_kernel = None
+    if calibrated_boundary is not None:
+        from .studio_boundary_point_lookup import load_boundary_point_record
+        if (not isinstance(calibrated_boundary, dict)
+                or not isinstance(calibrated_boundary.get('record'), dict)
+                or not isinstance(calibrated_boundary.get('run_folders'), (list, tuple))
+                or not calibrated_boundary['run_folders']):
+            raise ValueError('calibrated Studio sensor needs a saved point model and native runs')
+        calibrated_kernel = load_boundary_point_record(
+            calibrated_boundary['record'], calibrated_boundary['run_folders'])
+    tracer = create_native_t5_tracer(
+        scene, wavelengths, spheres, placed_lenses=placed_lenses,
+        placed_prisms=placed_prisms, aperture_graph=aperture_graph,
+        camera=camera, sensor_resolution=sensor_resolution,
+        aperture_samples=len(wavelengths), film_response=film_response)
+    try:
+        # Authored Studio regions currently have no GPU T1/T3 traversal.
+        tracer.set_force_cpu_t5(True)
+        if participating_medium is not None:
+            tracer.set_studio_air_extinction(
+                participating_medium.extinction.sigma_t_m_inv,
+                participating_medium.extinction.bounds_m)
+        tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
+                               wave_cohort_lanes=len(wavelengths), seed=seed)
+        from .studio_native_emitters import native_replay_origins
+        tracer.submit_rays(native_replay_origins(active),
+                           active[:, 4:7].astype(np.float64), amplitudes,
+                           max_bounces=max_bounces, min_amplitude=1e-12,
+                           max_children=2, seed=seed)
+        coverage = None
+        if calibrated_kernel is None:
+            submitted = tracer.submit_sensor_sweep(
+                max_bounces=max_bounces, min_amplitude=1e-12,
+                max_rays=0, pix_offset=0, max_children=2,
+                aperture_samples=len(wavelengths), seed=seed, exposure_weight=exposure_weight)
+        else:
+            from .studio_calibrated_sensor import map_native_sensor_roots
+            coverage = {'sensor_roots': 0, 'shell_hits': 0, 'mapped_roots': 0,
+                        'mapped_branches': 0, 'exact_fallback_roots': 0}
+            submitted = 0
+            scheduled = sensor_resolution * sensor_resolution * len(wavelengths)
+            for offset in range(0, scheduled, 4096):
+                if cancel_requested is not None and cancel_requested():
+                    raise InterruptedError('native Studio calibrated sensor was canceled')
+                sampled = tracer.sample_sensor_sweep(
+                    max_bounces=max_bounces, min_amplitude=1e-12,
+                    max_rays=min(4096, scheduled - offset), pix_offset=offset,
+                    max_children=2, aperture_samples=len(wavelengths), seed=seed,
+                    exposure_weight=exposure_weight)
+                mapped = map_native_sensor_roots(
+                    sampled, calibrated_kernel,
+                    center_m=calibrated_boundary['center_m'],
+                    object_rotation=calibrated_boundary['object_rotation'],
+                    wavelengths_um=wavelengths)
+                for key, count in mapped['coverage'].items():
+                    coverage[key] += count
+                n = len(mapped['origins'])
+                tracer.submit_rays(mapped['origins'], mapped['directions'],
+                                   mapped['amplitudes'], src_ids=mapped['pixels'],
+                                   tags=mapped['tags'], color_flags=np.ones(n, np.uint8),
+                                   sensor_origin_yz=mapped['film_yz'],
+                                   initial_path_len_m=mapped['initial_path_len_m'],
+                                   max_bounces=max_bounces, min_amplitude=1e-12,
+                                   max_children=2, seed=seed)
+                submitted += n
+        # The native pixel cone cycles one spectral band per aperture sample.
+        # Three samples expose every RGB lane at every sensor site.
+        if (coverage is None and submitted != sensor_resolution * sensor_resolution * len(wavelengths)
+                or coverage is not None and coverage['sensor_roots'] != scheduled):
+            raise RuntimeError('native Studio T5 camera did not submit every spectral sensor site')
+        deadline = time.monotonic() + timeout_s
+        scatter_chunks = []
+        while True:
+            if cancel_requested is not None and cancel_requested():
+                raise InterruptedError('native Studio T5 sensor was canceled')
+            active_count = tracer.in_flight_count()
+            if not active_count and participating_medium is None:
+                break
+            records = tracer.drain_records(65536)
+            if participating_medium is not None and len(records['kind']):
+                from .studio_scattering_segments import pack_exterior_history
+                scatter_chunks.append(pack_exterior_history(
+                    records, participating_medium, len(wavelengths),
+                    native_field_applied=True))
+            active_count = tracer.in_flight_count()
+            if not active_count and not len(records['kind']):
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError('native Studio T5 shutter slice exceeded transport deadline')
+            if active_count:
+                time.sleep(.001)
+        tracer.signal_flash_dispatched()
+        tracer.signal_sensor_dispatched()
+        tracer.join_t5()
+        latch = dict(tracer.get_bdpt_latch_state())
+        if latch['t5_fired'] < 1:
+            raise RuntimeError('native Studio T5 shutter slice did not connect paths')
+        image = np.asarray(tracer.get_sensor_image_linear(), np.float32)
+        if image.shape != (sensor_resolution, sensor_resolution, 3) or not np.isfinite(image).all():
+            raise RuntimeError('native Studio T5 camera returned an invalid linear image')
+        # Native readback has already reversed its film-right axis.  Its
+        # remaining axes are (right, up); Studio photos are (down, right).
+        image = image.transpose(1, 0, 2).copy()
+        receipt = {'emitter_roots': len(active), 'sensor_roots': submitted,
+                   't5_fired': int(latch['t5_fired'])}
+        if coverage is not None:
+            receipt['calibrated_boundary'] = {
+                'schema': 'studio-point-camera-sensor-v1',
+                'model_id': calibrated_boundary.get('model_id'), **coverage}
+        scatter = np.zeros_like(image) if return_scatter else None
+        if participating_medium is not None and participating_medium.single_scattering_albedo > 0:
+            from .marble_color_profile import response_matrix
+            from .spectral_sensor_basis import FIXED3_WAVELENGTHS_NM
+            from .studio_scattering_segments import native_single_scatter_packed
+            nm = np.asarray(FIXED3_WAVELENGTHS_NM, np.float64)
+            order = [int(np.flatnonzero(np.isclose(nm, w*1000, rtol=0, atol=1e-6))[0])
+                     for w in wavelengths]
+            weights = np.asarray(response_matrix(film_response).T, np.float64)[order]
+            if scatter_chunks:
+                packed = tuple(np.concatenate([chunk[k] for chunk in scatter_chunks], axis=0)
+                               for k in range(5))
+            else:
+                packed = (np.empty((0, 6), np.float64), np.empty((0, len(wavelengths)), np.float64),
+                          np.empty((0, 6), np.float64), np.empty((0, len(wavelengths)), np.float64),
+                          np.empty((0, 2), np.float64))
+            half = float(camera.get('focal_length_m', .05)) * np.tan(
+                np.deg2rad(float(camera['fov_degrees']))*.5)
+            scatter = native_single_scatter_packed(packed, participating_medium, weights,
+                resolution=sensor_resolution, sensor_half_width_m=half,
+                sensor_half_height_m=half, kernel_radius_m=scatter_kernel_radius_m)
+            image += scatter
+            if not np.isfinite(image).all():
+                raise RuntimeError('native T5 scattering produced nonfinite film exposure')
+            receipt['single_scatter'] = {
+                'light_segments': len(packed[0]), 'camera_segments': len(packed[2]),
+                'kernel_radius_m': float(scatter_kernel_radius_m),
+                'medium': participating_medium.metadata()}
+        return (image, receipt, scatter) if return_scatter else (image, receipt)
+    finally:
+        tracer.stop_pipeline()

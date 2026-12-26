@@ -30,6 +30,7 @@
 #include "optical_handlers.h"
 #include "exposure_backend.h"
 #include "ray_pipeline.h"
+#include "studio_beam_scatter.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/complex.h>
@@ -50,6 +51,67 @@
 #include <vector>
 
 namespace py = pybind11;
+
+static py::array_t<float> studio_beam_scatter_py(
+    py::array_t<double, py::array::c_style | py::array::forcecast> light_geom,
+    py::array_t<double, py::array::c_style | py::array::forcecast> light_beta,
+    py::array_t<double, py::array::c_style | py::array::forcecast> camera_geom,
+    py::array_t<double, py::array::c_style | py::array::forcecast> camera_beta,
+    py::array_t<double, py::array::c_style | py::array::forcecast> camera_sensor,
+    py::array_t<float, py::array::c_style | py::array::forcecast> sigma_t,
+    py::array_t<float, py::array::c_style | py::array::forcecast> bounds,
+    py::array_t<double, py::array::c_style | py::array::forcecast> film,
+    double albedo, double asymmetry_g, double radius_m,
+    int resolution, double half_width_m, double half_height_m)
+{
+    const auto lg=light_geom.request(),lb=light_beta.request();
+    const auto cg=camera_geom.request(),cb=camera_beta.request();
+    const auto cs=camera_sensor.request(),st=sigma_t.request();
+    const auto bo=bounds.request(),fw=film.request();
+    if(lg.ndim!=2||lg.shape[1]!=6||lb.ndim!=2||lb.shape[0]!=lg.shape[0]||
+       cg.ndim!=2||cg.shape[1]!=6||cb.ndim!=2||cb.shape[0]!=cg.shape[0]||
+       cb.shape[1]!=lb.shape[1]||cs.ndim!=2||cs.shape[0]!=cg.shape[0]||cs.shape[1]!=2||
+       fw.ndim!=2||fw.shape[0]!=lb.shape[1]||fw.shape[1]!=3||
+       st.ndim!=3||bo.ndim!=2||bo.shape[0]!=2||bo.shape[1]!=3||
+       lg.shape[0]>262144||cg.shape[0]>2000000||lb.shape[1]<1||lb.shape[1]>32||
+       st.shape[0]<1||st.shape[1]<1||st.shape[2]<1||
+       st.shape[0]>64||st.shape[1]>64||st.shape[2]>64||
+       resolution<1||resolution>4096||!std::isfinite(albedo)||albedo<0||albedo>1||
+       !std::isfinite(asymmetry_g)||asymmetry_g<=-1||asymmetry_g>=1||
+       !std::isfinite(radius_m)||radius_m<1e-4||radius_m>1.||
+       !std::isfinite(half_width_m)||half_width_m<=0||
+       !std::isfinite(half_height_m)||half_height_m<=0)
+        throw std::invalid_argument("invalid native Studio scattering arrays or optical parameters");
+    auto finite_array=[](const double* p,size_t n,bool positive){
+        for(size_t i=0;i<n;++i)if(!std::isfinite(p[i])||(positive&&p[i]<0))return false;
+        return true;
+    };
+    const double* lgeom=static_cast<const double*>(lg.ptr);
+    const double* lpower=static_cast<const double*>(lb.ptr);
+    const double* cgeom=static_cast<const double*>(cg.ptr);
+    const double* cpower=static_cast<const double*>(cb.ptr);
+    const double* sensor=static_cast<const double*>(cs.ptr);
+    const double* weights=static_cast<const double*>(fw.ptr);
+    const float* density=static_cast<const float*>(st.ptr);
+    const float* box=static_cast<const float*>(bo.ptr);
+    if(!finite_array(lgeom,(size_t)lg.size,false)||!finite_array(lpower,(size_t)lb.size,true)||
+       !finite_array(cgeom,(size_t)cg.size,false)||!finite_array(cpower,(size_t)cb.size,true)||
+       !finite_array(sensor,(size_t)cs.size,false)||!finite_array(weights,(size_t)fw.size,true))
+        throw std::invalid_argument("native Studio scattering inputs must be finite and nonnegative where optical energy");
+    for(py::ssize_t i=0;i<st.size;++i)if(!std::isfinite(density[i])||density[i]<0)
+        throw std::invalid_argument("native Studio scattering extinction must be finite nonnegative m^-1");
+    for(int k=0;k<3;++k)if(!std::isfinite(box[k])||!std::isfinite(box[k+3])||box[k+3]<=box[k])
+        throw std::invalid_argument("native Studio scattering bounds must increase in world metres");
+    StudioBeamScatterInput input{lgeom,lpower,cgeom,cpower,sensor,density,box,weights,
+        (int)lg.shape[0],(int)cg.shape[0],(int)lb.shape[1],
+        (int)st.shape[2],(int)st.shape[1],(int)st.shape[0],resolution,
+        albedo,asymmetry_g,radius_m,half_width_m,half_height_m};
+    std::vector<float> result;
+    {py::gil_scoped_release release;result=studio_beam_scatter_image(input);}
+    py::array_t<float> out({resolution,resolution,3});
+    std::memcpy(out.mutable_data(),result.data(),result.size()*sizeof(float));
+    return out;
+}
 
 static py::tuple estimate_lens_camera_jacobians_py(
     py::array_t<float, py::array::c_style | py::array::forcecast> payload,
@@ -688,10 +750,14 @@ struct PyRayTracer
      * can enable the GPU backend.  Ignored after the pipeline is created. */
     bool        _use_gpu_compute = false;
     bool        _force_cpu_t5 = false;
+    std::array<double, 3> _observation_center_m{};
+    double      _observation_radius_m = 0.;
+    int         _bdpt_connection_record_limit = 10000000;
     bool        _gpu_all_stages  = false;
     bool        _gpu_skip_record_readback = false;
     bool        _capture_wave_exit_states = false;
     int         _caller_queue_bound = 0;
+    bool        _external_stage_steps = false;
     int         _wave_cohort_lanes = 32;
     double      _wave_grid_dx_m = 2e-6;
     std::string _shader_dir;
@@ -726,10 +792,15 @@ struct PyRayTracer
             cfg.max_intent_queue    = _max_intent_queue;
             cfg.use_gpu_compute             = _use_gpu_compute;
             cfg.force_cpu_t5                = _force_cpu_t5;
+            std::copy(_observation_center_m.begin(), _observation_center_m.end(),
+                      cfg.observation_center_m);
+            cfg.observation_radius_m = _observation_radius_m;
+            cfg.bdpt_max_connections        = _bdpt_connection_record_limit;
             cfg.gpu_all_stages              = _gpu_all_stages;
             cfg.gpu_skip_record_readback    = _gpu_skip_record_readback;
             cfg.capture_wave_exit_states    = _capture_wave_exit_states;
             cfg.caller_queue_bound          = _caller_queue_bound;
+            cfg.external_stage_steps        = _external_stage_steps;
             cfg.wave_cohort_lanes           = _wave_cohort_lanes;
             cfg.wave_grid_dx_m = _wave_grid_dx_m;
             cfg.sensor_mipmap_enabled = _sensor_mipmap_enabled;
@@ -1814,7 +1885,8 @@ struct PyRayTracer
         bool                 capture_wave_exit_states = false,
         double               wave_grid_dx_m = 2e-6,
         int                  caller_queue_bound = 0,
-        int                  wave_cohort_lanes = 32)
+        int                  wave_cohort_lanes = 32,
+        bool                 external_stage_steps = false)
     {
         if (!std::isfinite(wave_grid_dx_m) || wave_grid_dx_m <= 0.0)
             throw std::invalid_argument("wave_grid_dx_m must be finite and positive");
@@ -1830,12 +1902,22 @@ struct PyRayTracer
                 _gpu_all_stages  = gpu_all_stages;
                 _capture_wave_exit_states = capture_wave_exit_states;
                 _caller_queue_bound = caller_queue_bound;
+                _external_stage_steps = external_stage_steps;
                 _wave_cohort_lanes = wave_cohort_lanes;
                 _wave_grid_dx_m = wave_grid_dx_m;
                 if (!shader_dir.empty()) _shader_dir = shader_dir;
             }
         }
         (void)_get_pipeline(max_children, seed);
+    }
+
+    int step_pipeline_stage(int stage)
+    {
+        py::gil_scoped_release release;
+        std::lock_guard<std::mutex> lk(_pipeline_mu);
+        const int count = spectral_ray_stage_tick(_pipeline,stage);
+        if (count < 0) throw std::runtime_error("Native ray stage step rejected");
+        return count;
     }
 
     void configure_complex_source_modes(
@@ -1978,7 +2060,10 @@ struct PyRayTracer
         bool                 gpu_all_stages  = false,
         std::string          shader_dir      = "",
         py::object           launch_times    = py::none(),
-        py::object           path_lengths    = py::none())
+        py::object           resolved_frequencies_hz = py::none(),
+        py::object           resolved_pdfs_hz = py::none(),
+        py::object           sensor_origin_yz = py::none(),
+        py::object           initial_path_len_m = py::none())
     {
         auto io = origins   .request();
         auto id = directions.request();
@@ -2016,12 +2101,52 @@ struct PyRayTracer
             if (cflag_arr.request().size != n_rays)
                 throw std::invalid_argument("color_flags length must match origins");
         }
+        py::array_t<double, py::array::c_style | py::array::forcecast> sensor_yz_arr;
+        const bool has_sensor_yz = !sensor_origin_yz.is_none();
+        if (has_sensor_yz) {
+            sensor_yz_arr = sensor_origin_yz.cast<decltype(sensor_yz_arr)>();
+            if (sensor_yz_arr.ndim() != 2 || sensor_yz_arr.shape(0) != n_rays ||
+                sensor_yz_arr.shape(1) != 2)
+                throw std::invalid_argument("sensor_origin_yz must be (N,2)");
+            if (!has_cflag)
+                throw std::invalid_argument("sensor_origin_yz requires sensor color flags");
+            const double* yz = sensor_yz_arr.data();
+            const uint8_t* flags = cflag_arr.data();
+            for (int i = 0; i < n_rays; ++i)
+                if ((flags[i] & 1u) == 0u || !std::isfinite(yz[2*i]) ||
+                    !std::isfinite(yz[2*i+1]) ||
+                    !std::isfinite(static_cast<float>(yz[2*i])) ||
+                    !std::isfinite(static_cast<float>(yz[2*i+1])))
+                    throw std::invalid_argument("sensor_origin_yz requires finite sensor rays");
+        }
+        py::array_t<double, py::array::c_style | py::array::forcecast> initial_path_arr;
+        const bool has_initial_path = !initial_path_len_m.is_none();
+        if (has_initial_path) {
+            initial_path_arr = initial_path_len_m.cast<decltype(initial_path_arr)>();
+            if (initial_path_arr.ndim() != 1 || initial_path_arr.shape(0) != n_rays)
+                throw std::invalid_argument("initial_path_len_m must have one value per ray");
+            for (int i = 0; i < n_rays; ++i)
+                if (!std::isfinite(initial_path_arr.data()[i]) || initial_path_arr.data()[i] < 0.)
+                    throw std::invalid_argument("initial_path_len_m must be finite and nonnegative");
+        }
         py::array_t<double> ltime_arr;
         bool has_ltime = !launch_times.is_none();
         if (has_ltime) {
             ltime_arr = launch_times.cast<py::array_t<double>>();
             if (ltime_arr.request().size != n_rays)
                 throw std::invalid_argument("launch_times length must match origins");
+        }
+        const bool resolved = !resolved_frequencies_hz.is_none();
+        if (resolved != !resolved_pdfs_hz.is_none())
+            throw std::invalid_argument("resolved frequencies and PDFs must be supplied together");
+        py::array_t<double, py::array::c_style | py::array::forcecast> resolved_freq_arr;
+        py::array_t<double, py::array::c_style | py::array::forcecast> resolved_pdf_arr;
+        if (resolved) {
+            resolved_freq_arr = resolved_frequencies_hz.cast<decltype(resolved_freq_arr)>();
+            resolved_pdf_arr = resolved_pdfs_hz.cast<decltype(resolved_pdf_arr)>();
+            if (resolved_freq_arr.ndim() != 1 || resolved_pdf_arr.ndim() != 1
+                    || resolved_freq_arr.size() != n_rays || resolved_pdf_arr.size() != n_rays)
+                throw std::invalid_argument("resolved frequencies and PDFs must be one per ray");
         }
 
         const double* op = static_cast<const double*>(io.ptr);
@@ -2038,24 +2163,8 @@ struct PyRayTracer
             ? static_cast<const uint8_t*>(cflag_arr.request().ptr) : nullptr;
         const double*   ltp = has_ltime
             ? static_cast<const double*>(ltime_arr.request().ptr) : nullptr;
-        /* path_lengths: each ray's optical path already travelled from its emitter
-         * (a ray handed over mid-path, e.g. a Studio photon at a painted region).
-         * It seeds RayIntent::path_len, the lineage accumulator a declared tube
-         * reads at a coherent reception ((a0 + L^2 w) / |cos|). */
-        py::array_t<double> plen_arr;
-        const bool has_plen = !path_lengths.is_none();
-        if (has_plen) {
-            plen_arr = path_lengths.cast<py::array_t<double>>();
-            if (plen_arr.request().size != n_rays)
-                throw std::invalid_argument("path_lengths length must match origins");
-        }
-        const double* plp = has_plen
-            ? static_cast<const double*>(plen_arr.request().ptr) : nullptr;
-        if (plp) {
-            for (int i = 0; i < n_rays; ++i)
-                if (!(plp[i] >= 0.0) || !std::isfinite(plp[i]))
-                    throw std::invalid_argument("path_lengths must be finite and non-negative");
-        }
+        const double* resolved_frequency = resolved ? resolved_freq_arr.data() : nullptr;
+        const double* resolved_pdf = resolved ? resolved_pdf_arr.data() : nullptr;
 
         std::vector<RayIntent> intents(n_rays);
         for (int i = 0; i < n_rays; ++i) {
@@ -2069,11 +2178,34 @@ struct PyRayTracer
             } else {
                 ri.amp.setOnes();
             }
+            if (resolved && (resolved_frequency[i] != 0.0 || resolved_pdf[i] != 0.0)) {
+                if (!std::isfinite(resolved_frequency[i]) || resolved_frequency[i] <= 0.0
+                        || !std::isfinite(resolved_pdf[i]) || resolved_pdf[i] <= 0.0)
+                    throw std::invalid_argument("resolved ray frequency and PDF must be finite and positive");
+                if (amp_bands != _n_bands)
+                    throw std::invalid_argument("resolved ray amplitudes must match the tracer bands");
+                int active_lane = -1;
+                for (int b = 0; b < amp_bands; ++b) {
+                    if (std::norm(ri.amp[b]) == 0.0) continue;
+                    if (active_lane >= 0)
+                        throw std::invalid_argument("resolved ray must have exactly one active spectral lane");
+                    active_lane = b;
+                }
+                if (active_lane < 0)
+                    throw std::invalid_argument("resolved ray must have one active spectral lane");
+                const float pdf = static_cast<float>(resolved_pdf[i]);
+                if (!std::isfinite(pdf) || pdf <= 0.0f)
+                    throw std::invalid_argument("resolved ray PDF is outside native float range");
+                ri.spectral_frequency_hz = resolved_frequency[i];
+                ri.spectral_pdf = pdf;
+                ri.spectral_lane_id = static_cast<uint8_t>(active_lane);
+                ri.spectral_resolved = 1u;
+            }
             ri.src_id        = sp ? sp[i] : i;
             ri.tag           = tp ? tp[i] : static_cast<uint64_t>(i);
             ri.color_flag    = cp ? cp[i] : 0u;
             ri.launch_time   = ltp ? ltp[i] : 0.0;
-            ri.path_len      = plp ? plp[i] : 0.0;
+            ri.path_len      = has_initial_path ? initial_path_arr.data()[i] : 0.0;
             /* A root launched here carries its differentials from launch; a ray
              * handed over mid-path (path_len > 0) has no known tangent map and
              * carries none (reception uses the free-space law for it). */
@@ -2086,15 +2218,17 @@ struct PyRayTracer
             uint32_t bdpt_sid = _bdpt_subpath_counter.fetch_add(1u, std::memory_order_relaxed);
             if (bdpt_sid == 0u)
                 bdpt_sid = _bdpt_subpath_counter.fetch_add(1u, std::memory_order_relaxed);
-            ri.bdpt_subpath_id = bdpt_sid;
+            ri.bdpt_subpath_id = ((ri.color_flag & 1u) != 0u)
+                ? (0x80000000u | (bdpt_sid & 0x7fffffffu)) : (bdpt_sid & 0x7fffffffu);
             ri.bdpt_vertex     = 0u;
             ri.bdpt_stream     = ((ri.color_flag & 1u) != 0u) ? BDPT_SIDE_SENSOR : BDPT_SIDE_LIGHT;
             ri.bdpt_strategy   = 0u;
             /* For backward (sensor-cast) rays, record the pixel origin so it
              * can be used to splat the sensor image after any number of bounces. */
             if ((ri.color_flag & 1u) != 0u) {
-                ri.sensor_origin_y = static_cast<float>(op[i*3+1]);
-                ri.sensor_origin_z = static_cast<float>(op[i*3+2]);
+                const double* sensor_pos = has_sensor_yz ? sensor_yz_arr.data() + i*2 : op + i*3 + 1;
+                ri.sensor_origin_y = static_cast<float>(sensor_pos[0]);
+                ri.sensor_origin_z = static_cast<float>(has_sensor_yz ? sensor_pos[1] : op[i*3+2]);
             }
         }
 
@@ -2224,8 +2358,10 @@ struct PyRayTracer
      *   normal       float32 (N,3)  surface normal (STRIKE)
      *   path_len     float32
      *   path_at_seg  float32
+     *   interaction_flags uint32 (completed CPU context transfers)
      *   hit_tri      int32
      *   mat_idx      int32
+     *   segment_medium_mat_idx int32 (-1 exterior, -2 unresolved)
      *   arena_id     int32   (FIELD)
      *   is_sensor    bool
      *   sensor_gid   int32
@@ -2249,6 +2385,8 @@ struct PyRayTracer
 
         py::array_t<uint8_t>  kind_arr(N);
         py::array_t<uint64_t> tag_arr(N);
+        py::array_t<uint64_t> path_id_arr(N);
+        py::array_t<uint64_t> parent_path_id_arr(N);
         py::array_t<int32_t>  src_id_arr(N);
         py::array_t<int32_t>  bounce_arr(N);
         py::array_t<float>    seg_start_arr({(py::ssize_t)N, (py::ssize_t)3});
@@ -2257,9 +2395,11 @@ struct PyRayTracer
         py::array_t<float>    normal_arr   ({(py::ssize_t)N, (py::ssize_t)3});
         py::array_t<float>    path_len_arr(N);
         py::array_t<float>    path_seg_arr(N);
+        py::array_t<uint32_t> interaction_flags_arr(N);
         py::array_t<float>    launch_time_arr(N);
         py::array_t<int32_t>  hit_tri_arr(N);
         py::array_t<int32_t>  mat_idx_arr(N);
+        py::array_t<int32_t>  segment_medium_arr(N);
         py::array_t<int32_t>  arena_id_arr(N);
         py::array_t<bool>     is_sensor_arr(N);
         py::array_t<int32_t>  sensor_gid_arr(N);
@@ -2274,6 +2414,8 @@ struct PyRayTracer
         if (N > 0) {
             auto* k   = kind_arr      .mutable_data();
             auto* tg  = tag_arr       .mutable_data();
+            auto* pi  = path_id_arr   .mutable_data();
+            auto* ppi = parent_path_id_arr.mutable_data();
             auto* si  = src_id_arr    .mutable_data();
             auto* bo  = bounce_arr    .mutable_data();
             auto* ss  = seg_start_arr .mutable_data();
@@ -2282,9 +2424,11 @@ struct PyRayTracer
             auto* no  = normal_arr    .mutable_data();
             auto* pl  = path_len_arr  .mutable_data();
             auto* ps_ = path_seg_arr  .mutable_data();
+            auto* ifl = interaction_flags_arr.mutable_data();
             auto* lt  = launch_time_arr.mutable_data();
             auto* ht  = hit_tri_arr   .mutable_data();
             auto* mi  = mat_idx_arr   .mutable_data();
+            auto* sm  = segment_medium_arr.mutable_data();
             auto* ai  = arena_id_arr  .mutable_data();
             auto* isn = is_sensor_arr .mutable_data();
             auto* sg  = sensor_gid_arr.mutable_data();
@@ -2300,6 +2444,8 @@ struct PyRayTracer
                 const RayRecord& r = recs[i];
                 k[i]  = static_cast<uint8_t>(r.kind);
                 tg[i] = r.tag;
+                pi[i] = r.path_id;
+                ppi[i] = r.parent_path_id;
                 si[i] = r.src_id;
                 bo[i] = r.bounce;
                 ss[i*3+0] = r.seg_start[0]; ss[i*3+1] = r.seg_start[1]; ss[i*3+2] = r.seg_start[2];
@@ -2308,9 +2454,11 @@ struct PyRayTracer
                 no[i*3+0] = r.normal[0];    no[i*3+1] = r.normal[1];    no[i*3+2] = r.normal[2];
                 pl[i]  = r.path_len;
                 ps_[i] = r.path_at_seg_start;
+                ifl[i] = r.interaction_flags;
                 lt[i]  = r.launch_time;
                 ht[i]  = r.hit_tri;
                 mi[i]  = r.mat_idx;
+                sm[i]  = r.segment_medium_mat_idx;
                 ai[i]  = r.arena_id;
                 isn[i] = r.is_sensor;
                 sg[i]  = r.sensor_group_id;
@@ -2334,6 +2482,8 @@ struct PyRayTracer
         py::dict out;
         out["kind"]       = kind_arr;
         out["tag"]        = tag_arr;
+        out["path_id"]    = path_id_arr;
+        out["parent_path_id"] = parent_path_id_arr;
         out["src_id"]     = src_id_arr;
         out["bounce"]     = bounce_arr;
         out["seg_start"]  = seg_start_arr;
@@ -2342,9 +2492,11 @@ struct PyRayTracer
         out["normal"]     = normal_arr;
         out["path_len"]   = path_len_arr;
         out["path_at_seg"] = path_seg_arr;
+        out["interaction_flags"] = interaction_flags_arr;
         out["launch_time"] = launch_time_arr;
         out["hit_tri"]    = hit_tri_arr;
         out["mat_idx"]    = mat_idx_arr;
+        out["segment_medium_mat_idx"] = segment_medium_arr;
         out["arena_id"]   = arena_id_arr;
         out["is_sensor"]  = is_sensor_arr;
         out["sensor_gid"] = sensor_gid_arr;
@@ -2362,6 +2514,7 @@ struct PyRayTracer
      * Allocates ~5× less memory than drain_records() per call.
      * Keys: kind (uint8), tag (uint64), src_id (int32), bounce (int32), seg_start (N,3 f32),
      *       pos (N,3 f32), color_flag (uint8), hit_tri (int32), mat_idx (int32),
+     *       segment_medium_mat_idx (int32),
      *       sensor_origin_y/z (float32), amp_re (N,n_bands f32), amp_im. */
     py::dict drain_records_slim(int max_n = 50000)
     {
@@ -2384,6 +2537,7 @@ struct PyRayTracer
         py::array_t<int32_t> hit_tri_arr(N);
         py::array_t<int32_t> hit_group_id_arr(N);
         py::array_t<int32_t> mat_idx_arr(N);
+        py::array_t<int32_t> segment_medium_arr(N);
         py::array_t<float>   sensor_origin_y_arr(N);
         py::array_t<float>   sensor_origin_z_arr(N);
         py::array_t<float>   amp_re_arr({(py::ssize_t)N, (py::ssize_t)nb});
@@ -2400,6 +2554,7 @@ struct PyRayTracer
             auto* ht = hit_tri_arr    .mutable_data();
             auto* hg = hit_group_id_arr.mutable_data();
             auto* mi = mat_idx_arr    .mutable_data();
+            auto* sm = segment_medium_arr.mutable_data();
             auto* soy = sensor_origin_y_arr.mutable_data();
             auto* soz = sensor_origin_z_arr.mutable_data();
             auto* re = amp_re_arr     .mutable_data();
@@ -2416,6 +2571,7 @@ struct PyRayTracer
                 ht[i] = r.hit_tri;
                 hg[i] = r.hit_group_id;
                 mi[i] = r.mat_idx;
+                sm[i] = r.segment_medium_mat_idx;
                 soy[i] = r.sensor_origin_y;
                 soz[i] = r.sensor_origin_z;
                 const int cap = std::min((int)r.n_bands, nb);
@@ -2436,6 +2592,7 @@ struct PyRayTracer
         out["hit_tri"]     = hit_tri_arr;
         out["hit_group_id"]= hit_group_id_arr;
         out["mat_idx"]     = mat_idx_arr;
+        out["segment_medium_mat_idx"] = segment_medium_arr;
         out["sensor_origin_y"] = sensor_origin_y_arr;
         out["sensor_origin_z"] = sensor_origin_z_arr;
         out["amp_re"]      = amp_re_arr;
@@ -2927,6 +3084,61 @@ struct PyRayTracer
         if (!batch.empty())
             std::memcpy(arr.mutable_data(), batch.data(), batch.size()*sizeof(batch[0]));
         return arr;
+    }
+
+    void set_observation_sphere(
+        py::array_t<double, py::array::c_style | py::array::forcecast> center,
+        double radius)
+    {
+        if (_pipeline)
+            throw std::runtime_error("passive shell must be installed before pipeline creation");
+        auto c = center.request();
+        if (c.size != 3 || c.ndim != 1 || !std::isfinite(radius) || radius <= 0.)
+            throw std::invalid_argument("passive shell requires a finite center and positive radius");
+        const double* values = static_cast<const double*>(c.ptr);
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(values[i]))
+                throw std::invalid_argument("passive shell center must be finite");
+            _observation_center_m[static_cast<size_t>(i)] = values[i];
+        }
+        _observation_radius_m = radius;
+    }
+
+    py::array_t<uint8_t> drain_boundary_samples(int max_n = 256) {
+        constexpr py::ssize_t stride = sizeof(RayBoundarySampleV1);
+        if (!_pipeline || max_n <= 0)
+            return py::array_t<uint8_t>(std::vector<py::ssize_t>{0, stride});
+        std::vector<RayBoundarySampleV1> batch;
+        ray_pipeline_drain_boundary_samples(_pipeline, batch, max_n);
+        auto arr = py::array_t<uint8_t>(
+            std::vector<py::ssize_t>{static_cast<py::ssize_t>(batch.size()), stride});
+        if (!batch.empty())
+            std::memcpy(arr.mutable_data(), batch.data(), batch.size()*sizeof(batch[0]));
+        return arr;
+    }
+
+    py::dict boundary_sample_layout() const {
+        py::dict out;
+        out["version"] = 1;
+        out["stride"] = sizeof(RayBoundarySampleV1);
+        out["max_bands"] = RAY_RECORD_MAX_BANDS;
+        out["n_bands"] = offsetof(RayBoundarySampleV1, n_bands);
+        out["tag"] = offsetof(RayBoundarySampleV1, tag);
+        out["path_id"] = offsetof(RayBoundarySampleV1, path_id);
+        out["parent_path_id"] = offsetof(RayBoundarySampleV1, parent_path_id);
+        out["src_id"] = offsetof(RayBoundarySampleV1, src_id);
+        out["bounce"] = offsetof(RayBoundarySampleV1, bounce);
+        out["orientation"] = offsetof(RayBoundarySampleV1, orientation);
+        out["segment_medium_mat_idx"] = offsetof(RayBoundarySampleV1, segment_medium_mat_idx);
+        out["point_m"] = offsetof(RayBoundarySampleV1, point_m);
+        out["direction"] = offsetof(RayBoundarySampleV1, direction);
+        out["normal"] = offsetof(RayBoundarySampleV1, normal);
+        out["path_len_m"] = offsetof(RayBoundarySampleV1, path_len_m);
+        out["frequency_hz"] = offsetof(RayBoundarySampleV1, frequency_hz);
+        out["frequency_pdf_hz"] = offsetof(RayBoundarySampleV1, frequency_pdf_hz);
+        out["amp_re"] = offsetof(RayBoundarySampleV1, amp_re);
+        out["amp_im"] = offsetof(RayBoundarySampleV1, amp_im);
+        return out;
     }
 
     py::dict studio_transition_layout() const {
@@ -3496,6 +3708,65 @@ struct PyRayTracer
             shutter_softness, exposure_weight);
     }
 
+    py::dict sample_sensor_sweep(int max_bounces = 8,
+                                 double min_amplitude = 1e-6,
+                                 int max_rays = 0,
+                                 int pix_offset = 0,
+                                 int max_children = 2,
+                                 int aperture_samples = 1,
+                                 int seed = 0,
+                                 int shutter_mode = 0,
+                                 double shutter_open = 1.0,
+                                 double shutter_center_u = 0.5,
+                                 double shutter_center_v = 0.5,
+                                 double shutter_softness = 0.0,
+                                 double exposure_weight = 1.0) {
+        RayPipelineState* ps = _get_pipeline(max_children, seed);
+        std::vector<RayIntent> roots;
+        {
+            py::gil_scoped_release release;
+            ray_pipeline_submit_sensor_sweep(
+                ps, max_bounces, min_amplitude, max_rays,
+                pix_offset, aperture_samples, static_cast<uint64_t>(static_cast<unsigned int>(seed)),
+                shutter_mode, shutter_open, shutter_center_u, shutter_center_v,
+                shutter_softness, exposure_weight, &roots);
+        }
+        const py::ssize_t n = static_cast<py::ssize_t>(roots.size());
+        py::array_t<double> origins({n, py::ssize_t(3)});
+        py::array_t<double> directions({n, py::ssize_t(3)});
+        py::array_t<double> film_yz({n, py::ssize_t(2)});
+        py::array_t<std::complex<double>> amplitudes({n, py::ssize_t(_n_bands)});
+        py::array_t<int32_t> pixels(n);
+        py::array_t<uint64_t> tags(n);
+        auto* op = origins.mutable_data();
+        auto* dp = directions.mutable_data();
+        auto* fp = film_yz.mutable_data();
+        auto* ap = amplitudes.mutable_data();
+        auto* pp = pixels.mutable_data();
+        auto* tp = tags.mutable_data();
+        for (py::ssize_t i = 0; i < n; ++i) {
+            const RayIntent& ray = roots[static_cast<size_t>(i)];
+            for (int axis = 0; axis < 3; ++axis) {
+                op[i*3 + axis] = ray.pos[axis];
+                dp[i*3 + axis] = ray.dir[axis];
+            }
+            fp[i*2] = ray.sensor_origin_y;
+            fp[i*2 + 1] = ray.sensor_origin_z;
+            for (int band = 0; band < _n_bands; ++band)
+                ap[i*_n_bands + band] = ray.amp[band];
+            pp[i] = ray.src_id;
+            tp[i] = ray.tag;
+        }
+        py::dict output;
+        output["origins"] = origins;
+        output["directions"] = directions;
+        output["film_yz"] = film_yz;
+        output["amplitudes"] = amplitudes;
+        output["pixels"] = pixels;
+        output["tags"] = tags;
+        return output;
+    }
+
     void begin_sensor_batching() {
         if (_pipeline) ray_pipeline_begin_sensor_batching(_pipeline);
     }
@@ -3586,6 +3857,34 @@ struct PyRayTracer
     void set_force_cpu_t5(bool v) {
         _force_cpu_t5 = v;
         if (_pipeline) ray_pipeline_set_force_cpu_t5(_pipeline, v);
+    }
+
+    void set_studio_air_extinction(py::array_t<float> sigma,
+                                   py::array_t<float> bounds) {
+        if (!handle) throw std::runtime_error("RayTracer not initialised");
+        if (_pipeline)
+            throw std::runtime_error("Studio air field must be installed before pipeline creation");
+        auto s = sigma.request(), b = bounds.request();
+        if (s.ndim != 3 || b.ndim != 2 || b.shape[0] != 2 || b.shape[1] != 3
+            || s.shape[0] < 1 || s.shape[1] < 1 || s.shape[2] < 1
+            || s.shape[0] > 64 || s.shape[1] > 64 || s.shape[2] > 64
+            || !(sigma.flags() & py::array::c_style)
+            || !(bounds.flags() & py::array::c_style))
+            throw std::invalid_argument("Studio air field requires contiguous z/y/x coefficients and 2x3 bounds");
+        int rc = ray_tracer_set_studio_air_extinction(
+            handle, (int)s.shape[2], (int)s.shape[1], (int)s.shape[0],
+            static_cast<const float*>(s.ptr), static_cast<const float*>(b.ptr));
+        if (rc != SK_OK)
+            throw std::invalid_argument("invalid Studio air extinction field");
+    }
+
+    void set_bdpt_connection_record_limit(int cap) {
+        if (cap < 0)
+            throw std::invalid_argument("connection record limit must be nonnegative");
+        std::lock_guard<std::mutex> lk(_pipeline_mu);
+        if (_pipeline)
+            throw std::runtime_error("connection record limit must be set before pipeline creation");
+        _bdpt_connection_record_limit = cap;
     }
 
     void stop_pipeline() {
@@ -6825,6 +7124,15 @@ PYBIND11_MODULE(_spectral_kernels, m)
 {
     m.doc() = "Spectral-analyzer C serial kernel extensions";
 
+    m.def("studio_beam_scatter_image", &studio_beam_scatter_py,
+          py::arg("light_geom"), py::arg("light_beta"),
+          py::arg("camera_geom"), py::arg("camera_beta"),
+          py::arg("camera_sensor"), py::arg("sigma_t"),
+          py::arg("bounds"), py::arg("film_weights"),
+          py::arg("albedo"), py::arg("asymmetry_g"),
+          py::arg("kernel_radius_m"), py::arg("resolution"),
+          py::arg("sensor_half_width_m"), py::arg("sensor_half_height_m"));
+
     m.def("estimate_lens_camera_jacobians",
           &estimate_lens_camera_jacobians_py,
           py::arg("payload"),
@@ -7416,15 +7724,27 @@ Returns dict with:
              py::arg("gpu_all_stages")  = false,
              py::arg("shader_dir")      = "",
              py::arg("launch_times")    = py::none(),
-             py::arg("path_lengths")    = py::none(),
+             py::arg("resolved_frequencies_hz") = py::none(),
+             py::arg("resolved_pdfs_hz") = py::none(),
+             py::arg("sensor_origin_yz") = py::none(),
+             py::arg("initial_path_len_m") = py::none(),
 R"doc(Non-blocking submit: push ray intents into the persistent pipeline.
 Returns immediately; the pipeline processes them concurrently.
 launch_times: optional per-ray launch time in seconds (float64, shape (N,)).
 Defaults to 0.0 for every ray. Propagated unchanged through every child
 bounce; local_time at any later crossing = launch_time + path_len/speed_m_s.
-path_lengths: optional per-ray optical path already travelled from the
-emitter (float64, shape (N,), >= 0; default 0). Seeds path_len, which a
-declared ray-bundle tube reads at a coherent reception.
+resolved_frequencies_hz and resolved_pdfs_hz are paired per-ray arrays for
+an already sampled continuous-wavelength root. A paired (0,0) leaves a
+fixed-line root in its original transport lane. For resolved roots the single
+nonzero amplitude band identifies the lane; every child keeps frequency/PDF.
+sensor_origin_yz optionally preserves each sensor ray's original film-plane
+coordinates when its world origin has been moved by a calibrated optical
+boundary. It requires color_flags with the sensor bit set for every row.
+initial_path_len_m carries the optical length already traversed before the
+submitted origin, including a calibrated boundary transfer.
+A ray submitted with a positive initial path (for example one handed over
+mid-path) also seeds a declared ray-bundle tube at a coherent reception by
+the free-space law; one submitted at zero carries ray differentials.
 Call drain_records() to collect output records.)doc")
         .def("submit_emissive_triangles", &PyRayTracer::submit_emissive_triangles,
              py::arg("tri_ids"),
@@ -7477,6 +7797,7 @@ can be bound by tag; the default keeps the Morton tag.)doc")
              py::arg("wave_grid_dx_m") = 2e-6,
              py::arg("caller_queue_bound") = 0,
              py::arg("wave_cohort_lanes") = 32,
+             py::arg("external_stage_steps") = false,
 R"doc(Force creation of the persistent ray pipeline without submitting rays.
 Use this on the display thread when the pipeline needs to share with the
 currently-bound OpenGL display context. Set capture_wave_exit_states before
@@ -7487,7 +7808,8 @@ a stage writing to a full one blocks until the caller drains it, so set it
 only when draining while rays are in flight (0 keeps them unbounded).
 wave_cohort_lanes is each arena's lane budget (RayPipelineConfig): room for
 wave_cohort_lanes / n_bands rays or coherence classes per march, allocated
-whole at arena build.)doc")
+whole at arena build. External stage steps leave CPU scheduling to the host.)doc")
+        .def("step_pipeline_stage",&PyRayTracer::step_pipeline_stage,py::arg("stage"))
         .def("configure_complex_source_modes",
              &PyRayTracer::configure_complex_source_modes,
              py::arg("ray_tags"),
@@ -7761,6 +8083,14 @@ indices travel together. This does not consume the ordinary ray output.)doc")
         .def("studio_transition_layout",
              &PyRayTracer::studio_transition_layout,
 R"doc(Return byte offsets and stride of the native version-1 transition row.)doc")
+        .def("set_observation_sphere", &PyRayTracer::set_observation_sphere,
+             py::arg("center_m"), py::arg("radius_m"),
+             "Install a noninteracting native observation shell before transport.")
+        .def("drain_boundary_samples", &PyRayTracer::drain_boundary_samples,
+             py::arg("max_n") = 256,
+             "Drain complex native ray states exactly at the passive shell.")
+        .def("boundary_sample_layout", &PyRayTracer::boundary_sample_layout,
+             "Return byte offsets and stride of native boundary sample rows.")
         .def("submit_intents_flat",
              &PyRayTracer::submit_intents_flat,
              py::arg("buf"),
@@ -7863,6 +8193,24 @@ aperture_samples: deterministic pupil placements interleaved per film sample.
 seed: 0 = all rays aim at aperture center (backward compat);
       N > 0 = Fibonacci-spiral aperture sample for batch N (golden-angle quasi-random disk).
 shutter_mode: 0=open, 1=closed, 2=iris, 3=sliding_x, 4=sliding_y.)doc")
+        .def("sample_sensor_sweep", &PyRayTracer::sample_sensor_sweep,
+             py::arg("max_bounces") = 8,
+             py::arg("min_amplitude") = 1e-6,
+             py::arg("max_rays") = 0,
+             py::arg("pix_offset") = 0,
+             py::arg("max_children") = 2,
+             py::arg("aperture_samples") = 1,
+             py::arg("seed") = 0,
+             py::arg("shutter_mode") = 0,
+             py::arg("shutter_open") = 1.0,
+             py::arg("shutter_center_u") = 0.5,
+             py::arg("shutter_center_v") = 0.5,
+             py::arg("shutter_softness") = 0.0,
+             py::arg("exposure_weight") = 1.0,
+R"doc(Return the exact native film/pupil sensor roots without submitting them.
+The caller may map selected roots through a measured optical boundary, then
+resubmit all roots with their original film_yz, pixel ids and tags. Sampling
+does not advance sensor epochs or signal a T5 sensor dispatch.)doc")
         .def("signal_flash_dispatched",
              &PyRayTracer::signal_flash_dispatched,
 R"doc(Signal that all emissive-triangle (flash) rays for the current exposure
@@ -7972,6 +8320,15 @@ initialization order coupling with field/display setup.)doc")
              py::arg("v"),
 R"doc(When True, skip the GPU T5 full-connect shader and fall back to CPU run_t5_allpairs().
 Use --no-gpu-t5 to pass this at startup for A/B comparison against the GPU path.)doc")
+        .def("set_studio_air_extinction",
+             &PyRayTracer::set_studio_air_extinction,
+             py::arg("sigma_t_m_inv"), py::arg("bounds_m"),
+R"doc(Install an authored bounded exterior-air extinction field for native T1/T5 transport.)doc")
+        .def("set_bdpt_connection_record_limit",
+             &PyRayTracer::set_bdpt_connection_record_limit,
+             py::arg("limit"),
+R"doc(Set the cold T5 diagnostic connection-record cap. Zero omits records
+without omitting visibility tests or image contributions.)doc")
         .def("set_flash_modifier",
              &PyRayTracer::set_flash_modifier,
              py::arg("type_int"),
@@ -8007,11 +8364,13 @@ n_imag       : imaginary part (extinction coefficient; >0 = absorbing)
 context_kind : SCALE_CONTEXT_KIND_* — 0=RAY (default), 1=WAVE_HELMHOLTZ,
                2=THIN_LENS_TRANSFORM, 3=THICK_LENS_WAVE, 4=SPLINE_SURFACE,
                5=NEURAL_SURFACE, 6=NEURAL_VOLUMETRIC,
-               7=PARAMETRIC_GROUP (T2: places a registered PLENS
+               7=PARAMETRIC_LENS (CPU exact-conic group in a sphere),
+               8=PARAMETRIC_PRISM (CPU exact planar prism in a sphere),
+               9=PARAMETRIC_GROUP (T2: places a registered PLENS
                triangle group in the world; payload float64[14] =
                [14949, group_id, origin(3), lens x(3), y(3), z(3)]).
-               Selects the dispatch path the integrator takes inside the
-               region.  Stub-passthrough for kinds 3..6 right now.
+               Selects the dispatch path the integrator takes inside the region.
+               Stub-passthrough for kinds 3..6 right now.
 payload      : optional bytes/array carrying kind-specific parameters.
                Must be kept alive for the lifetime of the tracer.
                THIN_LENS_TRANSFORM expects float64[1] = [focal_length_m].
@@ -9525,7 +9884,10 @@ Uses staggered trilinear interpolation — phase-exact, no approximation.
     m.attr("SCALE_CONTEXT_KIND_SPLINE_SURFACE")      = (int)SCALE_CONTEXT_KIND_SPLINE_SURFACE;
     m.attr("SCALE_CONTEXT_KIND_NEURAL_SURFACE")      = (int)SCALE_CONTEXT_KIND_NEURAL_SURFACE;
     m.attr("SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC")   = (int)SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC;
+    m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_LENS")     = (int)SCALE_CONTEXT_KIND_PARAMETRIC_LENS;
+    m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_PRISM")    = (int)SCALE_CONTEXT_KIND_PARAMETRIC_PRISM;
     m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_GROUP")    = (int)SCALE_CONTEXT_KIND_PARAMETRIC_GROUP;
+    m.attr("RAY_INTERACTION_NON_DELTA") = RAY_INTERACTION_NON_DELTA;
     /* Triangle-group registry constants (used with register_tri_group). */
     m.attr("TRI_GROUP_ROLE_EMISSIVE")     = (int)TRI_GROUP_ROLE_EMISSIVE;
     m.attr("TRI_GROUP_ROLE_SENSOR")       = (int)TRI_GROUP_ROLE_SENSOR;
@@ -9541,6 +9903,7 @@ Uses staggered trilinear interpolation — phase-exact, no approximation.
     m.attr("TRI_PARAM_SURFACE_SDF_SPHERE")       = (int)TRI_PARAM_SURFACE_SDF_SPHERE;
     m.attr("TRI_PARAM_SURFACE_NEURAL_ASSEMBLY")  = (int)TRI_PARAM_SURFACE_NEURAL_ASSEMBLY;
     m.attr("TRI_PARAM_SURFACE_PARAMETRIC_LENS")  = (int)TRI_PARAM_SURFACE_PARAMETRIC_LENS;
+    m.attr("TRI_PARAM_SURFACE_PARAMETRIC_PRISM") = (int)TRI_PARAM_SURFACE_PARAMETRIC_PRISM;
 
     /* ── Surface spline fitter ──────────────────────────────────────────────── */
     m.def("surface_spline_fit",

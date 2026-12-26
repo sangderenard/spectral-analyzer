@@ -4,7 +4,7 @@ import numpy as np
 
 # Release switch: worker processes import source anew; enable only after review.
 # Enabled 2026-12-02 on the owner's review ("flip the switch only"): full metals in a group sent
-# as Dielectric (Studio's default 'Dielectric where relevant') take the single-scatter GGX
+# as Auto or Dielectric (Studio's default 'Dielectric where relevant') take the single-scatter GGX
 # conductor with spectral F0. Measured on a gold room before enabling: consistently gold at
 # every brightness (0.67:1:0.48 .. 0.79:1:0.49 raw 650:550:450 under a 0.50:1:0.80 lamp),
 # where the legacy law left dim reflections untinted and mid tones at an impossible 0.001 red.
@@ -34,12 +34,12 @@ def project_scene_engines(fixtures):
     return ids,np.asarray(rows,np.float32),({'version':1,'ranges':pairs} if pairs else None),({'version':1,'materials':records} if records else None)
 
 
-def advanced_surface_triangles(fixtures):
-    """Select actual engine ranges, not material-global flags."""
-    mask=np.zeros(len(fixtures['material_ids']),bool)
-    contract=fixtures.get('material_engines')
-    if contract and ADVANCED_CONDUCTOR_RUNTIME_ENABLED:
-        for group in contract['groups']:
-            if group['engine']=='dielectric':
-                for r in group['ranges']:mask[r['start']:r['start']+r['count']]=True
-    return mask
+def advanced_surface_triangles(count):
+    """One surface law for every Studio triangle: subject, stage and room.
+
+    The Legacy engine is retired (owner, 2026-12-08). Engine groups still own
+    closed dielectric volumes (project_scene_engines); the surface law no
+    longer depends on which group a triangle belongs to.
+    """
+    if type(count) is not int or count<0:raise ValueError('surface triangle count must be a nonnegative integer')
+    return np.full(count,ADVANCED_CONDUCTOR_RUNTIME_ENABLED,bool)

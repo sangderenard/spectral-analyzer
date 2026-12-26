@@ -229,6 +229,56 @@ def test_mechanical_holders_deterministically_place_and_order_optical_chain():
     )
 
 
+def test_mechanical_holder_places_exact_lens_on_plus_z_table_axis():
+    registry = default_optical_component_registry()
+    emitter = registry.create("emitter.laser-532nm", 1)
+    lens = registry.create("lens.default-camera", 1)
+    sensor = registry.create("sensor.fullframe", 1)
+    tube = default_circular_mount(
+        "M30-light-cell", outer_diameter_m=.030, clear_diameter_m=.024,
+    )
+    panel = default_square_mount(
+        "40mm-panel", outer_side_m=.040, clear_side_m=.032,
+    )
+    placements = (
+        ("emitter", emitter, panel, HolderKind.EMITTER_PANEL,
+         MountDatum.EMITTER_PLANE, -.100),
+        ("lens", lens, tube, HolderKind.RAIL_CARRIAGE,
+         MountDatum.FRONT_FACE, .050),
+        ("sensor", sensor, panel, HolderKind.SENSOR_BACK,
+         MountDatum.SENSOR_PLANE, .200),
+    )
+    mounted = tuple(MountedOpticalElement(
+        key, component,
+        LightTableHolderSpec(
+            f"{key}.holder", kind, mount, 0.,
+            transverse_m=(0., z), optical_axis=(0., 0., 1.), sequence=i,
+        ),
+        mount, datum,
+    ) for i, (key, component, mount, kind, datum, z) in enumerate(placements))
+    resolved = LightTableAssemblySpec("plus-z-table", 1, mounted).resolve()
+    placed_lens = resolved.chain.elements[1].component
+    assert np.allclose(placed_lens.axes_world[0], (0., 0., 1.))
+    assert np.allclose(
+        np.asarray(placed_lens.origin_m)
+        + placed_lens.lens.side("front").x_pos
+        * np.asarray(placed_lens.axes_world[0]),
+        (0., 0., .050),
+    )
+    chain = compile_optical_chain(resolved.chain)
+    payload = next(iter(chain.graph.t2_payloads.values()))
+    assert np.array_equal(payload, placed_lens.lens.build_native_payload(
+        origin_m=placed_lens.origin_m, axes_world=placed_lens.axes_world,
+    ))
+    lens_ports = chain.components[1].ports
+    assert np.allclose(lens_ports[0].center_m, (0., 0., .050))
+    assert np.allclose(
+        lens_ports[1].axis,
+        placed_lens.lens.side("back").axis_sign * np.array((0., 0., 1.)),
+    )
+    assert chain.connections[0].distance_m == pytest.approx(.150)
+
+
 def test_mechanical_holders_place_a_retroreflecting_mirror_before_the_sensor():
     registry = default_optical_component_registry()
     emitter = registry.create("emitter.laser-532nm", 1)

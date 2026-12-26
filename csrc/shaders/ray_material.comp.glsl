@@ -945,15 +945,10 @@ void main() {
              * transmit child (no achromatic fallback). */
             float ra_re[MAX_BANDS], ra_im[MAX_BANDS];
             float R0 = 0.0;   /* band-0 reflectance → representative vertex pdf */
-            /* ── B.0 INVARIANT: propagate amplitude UN-NORMALISED ───────────
-             * Each child amplitude is scaled by the interface factor ONLY
-             * (reflection: ×sqrt(R_b); transmission below: ×sqrt(1-R_b)) and
-             * NEVER divided by the scatter/sampling PDF.  The MIS sampling
-             * density is recorded separately via emit_bdpt_pdf and the whole
-             * normalisation is deferred to T5's single `contrib = f / denom`.
-             * Dividing the beta by a PDF here would double-count and silently
-             * bias the estimator — the T3 amplitude scale and the T5 `/denom`
-             * are a MATCHED PAIR; change one only if you change the other. */
+            /* The deterministic split carries physical Fresnel amplitude:
+             * reflection ×sqrt(R_b), transmission ×sqrt(1-R_b).  The PDF
+             * record describes strategy selection for T5 MIS; T5 does not
+             * divide this already propagated beta by the full path density. */
             for (int b = 0; b < nb; b++) {
                 float n1b = medium_n_real_b(has_pair ? medium_from : medium, b);
                 float n2b = has_pair ? medium_n_real_b(medium_to, b)

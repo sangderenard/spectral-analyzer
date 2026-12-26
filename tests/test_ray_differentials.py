@@ -43,7 +43,7 @@ def _receive(tracer, origins, directions, tube, path_lengths=None):
     tags = np.arange(1, len(origins) + 1, dtype=np.uint64)
     install_source_mode_block(tracer, tags, block, mode_indices=np.zeros(len(tags), np.uint32))
     tracer.ensure_pipeline(max_children=1, min_amplitude=1e-14, seed=1, wave_grid_dx_m=0.5e-6)
-    kwargs = {} if path_lengths is None else {"path_lengths": np.asarray(path_lengths, np.float64)}
+    kwargs = {} if path_lengths is None else {"initial_path_len_m": np.asarray(path_lengths, np.float64)}
     tracer.submit_rays(np.asarray(origins, np.float64), np.asarray(directions, np.float64),
                        np.ones((len(origins), 1), np.complex128), tags=tags, max_bounces=4,
                        min_amplitude=1e-14, **kwargs)

@@ -1,6 +1,63 @@
 import numpy as np
 import pytest
-from camera_designer.studio_volume_extinction import ExtinctionGrid, SCHEMA, from_payload, transport_shader
+from camera_designer.studio_volume_extinction import ExtinctionGrid, ParticipatingMedium, SCHEMA, from_payload, transport_shader, studio_t5_medium_from_config
+
+
+def test_native_t5_studio_medium_declaration_is_explicit_and_bounded():
+    declaration = {'schema': 'studio.participating-medium.v1',
+                   'sigma_t_m_inv': .5,
+                   'bounds_m': [[0, 0, 0], [1, 1, 1]],
+                   'single_scattering_albedo': .8,
+                   'asymmetry_g': .2, 'kernel_radius_m': .04}
+    medium, radius = studio_t5_medium_from_config({'participating_medium': declaration})
+    assert radius == .04
+    assert medium.extinction.coefficient_at([.5, .5, .5]) == pytest.approx(.5)
+    assert medium.sigma_s_m_inv[0, 0, 0] == pytest.approx(.4)
+    assert studio_t5_medium_from_config({}) == (None, None)
+    with pytest.raises(ValueError):
+        studio_t5_medium_from_config(
+            {'participating_medium': {**declaration, 'asymmetry_g': 1.}})
+
+
+def test_authored_particulate_medium_splits_extinction_and_normalizes_phase():
+    grid = ExtinctionGrid([[[0.2]]], [[0, 0, 0], [1, 1, 1]])
+    medium = ParticipatingMedium(grid, .75, .6)
+    np.testing.assert_allclose(medium.sigma_s_m_inv, .15)
+    np.testing.assert_allclose(medium.sigma_a_m_inv, .05)
+    cosines = np.linspace(-1, 1, 20001)
+    phase = np.asarray([medium.phase(float(c)) for c in cosines])
+    assert 2 * np.pi * np.trapezoid(phase, cosines) == pytest.approx(1., rel=1e-6)
+    assert medium.phase(1.) > medium.phase(-1.)
+    assert ParticipatingMedium(grid, 0, 0).phase(0) == pytest.approx(1/(4*np.pi))
+    assert medium.metadata()['extinction']['sha256'] == grid.metadata()['sha256']
+
+
+def test_native_cpu_grid_path_integrates_cells_and_vacuum_exactly():
+    grid = ExtinctionGrid([[[.2, .8]]], [[0, 0, 0], [2, 2, 2]])
+    assert grid.optical_depth([-1, 1, 1], [3, 1, 1]) == pytest.approx(1.)
+    assert grid.optical_depth([3, 1, 1], [-1, 1, 1]) == pytest.approx(1.)
+    assert grid.optical_depth([0, 0, 1], [2, 2, 1]) == pytest.approx(2**.5)
+    assert grid.optical_depth([-1, 3, 1], [3, 3, 1]) == 0
+    assert grid.transmittance([-1, 1, 1], [3, 1, 1]) == pytest.approx(np.exp(-1))
+    with pytest.raises(ValueError):
+        grid.optical_depth([0, float('nan'), 0], [1, 1, 1])
+
+
+def test_upper_inside_float_stays_in_last_cell():
+    grid = ExtinctionGrid([[[.2, .8]]], [[-1, -1, -1], [1, 1, 1]])
+    inside = np.nextafter(1., -np.inf)
+    assert grid.coefficient_at([inside, 0, 0]) == pytest.approx(.8)
+    assert grid.coefficient_at([1., 0, 0]) == 0.
+    assert grid.optical_depth([0., 0, 0], [inside, 0, 0]) == pytest.approx(.8 * inside)
+    assert grid.optical_depth([inside, -.5, 0], [inside, .5, 0]) == pytest.approx(.8)
+
+
+@pytest.mark.parametrize('albedo,g', [(float('nan'), 0), (2, 0), (-.1, 0),
+                                     (.5, 1), (.5, -1), (.5, float('inf'))])
+def test_particulate_medium_rejects_undefined_scattering_law(albedo, g):
+    grid = ExtinctionGrid([[[.2]]], [[0, 0, 0], [1, 1, 1]])
+    with pytest.raises(ValueError):
+        ParticipatingMedium(grid, albedo, g)
 
 
 def test_explicit_units_layout_copy_and_provenance():

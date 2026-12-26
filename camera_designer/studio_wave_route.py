@@ -18,7 +18,7 @@ of metadata.  Owner, 2026-12-04, the route's design:
   its own (``iris_scene_tracer`` + ``paint_iris_contexts``, the emitter's ray-bundle contract
   as source modes), in the aperture's frame.  Each ray restarts, in double precision from its
   emitter root, on the plane before every region, carrying amplitude sqrt(power) exp(i k L) and
-  its path L from the emitter (``submit_rays(path_lengths=)``), so the declared tube's
+  its path L from the emitter (``submit_rays(initial_path_len_m=)``), so the declared tube's
   free-space law (a0 + L^2 w) / |cos| holds exactly.
 - Return.  The exits come back in pieces as photon populations of their own (mode 2): the wave
   event is a specular event, so their first diffuse hit stores a caustic photon, and they are
@@ -288,7 +288,7 @@ class PaintedAperture:
                            wave_grid_dx_m=float(e['grid_dx_m']), caller_queue_bound=CALLER_QUEUE_BOUND,
                            wave_cohort_lanes=max(1, min(32, lanes)))
         t0 = time.time()
-        tr.submit_rays(start, d_l, amplitude, tags=tags, max_bounces=3, min_amplitude=1e-30, path_lengths=t)
+        tr.submit_rays(start, d_l, amplitude, tags=tags, max_bounces=3, min_amplitude=1e-30, initial_path_len_m=t)
         rows, held = [], 0
         out_power, out_count = 0.0, 0
         while True:

@@ -94,3 +94,24 @@ def recipient_id(namespace, index):
     if namespace not in (1, 2, 3) or int(index) != index or not 0 <= index < RECIPIENT_INDEX_LIMIT:
         raise ValueError('invalid copied response recipient identity')
     return (int(namespace) << 28) | (int(index) + 1)
+
+
+def sampled_instance_hits(records, triangle_instances):
+    """Return the instance IDs reached by the current primary and one-bounce sample.
+
+    Use the triangle-to-instance mapping captured when packing the exact scene
+    submitted to Spectral. Terminal and miss records do not select instances.
+    """
+    kind = np.asarray(records['kind'])
+    bounce = np.asarray(records['bounce'])
+    hit = np.asarray(records['hit_tri'])
+    owners = np.asarray(triangle_instances)
+    if kind.ndim != 1 or bounce.shape != kind.shape or hit.shape != kind.shape:
+        raise ValueError('Spectral hit columns must have matching lengths')
+    if owners.ndim != 1 or owners.dtype.kind not in 'iu':
+        raise ValueError('expected a packed triangle-to-instance mapping')
+    selected = hit[(kind == 0) & (bounce >= 0) & (bounce <= 1)]
+    if selected.dtype.kind not in 'iu' or np.any(selected < 0) or np.any(selected >= len(owners)):
+        raise ValueError('Spectral strike does not address the packed scene')
+    instances = owners[selected]
+    return np.unique(instances[instances >= 0])

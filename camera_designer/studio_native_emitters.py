@@ -109,6 +109,16 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42):
         tracer.stop_pipeline()
 
 
+def native_replay_origins(roots):
+    """Replay at the native emitter launch point while retaining face rows.
+
+    submit_emissive_triangles uses origin + dir * (EPS * 200), with native
+    EPS = 1e-9 m. SourceRec12 keeps the exact face point for timed relocation.
+    """
+    rows = np.asarray(roots)
+    return rows[:, :3].astype(np.float64) + rows[:, 4:7].astype(np.float64) * 2e-7
+
+
 def material_ray_bundle(material_id, wavelengths_um):
     """The ray-bundle contract a MatBuf material declares (named sources: their profile's), or
     None when the material declares none."""
@@ -179,7 +189,7 @@ def emitter_spectrum(material_id):
 CONTINUOUS_ROOT_STEP_NM = 0.05
 
 
-def continuous_root_frequencies(rows, scene, wavelengths_um, *, seed):
+def continuous_root_frequencies(rows, scene, wavelengths_um, *, seed, return_pdf=False):
     """Give each root its own wavelength, drawn from its source's spectrum inside
     the transport bin its band integrates (studio_named_emitters
     .transport_band_edges).  The root's beta is that bin's power, so band
@@ -187,10 +197,13 @@ def continuous_root_frequencies(rows, scene, wavelengths_um, *, seed):
     (dispersion, spectral surfaces) now see the photon's true wavelength.
     Strata of the bin's CDF are shuffled over the roots so the wavelength is
     independent of the (low-discrepancy) position/direction index.  Roots
-    whose source has no sampled spectrum keep their band-centre line."""
+    whose source has no sampled spectrum keep their band-centre line.
+    With return_pdf, also return the per-root density per Hz. Zero marks a
+    fixed line, whose frequency must stay in the native transport lane."""
     from .studio_named_emitters import transport_band_edges
     rows=np.array(rows,np.float32,copy=True)
-    if not len(rows):return rows
+    pdf=np.zeros(len(rows),np.float64)
+    if not len(rows):return (rows,pdf) if return_pdf else rows
     c=299792458.;grid=c/(np.asarray(wavelengths_um,np.float64)*1e-6)
     order,edges=transport_band_edges(wavelengths_um)
     band=np.argmin(np.abs(np.log(rows[:,8,None].astype(np.float64)/grid)),axis=1)
@@ -208,8 +221,14 @@ def continuous_root_frequencies(rows, scene, wavelengths_um, *, seed):
             cdf=np.r_[0.,np.cumsum(.5*(density[1:]+density[:-1])*np.diff(fine))]
             if not cdf[-1]>0:continue
             u=(rng.permutation(len(pick))+rng.random(len(pick)))/len(pick)*cdf[-1]
-            rows[pick,8]=c/(np.interp(u,cdf,fine)*1e-9)
-    return rows
+            sampled_nm=np.interp(u,cdf,fine)
+            frequency=c/(sampled_nm*1e-9)
+            rows[pick,8]=frequency
+            # Change of variables: p(f) = p(lambda_nm) * |d lambda_nm / df|.
+            pdf[pick]=(np.interp(sampled_nm,fine,density)/cdf[-1])*(c*1e9/frequency**2)
+            if not np.isfinite(pdf[pick]).all() or np.any(pdf[pick]<=0):
+                raise ValueError('sampled source spectrum has no finite frequency PDF')
+    return (rows,pdf) if return_pdf else rows
 
 
 def reweight_native_sources(roots, shade, baseline_materials, current_materials):
@@ -370,7 +389,10 @@ def install_timed_light_frame(field, sensor, baseline_scene, current_scene, *,
     base_geom,_,_,base_triangles=baseline_scene[:4]
     adjusted_shade,adjusted_mat,roots=timed_light_buffers(baseline_scene,current_scene,population)
     if len(roots)!=field['n_sources'] or len(roots)!=sensor._nee_source_count:
-        raise ValueError('timed light frame changed the prepared source population')
+        raise ValueError(
+            f'timed light frame changed the prepared source population: '
+            f'{len(roots)} roots, {field["n_sources"]} field sources, '
+            f'{sensor._nee_source_count} sensor sources')
     installed=installed_scene if installed_scene is not None else baseline_scene
     geometry_changed=(not np.array_equal(current_scene[0][:,:15],installed[0][:,:15]) or
                       not np.array_equal(current_scene[3],installed[3]))

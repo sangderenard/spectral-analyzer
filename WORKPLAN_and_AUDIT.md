@@ -1,5 +1,21 @@
 # BDPT Batch-Triage Work Plan + Algorithm Audit (historical)
 
+**2026-12-05 correction:** Section B.0 below is a historical claim, not the
+current T5 estimator. A native Studio depth sweep exposed its missing
+sampled-edge geometry accounting: T3 beta already carries the cosine-diffuse
+BRDF × cosine / PDF factor, while T5 previously divided by the full path
+strategy density again. The current CPU and GPU connection passes multiply
+connection geometry by the balance-heuristic weight `selected_pdf / denom`.
+GGX and refractive-path normalization need their own path-level checks.
+
+**2026-12-05 connection validity:** The conservative B.2b remedy is now in the
+CPU and GPU T5 passes: an intervening transmissive mesh blocks a straight
+connection. Sampled T2/T3 paths still refract normally. The prior Fresnel-only
+straight-segment weighting did not solve Snell's bent route. A targeted pane
+across the contributing receiver-to-emitter connections gives zero T5 image
+energy on both CPU and GPU while the no-pane fixture remains lit. Full bent
+connection support remains open.
+
 > Superseded as run guidance by `THICK_LENS_RENDER_ACCEPTANCE.md`. This file is
 > retained as a June 2026 audit record; its status statements and line numbers
 > describe the implementation at that time and are not current acceptance

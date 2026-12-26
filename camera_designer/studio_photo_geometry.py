@@ -31,7 +31,8 @@ def camera_geometry_key(camera, target_default):
 
 
 def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_lineage_out=None,
-                           response_lineage_out=None, prepare_sources=True):
+                           response_lineage_out=None, prepare_sources=True,
+                           fixture_index_map_out=None, wavelengths_override=None):
     if response_lineage_out is not None and config.get('light_field_information') != 'evaluated-responses-v1':
         raise ValueError('response lineage copies require evaluated-responses-v1 opt-in')
     transport = config.get("transport", "fixed:1")
@@ -40,11 +41,36 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     if optical_outside_policy not in ("error","game-transparent-outside-authored-v1") or (transport!="fixed:8" and optical_outside_policy!="error"):
         raise ValueError('unsupported optical outside-spectrum policy')
     wavelengths = transport_wavelengths(transport)
-    policy =config.get("sphere_coverage", "mesh")
+    if wavelengths_override is not None:
+        selected = np.asarray(wavelengths_override, np.float64)
+        if (transport != 'fixed:3' or selected.shape != (8,) or
+                not np.isfinite(selected).all() or np.any(selected < .38) or
+                np.any(selected > .75) or len(set(selected.tolist())) != 8):
+            raise ValueError('native scan wavelength override needs eight distinct visible lanes')
+        wavelengths = selected.tolist()
+    policy = config.get("sphere_coverage", "mesh")
     budget = config.get("triangle_budget", 250000)
     regions = None
     if policy == "exact":
         regions = validate_sphere_regions(config.get("analytic_spheres"), vertices, material_ids, pbr)
+    calibrated_sphere = None
+    calibrated_material_id = None
+    if config.get("calibrated_sphere_index") is not None:
+        from .studio_clear_sphere_calibration import ClearSphereIndexFit
+        fit = ClearSphereIndexFit.from_record(config["calibrated_sphere_index"])
+        if fit.object_digest != config.get("object_digest") or regions is None or len(regions["spheres"]) != 1:
+            raise ValueError("calibrated sphere needs its saved exact-sphere object")
+        sphere = regions["spheres"][0]
+        if (not np.allclose(sphere["center"], 0., rtol=0., atol=1e-8)
+                or not np.isclose(float(config.get("scale_m", .025)) * sphere["radius"],
+                                  fit.sphere_radius_m, rtol=0., atol=1e-8)):
+            raise ValueError("calibrated sphere differs from the measured object geometry")
+        calibrated_sphere = fit
+        calibrated_material_id = int(material_ids[sphere["start"]])
+        outside = np.ones(len(material_ids), dtype=bool)
+        outside[sphere["start"]:sphere["start"] + sphere["count"]] = False
+        if np.any(np.asarray(material_ids)[outside] == calibrated_material_id):
+            raise ValueError("calibrated sphere material is shared with other object geometry")
     camera = config.get("camera", {})
     camera_visible = config.get("camera_visible", True)
     if type(camera_visible) is not bool:
@@ -99,10 +125,13 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     if response_lineage_out is not None:
         from .studio_response_lineage import NativeResponseLineage
         response_lineage = NativeResponseLineage(object_offset)
+    from .studio_scene_engines import advanced_surface_triangles
     scene, original_indices = append_saved_studio_mesh_to_gpu_scene(
         scene, vertices, material_ids, pbr,
+        advanced_surface_mask=advanced_surface_triangles(len(np.asarray(material_ids).reshape(-1))),
         scale_m=float(config.get("scale_m", .025)),
         center_m=config.get("object_center_m", [0, 0, .18]),
+        rotation=config.get("object_rotation"),
         wavelengths_um=wavelengths,
         spectral_emission_rgb=(transport == "fixed:3"),
         boundary_media=config.get("boundary_media"),
@@ -111,6 +140,8 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         region_media=config.get("region_media"),
         material_authoring=config.get("material_authoring"),
         canonical_volume_optics=config.get("canonical_volume_optics"),
+        calibrated_sphere_index=calibrated_sphere,
+        calibrated_material_id=calibrated_material_id,
         return_index_map=True,
         material_lineage_out=material_lineage_out,
         response_lineage_out=response_lineage,
@@ -124,23 +155,30 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     # metre coordinates client-side, so scale/center here are the identity.
     if fixtures is not None:
         fx_verts = np.asarray(fixtures["vertices"], np.float32).reshape(-1, 3, 3)
+        fixture_triangle_offset = len(scene[0])
         from .studio_scene_engines import project_scene_engines, advanced_surface_triangles, ADVANCED_CONDUCTOR_RUNTIME_ENABLED
         fx_ids, fx_pbr, fx_boundary, fx_optics = project_scene_engines(fixtures)
-        scene = append_saved_studio_mesh_to_gpu_scene(
+        fixture_append = append_saved_studio_mesh_to_gpu_scene(
             scene, fx_verts, fx_ids, fx_pbr,
             scale_m=1.0, center_m=[0.0, 0.0, 0.0],
             material_authoring=fixtures.get("material_authoring"),
             emitter_profiles=fixtures.get("emitter_profiles"),
             boundary_media=fx_boundary, optical_media=fx_optics,
             optical_outside_policy=optical_outside_policy,
-            advanced_surface_mask=advanced_surface_triangles(fixtures),
+            advanced_surface_mask=advanced_surface_triangles(len(np.asarray(fixtures['material_ids']).reshape(-1))),
             wavelengths_um=wavelengths,
             spectral_emission_rgb=(transport == "fixed:3"),
             material_lineage_out=material_lineage_out,
             lineage_source=(fixtures["material_ids"], np.asarray(fixtures["pbr"],np.float32).reshape(-1,16)),
             response_lineage_out=response_lineage,
             response_source=(2, 'fixtures'),
+            return_index_map=fixture_index_map_out is not None,
         )
+        if fixture_index_map_out is not None:
+            scene, retained_fixture_indices = fixture_append
+            fixture_index_map_out.extend(retained_fixture_indices.tolist())
+        else:
+            scene = fixture_append
     # A vector back that names its owner (a subject triangle range) reads the
     # packed material those triangles carry, from the same original-index map
     # the exact spheres use; it must be one material.
@@ -160,9 +198,13 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     index_map = None
     if regions is not None:
         index_map = {}
+        pre_sphere_count = len(scene[0])
         scene, spheres = pack_sphere_regions(scene, original_indices, object_offset, regions,
             scale_m=float(config.get("scale_m", .025)), center_m=config.get("object_center_m", [0,0,.18]),
-            response_lineage_out=response_lineage, index_map_out=index_map)
+            rotation=config.get("object_rotation"),response_lineage_out=response_lineage,
+            index_map_out=index_map)
+        if fixtures is not None:
+            fixture_triangle_offset -= pre_sphere_count - len(scene[0])
     # Mesh sensors (studio_mesh_sensors): each sensor's subject ordinals, as
     # packed rows of the final scene, in declaration order.
     mesh_sensor_rows = None
@@ -185,6 +227,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     if mesh_sensor_rows is not None:
         stats['mesh_sensor_rows'] = mesh_sensor_rows
     if fixtures is not None:
+        stats['fixture_triangle_offset'] = fixture_triangle_offset
         from .studio_native_emitters import VERSION
         stats['emissive_sampling'] = {'version': VERSION, 'root_samples': len(scene[7]),
             'geometry': 'authored emissive triangles', 'independent_lights': False,
@@ -193,8 +236,9 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     if fixtures is not None:
         engines=fixtures.get("material_engines")
         stats["scene_material_engines"] = {
-            "stage": next((g["engine"] for g in engines["groups"] if g["name"]=="stage"), "legacy") if engines else "legacy",
-            "room": next((g["engine"] for g in engines["groups"] if g["name"]=="room"), "legacy") if engines else "legacy",
+            "stage": next((g["engine"] for g in engines["groups"] if g["name"]=="stage"), "auto") if engines else "auto",
+            "room": next((g["engine"] for g in engines["groups"] if g["name"]=="room"), "auto") if engines else "auto",
+            "surface_law": "one law for subject, stage and room; Legacy engine retired",
             "closed_optical_volumes": len(engines["volumes"]) if engines else 0,
             "optical_law": "shared real-index Fresnel/Snell and spectral Beer absorption; no volume scattering",
             "advanced_conductor_enabled": ADVANCED_CONDUCTOR_RUNTIME_ENABLED,

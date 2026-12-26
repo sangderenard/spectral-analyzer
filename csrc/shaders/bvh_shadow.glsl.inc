@@ -27,10 +27,8 @@
  *     [14]    medium_pos_mat_idx
  *     [15]    medium_neg_mat_idx
  *
- * Transmissive triangles (MAT_FLAG_TRANSMISSIVE = 64u) are transparent to
- * shadow rays — the function skips them so that glass lens elements do not
- * incorrectly occlude BDPT connections between a camera vertex on one side
- * of a lens and a light vertex on the other.
+ * Intervening transmissive triangles block straight T5 connections: this
+ * helper does not solve a refracted path between the two endpoints.
  *
  * Usage:
  *   bool occluded = shadow_occluded(cam_pos, light_pos);
@@ -103,10 +101,9 @@ float _shd_mt(vec3 v0, vec3 e1, vec3 e2, vec3 org, vec3 dir) {
 }
 
 /* ── shadow_occluded(p0, p1) ────────────────────────────────────────────── *
- * Returns true if any opaque geometry lies strictly between p0 and p1.      *
- * Transmissive triangles (glass lens elements) are skipped so that BDPT     *
- * connections are not falsely blocked by refractive surfaces.               *
- * Aperture-stop triangles are treated as opaque — they are physical blockers.*/
+ * Returns true if any scene geometry lies strictly between p0 and p1.       *
+ * Glass and aperture-stop triangles block straight T5 connections; a path  *
+ * through glass requires a refracted route that this kernel does not solve. */
 
 int shadow_first_blocker_except(
     vec3 p0, vec3 p1, int skip_tri0, int skip_tri1,
@@ -141,13 +138,9 @@ int shadow_first_blocker_except(
                 int ti  = shadow_tri_ids[k];
                 if (ti == skip_tri0 || ti == skip_tri1) continue;
                 int tb  = ti * TRI_FULL_STRIDE;
-                uint tf = floatBitsToUint(shadow_trifull[tb + 12]);
-                /* Skip transmissive surfaces — glass does not block visibility for
-                 * BDPT connections.  The refractive bend (Snell) and attenuation
-                 * (Fresnel) of a segment crossing glass is accounted for separately
-                 * by the optical-connection path in t5_full_connect, which solves
-                 * for the true refracted route rather than the straight segment. */
-                if ((tf & SHADOW_MAT_FLAG_TRANSMISSIVE) != 0u) continue;
+                /* A straight T5 segment across glass does not follow the
+                 * Snell-bent path.  Treat intervening transmissive triangles
+                 * as blockers until a refracted connection solver exists. */
                 vec3 v0 = vec3(shadow_trifull[tb],   shadow_trifull[tb+1], shadow_trifull[tb+2]);
                 vec3 e1 = vec3(shadow_trifull[tb+3], shadow_trifull[tb+4], shadow_trifull[tb+5]);
                 vec3 e2 = vec3(shadow_trifull[tb+6], shadow_trifull[tb+7], shadow_trifull[tb+8]);

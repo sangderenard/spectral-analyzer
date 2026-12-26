@@ -4346,7 +4346,7 @@ void main() {
             if (_route >= 0) {
                 if (uWaveRouteMode == 1) {
                     vec4 _route_packet = packet;
-                    _route_packet.z *= studio_medium_transmittance(currentMedium, packet.x, _route_t);
+                    _route_packet.z = packet.z * studio_medium_transmittance(currentMedium, packet.x, _route_t);
                     studio_wave_route_record(ro + rd * _route_t, rd, _route_packet, _ray_idx, _route, bounce,
                         (studio_path_specular ? 1u : 0u) | (studio_path_diffuse ? 2u : 0u));
                 }

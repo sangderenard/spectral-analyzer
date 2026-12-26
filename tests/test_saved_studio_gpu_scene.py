@@ -39,3 +39,9 @@ def test_saved_mesh_keeps_distinct_optical_and_opaque_materials():
     assert not (geom[1, 15:16].view(np.uint32)[0] & MAT_FLAG_TRANSMISSIVE)
     assert shade[0, 14:15].view(np.uint32)[0] != shade[1, 14:15].view(np.uint32)[0]
     assert len(mat_buf) >= 2 * 32  # fixed-stride spectral rows remain present
+    rotated = append_saved_studio_mesh_to_gpu_scene(
+        scene, vertices, np.array([0, 1, 0]), pbr,
+        scale_m=.025, center_m=(0, 0, .18), wavelengths_um=[.5875618],
+        rotation=[[0,-1,0],[1,0,0],[0,0,1]])
+    np.testing.assert_allclose(rotated[3][0, 0], [.025, -.025, .18], atol=1e-7)
+    np.testing.assert_array_equal(rotated[1][:, 3], shade[:, 3])

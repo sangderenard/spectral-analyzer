@@ -2,8 +2,26 @@
 import numpy as np
 import pytest
 
-from camera_designer.studio_response_lineage import NativeResponseLineage, copied_recipient, recipient_id
+from camera_designer.studio_response_lineage import (
+    NativeResponseLineage, copied_recipient, recipient_id, sampled_instance_hits,
+)
 from camera_designer.studio_sphere_regions import pack_sphere_regions
+
+
+def test_sampled_instance_hits_keep_only_primary_and_first_bounce_strikes():
+    records = {
+        'kind': np.array([0, 0, 0, 0, 1, 2, 3, 0], np.uint8),
+        'bounce': np.array([0, 1, 0, 2, 1, 0, 1, 1], np.int32),
+        'hit_tri': np.array([2, 0, 1, 3, 4, -1, 4, 5], np.int32),
+    }
+    owners = np.array([42, 17, 17, 90, 75, -1], np.int32)
+    np.testing.assert_array_equal(sampled_instance_hits(records, owners), [17, 42])
+    records['kind'][:] = 2
+    assert sampled_instance_hits(records, owners).size == 0
+    records['kind'][0] = 0
+    records['hit_tri'][0] = len(owners)
+    with pytest.raises(ValueError, match='packed scene'):
+        sampled_instance_hits(records, owners)
 
 
 def test_retained_native_rows_keep_distinct_subject_and_fixture_ordinals():

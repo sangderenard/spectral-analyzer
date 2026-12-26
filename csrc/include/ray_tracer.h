@@ -176,13 +176,15 @@ SK_API int ray_tracer_trace_callback(
 #define SCALE_CONTEXT_KIND_SPLINE_SURFACE      4
 #define SCALE_CONTEXT_KIND_NEURAL_SURFACE      5
 #define SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC   6
+#define SCALE_CONTEXT_KIND_PARAMETRIC_LENS     7  /* exact T2 conic in a context sphere */
+#define SCALE_CONTEXT_KIND_PARAMETRIC_PRISM    8  /* exact planar T2 prism in a context sphere */
 /* T2 parametric context: a geometric sphere that owns one registered
  * parametric-lens triangle group (TRI_PARAM_SURFACE_PARAMETRIC_LENS) and
  * places its PLENS payload in the world.  The PLENS payload stays in its own
  * lens frame (axis +X through y = z = 0); this context supplies the rigid
  * world-from-lens frame.  Mesh hits on the group's triangles are still how T2
  * finds the surface; T2 then traces the exact conics in the lens frame and
- * flags the transfer (interaction bit 7) with OPL carried in path_len.
+ * flags the transfer (interaction bit 9) with OPL carried in path_len.
  *
  * scale_type must be RT_SCALE_GEOMETRIC.  Payload: 14 doubles
  *   [0]      14949 (the PLENS engine this context runs)
@@ -192,8 +194,9 @@ SK_API int ray_tracer_trace_callback(
  *   [8..10]  lens +Y in world
  *   [11..13] lens +Z in world (right-handed orthonormal with the two above)
  * Registration refuses a group that is missing, not a PLENS group, already
- * owned, or with a vertex outside the sphere. */
-#define SCALE_CONTEXT_KIND_PARAMETRIC_GROUP    7
+ * owned, already framed by its own payload trailer (PARAMETRIC_LENS above),
+ * or with a vertex outside the sphere. */
+#define SCALE_CONTEXT_KIND_PARAMETRIC_GROUP    9
 
 /**
  * Scale context descriptor.
@@ -1119,6 +1122,12 @@ SK_API int ray_tracer_set_studio_spheres(
     int n_spheres,
     const RtStudioSphereRecord* spheres
 );
+
+/* Optional bounded exterior-air extinction, z/y/x float32 cell order. The
+ * caller installs this before starting T1/T5 work. Zero outside the bounds. */
+SK_API int ray_tracer_set_studio_air_extinction(
+    RayTracerState* st, int nx, int ny, int nz,
+    const float* sigma_t_m_inv, const float* bounds_m);
 
 /* Resolve the authored medium at an arbitrary ray-side point. This is the
  * cold/public T3 -> T4 handoff: the caller supplies transport frequencies and

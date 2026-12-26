@@ -65,7 +65,9 @@ float meval_band_field(int mat, int b, int field, float fallback) {
 }
 
 float meval_reflectance(int mat, int b) {
-    return max(0.0f, meval_band_field(mat, b, 2, 0.0f));
+    /* MatBuf slot 2 stores power reflectance; T3 beta and the CPU T5
+     * endpoint response use its amplitude magnitude. */
+    return sqrt(max(0.0f, meval_band_field(mat, b, 2, 0.0f)));
 }
 
 float meval_transmittance(int mat, int b) {
@@ -258,9 +260,8 @@ float meval_scatter_pdf_sa(vec3 n, vec3 in_dir, vec3 out_dir,
 
 float meval_endpoint_response(int mat, int band, uint pdf_flags,
                               vec3 n, vec3 in_dir, vec3 out_dir) {
-    /* Sensor launch support is already carried by the camera PDF chain; the
-     * endpoint itself is a measurement response, never the sensor mesh BRDF. */
-    if ((pdf_flags & BDPT_PDF_FLAG_SENSOR) != 0u) return 1.0f;
+    /* BDPT vertices are surface hits, including the first camera hit.
+     * Sensor launch sensitivity is carried separately by beta and the PDF. */
     if (mat < 0) return 1.0f;
 
     float cos_out = max(0.0f, dot(n, normalize(out_dir)));

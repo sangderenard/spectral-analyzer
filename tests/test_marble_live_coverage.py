@@ -48,6 +48,20 @@ def test_live_coverage_preserves_display_rgb_and_sampled_black(tmp_path, monkeyp
     assert status["display_white"] == white
 
 
+def test_native_t5_scatter_adds_to_linear_live_film_before_display(tmp_path, monkeypatch):
+    raw = np.zeros((2, 2, 3), np.float32)
+    acc = readback(monkeypatch, raw, np.zeros_like(raw))
+    scatter = np.zeros_like(raw)
+    scatter[0, 1, 0] = .25
+    status = _snapshot(acc, tmp_path, 'a' * 64, 1, 1, 0, 8192, 4,
+                       transport='fixed:3', native_scatter_image=scatter)
+    pixels = np.asarray(Image.open(tmp_path / status['image']))
+    expected, _ = render_linear_srgb(sensor_to_linear_srgb(scatter)[0], {'gamma': 1})
+    np.testing.assert_array_equal(pixels[:, :, :3], expected)
+    np.testing.assert_array_equal(pixels[:, :, 3], [[0, 255], [0, 0]])
+    assert status['sampled_pixels'] == 1
+
+
 def test_full_coverage_then_reset_removes_old_view_alpha(tmp_path, monkeypatch):
     raw = np.ones((2, 2, 3), np.float32)
     alpha = np.ones_like(raw)

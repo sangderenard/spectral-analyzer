@@ -79,10 +79,12 @@ __all__ = [
     "PLENS_MAGIC",
     "PLENS_HEADER",
     "PLENS_SURF_STRIDE",
+    "PLENS_FRAME_MAGIC",
 ]
 
 # Magic number distinguishes parametric payload from MLP payload (14948)
 PLENS_MAGIC       = 14949.0
+PLENS_FRAME_MAGIC = 14953.0  # native T2 frame trailer, 13 float32 values
 PLENS_HEADER      = 8      # floats before first surface record
 PLENS_SURF_STRIDE = 8      # floats per surface record
 _EPS              = 1e-12
@@ -1997,6 +1999,30 @@ class CompoundLens:
                 ] = after
 
         return buf
+
+    def build_native_payload(
+        self,
+        *,
+        origin_m: Sequence[float],
+        axes_world: Sequence[Sequence[float]],
+    ) -> np.ndarray:
+        """Append a rigid world frame to the exact T2 conic payload.
+
+        The three rows of ``axes_world`` are local +X (optical), +Y, +Z
+        expressed in world coordinates. CPU T2 reads the trailer after the
+        ordinary surface and spectral tables; the conic prescription remains
+        in its canonical local +X frame.
+        """
+        origin = np.asarray(origin_m, np.float64)
+        axes = np.asarray(axes_world, np.float64)
+        if origin.shape != (3,) or axes.shape != (3, 3):
+            raise ValueError("native lens frame needs a 3-vector origin and three 3-vector axes")
+        if not np.all(np.isfinite(origin)) or not np.all(np.isfinite(axes)):
+            raise ValueError("native lens frame must be finite")
+        if not np.allclose(axes @ axes.T, np.eye(3), atol=2e-6, rtol=0) or np.linalg.det(axes) < 1 - 2e-6:
+            raise ValueError("native lens frame must be a proper orthonormal frame")
+        trailer = np.r_[PLENS_FRAME_MAGIC, origin, axes.reshape(-1)].astype(np.float32)
+        return np.r_[self.build_gpu_payload(), trailer].astype(np.float32)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 

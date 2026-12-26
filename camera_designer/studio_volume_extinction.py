@@ -9,10 +9,12 @@ import hashlib
 import json
 import copy
 import numpy as np
+import math
 
 BINDING = 20
 MAX_AXIS = 64
 SCHEMA = "studio.volume-extinction.v1"
+SCATTER_SCHEMA = "studio.participating-medium.v1"
 
 
 @dataclass(frozen=True)
@@ -86,6 +88,53 @@ class ExtinctionGrid:
             metadata['material_provenance'] = copy.deepcopy(self.material_provenance)
         return metadata
 
+    def optical_depth(self, start_m, end_m):
+        """Exact CPU integral of this piecewise-constant grid on a segment.
+
+        Used by the native T5 atmosphere lane; the GPU field uses its own
+        equivalent cell traversal in ``studio_volume_path``.
+        """
+        a, b = np.asarray(start_m, np.float64), np.asarray(end_m, np.float64)
+        if a.shape != (3,) or b.shape != (3,) or not np.isfinite(a).all() or not np.isfinite(b).all():
+            raise ValueError('volume path needs two finite world xyz points')
+        delta = b - a
+        length = float(np.linalg.norm(delta))
+        if length == 0:
+            return 0.
+        lo, hi = np.asarray(self.bounds_m, np.float64)
+        dimensions = np.asarray(self.sigma_t_m_inv.shape[::-1], np.int64)
+        fractions = [0., 1.]
+        for axis in range(3):
+            if delta[axis] == 0:
+                continue
+            planes = np.linspace(lo[axis], hi[axis], int(dimensions[axis]) + 1)
+            fractions.extend(float(t) for t in (planes - a[axis]) / delta[axis] if 0. < t < 1.)
+        cuts = np.unique(np.asarray(fractions, np.float64))
+        mids = a + ((cuts[:-1] + cuts[1:]) * .5)[:, None] * delta
+        inside = np.all((mids >= lo) & (mids < hi), axis=1)
+        if not np.any(inside):
+            return 0.
+        cell = np.floor((mids[inside] - lo) / (hi - lo) * dimensions).astype(np.int64)
+        cell = np.minimum(cell, dimensions - 1)
+        indices = cell[:, [2, 1, 0]]
+        sigma = self.sigma_t_m_inv[indices[:, 0], indices[:, 1], indices[:, 2]].astype(np.float64)
+        return float(np.dot(sigma, np.diff(cuts)[inside]) * length)
+
+    def transmittance(self, start_m, end_m):
+        return math.exp(-self.optical_depth(start_m, end_m))
+
+    def coefficient_at(self, position_m):
+        point = np.asarray(position_m, np.float64)
+        if point.shape != (3,) or not np.isfinite(point).all():
+            raise ValueError('volume coefficient lookup needs a finite world xyz point')
+        low, high = np.asarray(self.bounds_m, np.float64)
+        if np.any(point < low) or np.any(point >= high):
+            return 0.
+        dimensions = np.asarray(self.sigma_t_m_inv.shape[::-1], dtype=int)
+        cell = np.floor((point - low) / (high - low) * dimensions).astype(int)
+        cell = np.minimum(cell, dimensions - 1)
+        return float(self.sigma_t_m_inv[cell[2], cell[1], cell[0]])
+
     @classmethod
     def from_material_density_sampler(cls, database, material_name, sample_at, bounds_m,
                                       dimensions_xyz, *, wavelengths_m, allow_approximation=False):
@@ -108,6 +157,48 @@ class ExtinctionGrid:
         return cls(grid.sigma_t_m_inv, grid.bounds_m, provenance)
 
 
+@dataclass(frozen=True)
+class ParticipatingMedium:
+    """Authored split and phase for an ExtinctionGrid, in world metres.
+
+    The grid remains the extinction authority. Neither humidity nor display
+    brightness supplies an optical coefficient.
+    """
+    extinction: ExtinctionGrid
+    single_scattering_albedo: float
+    asymmetry_g: float
+
+    def __post_init__(self):
+        if not isinstance(self.extinction, ExtinctionGrid):
+            raise TypeError("participating medium needs an ExtinctionGrid")
+        a, g = self.single_scattering_albedo, self.asymmetry_g
+        if (type(a) not in (int, float) or not math.isfinite(a) or not 0 <= a <= 1
+                or type(g) not in (int, float) or not math.isfinite(g) or not -1 < g < 1):
+            raise ValueError("medium albedo must be in [0,1] and phase g in (-1,1)")
+        object.__setattr__(self, 'single_scattering_albedo', float(a))
+        object.__setattr__(self, 'asymmetry_g', float(g))
+
+    @property
+    def sigma_s_m_inv(self):
+        return self.extinction.sigma_t_m_inv * self.single_scattering_albedo
+
+    @property
+    def sigma_a_m_inv(self):
+        return self.extinction.sigma_t_m_inv * (1. - self.single_scattering_albedo)
+
+    def phase(self, cos_theta):
+        if type(cos_theta) not in (int, float) or not math.isfinite(cos_theta) or not -1 <= cos_theta <= 1:
+            raise ValueError('scattering angle cosine must be finite in [-1,1]')
+        from .optical_material import OpticalMaterial
+        return OpticalMaterial(hg_g=self.asymmetry_g).hg_phase(float(cos_theta))
+
+    def metadata(self):
+        return dict(schema=SCATTER_SCHEMA, extinction=self.extinction.metadata(),
+                    single_scattering_albedo=self.single_scattering_albedo,
+                    asymmetry_g=self.asymmetry_g,
+                    semantics='authored extinction split and Henyey-Greenstein phase; transport contribution depends on the selected integrator')
+
+
 def from_payload(config, payload):
     """Local worker contract: declaration and both NPZ arrays must agree."""
     declaration = config.get("volume_extinction")
@@ -122,6 +213,30 @@ def from_payload(config, payload):
     if present != keys:
         raise ValueError("declared volume extinction requires coefficient and bounds arrays")
     return ExtinctionGrid(payload["volume_extinction_sigma_t_m_inv"], payload["volume_extinction_bounds_m"])
+
+
+def studio_t5_medium_from_config(config):
+    """One authored, uniform Studio-air volume for an optical shutter slice."""
+    declaration = config.get("participating_medium")
+    if declaration is None:
+        return None, None
+    if (not isinstance(declaration, dict)
+            or set(declaration) != {"schema", "sigma_t_m_inv", "bounds_m",
+                                    "single_scattering_albedo", "asymmetry_g",
+                                    "kernel_radius_m"}
+            or declaration["schema"] != SCATTER_SCHEMA):
+        raise ValueError("invalid Studio T5 participating-medium declaration")
+    sigma = declaration["sigma_t_m_inv"]
+    radius = declaration["kernel_radius_m"]
+    if (type(sigma) not in (int, float) or not math.isfinite(sigma)
+            or not 0 <= sigma <= 20
+            or type(radius) not in (int, float) or not math.isfinite(radius)
+            or not 1e-4 <= radius <= 1):
+        raise ValueError("invalid Studio T5 atmosphere coefficient or kernel radius")
+    grid = ExtinctionGrid(np.array([[[sigma]]], np.float32), declaration["bounds_m"])
+    medium = ParticipatingMedium(grid, declaration["single_scattering_albedo"],
+                                 declaration["asymmetry_g"])
+    return medium, float(radius)
 
 
 GLSL = r'''

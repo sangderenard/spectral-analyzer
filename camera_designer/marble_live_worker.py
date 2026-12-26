@@ -27,7 +27,8 @@ def _scheduler_control(control, generation, state):
 
 def run_live_sensor(accumulator, renderer, field, output, digest, config,
                     preparation, snapshot, atomic_json, *, max_epochs=None,
-                    update_camera_geometry=None, dynamic_scene_reader=None, refresh_sources=None):
+                    update_camera_geometry=None, dynamic_scene_reader=None, refresh_sources=None,
+                    rebake_photons=None, native_scattering=None):
     live = config["live"]
     from camera_designer.studio_forward_field import ForwardFieldPublisher, validate_receive_light_field
     field_publisher = ForwardFieldPublisher(output, digest) if validate_receive_light_field(config) else None
@@ -43,10 +44,14 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
     accumulator.set_history(live["history_samples"], checkpoint=live.get("checkpoint", False))
     accumulator._aspect = live["aspect"]
     camera = config.get("camera")
+    if native_scattering is not None:
+        native_scattering.request(camera)
     started = time.monotonic()
     last_control = last_snapshot = started - 1
     epoch = 0
     rays = sensor_sites = 0
+    sweep_rays = 0
+    photon_pass = None
     revision = 0
     pending_control = None
     scheduler_generation=-1
@@ -140,6 +145,8 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
                     # the same revision before any ray uses the new view.
                     if update_camera_geometry is not None:
                         update_camera_geometry(camera, accumulator)
+                    if native_scattering is not None:
+                        native_scattering.request(camera)
                     accumulator.set_camera(camera["eye_m"], camera["target_m"],
                                            fov_deg=camera["fov_degrees"])
                     accumulator.set_lens(aperture_radius=camera["aperture_radius_m"],
@@ -197,23 +204,29 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
                             field_publisher.invalidate()
                             status.pop('light_field', None)
                         atomic_json(output / "scene-ack.json", acknowledgment)
-                seed = field["_pump_seed"]
-                if refresh_sources is not None:
-                    refresh_sources(population_index,ray_batch_size)
-                    renderer._clear_prebuilt(field,preserve_directional_history=True)
-                else:renderer._clear_prebuilt(field)
-                field["_pump_seed"] = seed
-                if field.get('forward_response_owner') is not None:
-                    field['response_live_revision']=int(revision)
-                    from camera_designer.studio_response_factory import rebind_response_owner
-                    rebind_response_owner(accumulator,field,camera)
-                renderer._gpu_pump_prebuilt(field, n_rays=ray_batch_size)
-                if refresh_sources is not None:
-                    from camera_designer.studio_directional_field import commit_source_population
-                    commit_source_population(field['directional_record'],field['source_buf'],source_settings,population_index)
-                    population_index+=1
+                if rebake_photons is not None:
+                    photon_pass=rebake_photons(accumulator,ray_budget=max(1024,ray_batch_size),
+                                                population_index=field_sweep)
+                    sweep_rays=photon_pass['rays']
+                else:
+                    seed = field["_pump_seed"]
+                    if refresh_sources is not None:
+                        refresh_sources(population_index,ray_batch_size)
+                        renderer._clear_prebuilt(field,preserve_directional_history=True)
+                    else:renderer._clear_prebuilt(field)
+                    field["_pump_seed"] = seed
+                    if field.get('forward_response_owner') is not None:
+                        field['response_live_revision']=int(revision)
+                        from camera_designer.studio_response_factory import rebind_response_owner
+                        rebind_response_owner(accumulator,field,camera)
+                    renderer._gpu_pump_prebuilt(field, n_rays=ray_batch_size)
+                    if refresh_sources is not None:
+                        from camera_designer.studio_directional_field import commit_source_population
+                        commit_source_population(field['directional_record'],field['source_buf'],source_settings,population_index)
+                        population_index+=1
+                    sweep_rays=ray_batch_size
                 field_sweep += 1
-                rays += ray_batch_size
+                rays += sweep_rays
             completed_sites=min(accumulator._rows_per_frame,
                                 accumulator._h-accumulator._row_off)*accumulator._w
             if cooperative_pump is not None:
@@ -234,11 +247,14 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
         # sampled black. Publish partial sweeps so new coverage can grow over
         # the UI; clear() prevents pixels from the old camera surviving reset.
         if now - last_snapshot >= .25:
+            scatter_image, scatter_status = (native_scattering.poll() if native_scattering is not None
+                                             else (None, None))
             status = snapshot(accumulator, output, digest, epoch % 900000, now-started,
                               preparation, rays, sensor_sites,
                               transport="fixed:3", gamma=config.get("gamma",1),
                               film_response=config.get("film_response"),
-                              display_params=live.get("display"), publish_status=False)
+                              display_params=live.get("display"), publish_status=False,
+                              native_scatter_image=scatter_image)
             status.update(state="live", epoch=epoch, live_revision=revision,
                           device_limits=getattr(accumulator,"_device_limits",None),
                           scheduler_generation=scheduler_generation,scheduler_state=scheduler_state,
@@ -254,9 +270,13 @@ def run_live_sensor(accumulator, renderer, field, output, digest, config,
                           total_samples=accumulator._pass if live.get("checkpoint") else min(accumulator._pass, live["history_samples"]),
                           history_block_limit=getattr(accumulator, "_history_block_limit", None),
                           ray_batch_size=ray_batch_size,
-                          forward_history=(f"fresh {ray_batch_size}-ray scalar per sensor sweep; directional mean over complete refreshed source populations" if refresh_sources is not None else f"fresh {ray_batch_size}-ray field per sensor sweep"),
+                          forward_history=(f"fresh {sweep_rays}-root caustic photon map per sensor sweep" if rebake_photons is not None else
+                                           f"fresh {ray_batch_size}-ray scalar per sensor sweep; directional mean over complete refreshed source populations" if refresh_sources is not None else
+                                           f"fresh {ray_batch_size}-ray field per sensor sweep"),
                           width=accumulator._w,height=accumulator._h)
             if config.get('surface_transport') is not None:status['surface_transport']=config['surface_transport']
+            if photon_pass is not None:status['caustic_photons']=dict(photon_pass)
+            if scatter_status is not None:status['native_scattering']=scatter_status
             if field.get("response_components") is not None:status["response_components"]=field["response_components"]
             if cooperative_pump is not None:status.update(client_work_profile=dict(cooperative_pump.profile),client_work_state='committed')
             if dynamic_scene_reader is not None and dynamic_scene_reader.ack is not None:

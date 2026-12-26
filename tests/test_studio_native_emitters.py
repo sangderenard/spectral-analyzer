@@ -134,11 +134,8 @@ def test_t5_replay_uses_linear_root_beta_and_native_launch_point(monkeypatch):
     np.testing.assert_allclose(captured['amplitudes'][0], [root[0, 10], 0., 0.], atol=0.)
 
 
-def test_host_ticks_each_native_shutter_slice_to_its_own_film():
-    from contextlib import ExitStack, closing
-
-    from camera_designer.studio_t5_scene import begin_native_t5_sensor, render_native_t5_sensor
-
+@pytest.fixture
+def shutter_scene():
     wavelengths = [.45, .55, .65]
     bounds = (np.array([-.1, -1., -1.]), np.array([3., 3., 3.]))
     scene = (*fixture((0., 5., 0.)), (), {}, bounds, ())
@@ -147,6 +144,15 @@ def test_host_ticks_each_native_shutter_slice_to_its_own_film():
                     fov_degrees=50., aperture_radius_m=.001) for y in (1., 1.4)]
     settings = dict(sensor_resolution=8, film_response=None, max_bounces=1,
                     exposure_weight=.1, seed=42)
+    return scene, wavelengths, roots, cameras, settings
+
+
+def test_host_ticks_each_native_shutter_slice_to_its_own_film(shutter_scene):
+    from contextlib import ExitStack, closing
+
+    from camera_designer.studio_t5_scene import begin_native_t5_sensor, render_native_t5_sensor
+
+    scene, wavelengths, roots, cameras, settings = shutter_scene
     references = [render_native_t5_sensor(scene, wavelengths, None, roots, camera=camera, **settings)
                   for camera in cameras]
     assert not np.array_equal(references[0][0], references[1][0])
@@ -177,6 +183,67 @@ def test_host_ticks_each_native_shutter_slice_to_its_own_film():
             assert image.sum() > 0
             np.testing.assert_allclose(image, expected_image, rtol=1e-6, atol=0.)
             assert receipt == expected_receipt
+
+
+@pytest.mark.parametrize('action', ['cancel_transport', 'cancel_t5', 'close_t5'])
+def test_interrupted_native_shutter(monkeypatch, shutter_scene, action):
+    from contextlib import closing
+    from unittest.mock import Mock, call
+
+    from camera_designer import studio_t5_scene
+
+    scene, wavelengths, roots, cameras, settings = shutter_scene
+    create = studio_t5_scene.create_native_t5_tracer
+    tracers = []
+
+    def record_tracer(*args, **kwargs):
+        tracer = Mock(wraps=create(*args, **kwargs))
+        tracers.append(tracer)
+        return tracer
+
+    monkeypatch.setattr(studio_t5_scene, 'create_native_t5_tracer', record_tracer)
+
+    def begin():
+        return studio_t5_scene.begin_native_t5_sensor(
+            scene, wavelengths, None, roots, camera=cameras[0],
+            cancel_requested=lambda: cancelled, **settings)
+
+    def advance_to_t5(exposure):
+        for tick in range(100):
+            eligible, _ = exposure.send(1 + tick % 4)
+            if eligible == (5,):
+                return
+        pytest.fail('transport did not reach T5 within 100 ticks')
+
+    cancelled = False
+    with closing(begin()) as exposure:
+        assert next(exposure) == ((1, 2, 3, 4), 0)
+        if action != 'cancel_transport':
+            advance_to_t5(exposure)
+        tracer = tracers[0]
+        steps = tracer.step_pipeline_stage.call_count
+        tracer.stop_pipeline.assert_not_called()
+        if action == 'close_t5':
+            exposure.close()
+        else:
+            cancelled = True
+            with pytest.raises(InterruptedError):
+                exposure.send(1 if action == 'cancel_transport' else 5)
+        tracer.stop_pipeline.assert_called_once_with()
+
+    assert tracer.step_pipeline_stage.call_count == steps
+    assert call(5) not in tracer.step_pipeline_stage.call_args_list
+    tracer.stop_pipeline.assert_called_once_with()
+
+    cancelled = False
+    with closing(begin()) as fresh:
+        assert next(fresh) == ((1, 2, 3, 4), 0)
+        advance_to_t5(fresh)
+        with pytest.raises(StopIteration) as finished:
+            fresh.send(5)
+        image, receipt = finished.value.value
+        assert image.sum() > 0 and receipt['t5_fired'] >= 1
+    tracers[1].stop_pipeline.assert_called_once_with()
 
 
 def test_slice_light_change_keeps_native_roots_and_reweights_each_band_once():

@@ -895,12 +895,13 @@ def _timed_exposure_program(frames, fixtures, seconds, trigger_graph=None, trigg
 def run(payload: Path, config_path: Path, output: Path, *,
         seconds: float = 600.0, snapshot_seconds: float = 2.0,
         max_epochs: int | None = None, avi_writer_root: Path | None = None,
-        dynamic_scene_receiver=None) -> dict:
+        dynamic_scene_receiver=None, packaged_house: bool = False) -> dict:
     if not 0 < seconds <= 3600:
         raise ValueError("photo exposure per frame must be in (0, 3600] seconds")
     if not 0.25 <= snapshot_seconds <= 60:
         raise ValueError("snapshot interval must be in [0.25, 60] seconds")
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    config.pop("_packaged_geometry", None)
     from camera_designer.marble_tiles import tile_plan, tile_windows, require_tile_disk, TileAssembly
     camera_poses = _camera_pose_sequence(config)
     lane_cameras = _sensor_lane_cameras(config)
@@ -966,13 +967,20 @@ def run(payload: Path, config_path: Path, output: Path, *,
             raise ValueError(f"camera white_balance must be one of {WHITE_BALANCE_MODES}")
     from camera_designer.studio_photo_geometry import transport_wavelengths
     wavelengths = transport_wavelengths(transport)
-    digest = hashlib.sha256(payload.read_bytes() +
-                            json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    digest_source = hashlib.sha256()
+    with payload.open("rb") as archive:
+        for block in iter(lambda: archive.read(4 * 1024 * 1024), b""):
+            digest_source.update(block)
+    digest_source.update(json.dumps(config, sort_keys=True, separators=(",", ":")).encode())
+    digest = digest_source.hexdigest()
     output.mkdir(parents=True, exist_ok=True)
     field_publisher = ForwardFieldPublisher(output, digest) if receive_light_field else None
     # Preserve the caller's digest/config identity, while recording defaults
     # explicitly for reproducibility of old requests that omit this field.
     effective_config = dict(config)
+    if packaged_house:
+        effective_config["triangle_budget"] = None
+        effective_config["fixture_source"] = "packaged House"
     if film_response is not None:
         effective_config["film_response"] = film_response
     _atomic_json(output / "effective_config.json", effective_config)
@@ -989,10 +997,28 @@ def run(payload: Path, config_path: Path, output: Path, *,
     }
     _atomic_json(output / "status.json", preparation_status)
     import demo_pluck_gl as renderer
+    sky_environment = None
     with np.load(payload, allow_pickle=False) as saved:
         vertices = np.asarray(saved["vertices"], np.float32)
         material_ids = np.asarray(saved["material_ids"], np.int32)
         pbr = np.asarray(saved["pbr"], np.float32)
+        if packaged_house:
+            if dynamic_scene_receiver is not None or config.get("fixtures") is None:
+                raise ValueError("Packaged House geometry requires a fixed fixture scene")
+            config = {**config, "_packaged_geometry": True, "fixtures": {
+                **config["fixtures"],
+                "vertices": np.asarray(saved["fixture_vertices"], np.float32),
+                "material_ids": np.asarray(saved["fixture_material_ids"], np.int32),
+            }}
+            if "sky_radiance" in saved:
+                sky = saved["sky_radiance"]
+                azimuth = saved["sky_azimuth"]
+                if (transport != "fixed:3" or camera_estimator != "gpu-caustic" or sky.ndim != 3 or
+                        sky.shape[2] != 3 or min(sky.shape[:2]) < 2 or max(sky.shape[:2]) > 1024 or
+                        not np.isfinite(sky).all() or np.any(sky < 0) or azimuth.shape != (3,) or
+                        not np.isclose(np.linalg.norm(azimuth), 1.) or azimuth[1] != 0.):
+                    raise ValueError("Invalid three-band House sky boundary")
+                sky_environment = sky, azimuth
         from camera_designer.studio_volume_extinction import from_payload
         volume_extinction = from_payload(config, saved)
     live_medium = None
@@ -1042,7 +1068,11 @@ def run(payload: Path, config_path: Path, output: Path, *,
         initial_config={**initial_config,'camera':{**initial_camera,
             'eye_m':np.asarray(initial_camera.get('eye_m',[0,0,.07]),np.float32).tolist(),
             'target_m':np.asarray(initial_camera.get('target_m',config.get('checker',{}).get('center_m',[0,0,.30])),np.float32).tolist()}}
-        initial_config = {**initial_config, 'fixtures': copy.deepcopy(initial_config['fixtures'])}
+        fixture = initial_config['fixtures']
+        initial_config = {**initial_config, 'fixtures': {
+            **fixture, 'pbr': copy.deepcopy(fixture['pbr']),
+            'emitter_profiles': copy.deepcopy(fixture.get('emitter_profiles', {})),
+        }}
         fixture = initial_config["fixtures"]
         if not fixture.get("emissive_material_ids"):
             raise ValueError("timed exposure needs its canonical emitter material identities")
@@ -1796,6 +1826,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
             wave_route=wave_route if lane is None else None,
             pixel_interest=(None if pixel_interest_options is None or lane is not None else
                             PixelInterest(*((width, height) if window else (sensor_width, sensor_height)))),
+            sky_environment=sky_environment,
             **({"light_field_information":response_owner} if response_owner is not None else {}),
         )
         if response_requested:sensor_state['response_camera_accumulator']=accumulator

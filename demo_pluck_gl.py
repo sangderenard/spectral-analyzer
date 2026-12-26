@@ -10462,7 +10462,7 @@ class SensorAccumulator:
                  sensor_origin: tuple[int, int] = (0, 0),
                  volume_extinction=None,surface_transport=None,camera_interval_observer=None,field_continuation=False,light_field_information=None,
                  compound_lens_spec=None, projection="rectilinear", caustic_photons=None, wave_route=None,
-                 bare_sensor_payload=None, pixel_interest=None):
+                 bare_sensor_payload=None, pixel_interest=None, sky_environment=None):
         (self._w, self._h), self._full_sensor_size, self._sensor_origin = _sensor_tile_coordinates(
             sensor_w, sensor_h, full_sensor_size, sensor_origin)
         # Borrow the prebuilt field; its owner outlives every camera accumulator.
@@ -10542,6 +10542,10 @@ class SensorAccumulator:
             if not isinstance(pixel_interest, PixelInterest):
                 raise TypeError('pixel_interest must be a studio_sensor_interest.PixelInterest')
             sensor_shader_source = with_pixel_interest(sensor_shader_source)
+        self._sky_texture = 0
+        if sky_environment is not None:
+            from camera_designer.studio_sky_boundary import with_sky_boundary
+            sensor_shader_source = with_sky_boundary(sensor_shader_source)
         self._sensor_shader_source = sensor_shader_source
         self._tile_sampling = full_sensor_size is not None
         import math
@@ -10707,6 +10711,10 @@ class SensorAccumulator:
             self._active = False
         else:
             print(f"  [SensorAccumulator] compute shader linked OK  {self._w}x{self._h}  rows_per_frame={self._rows_per_frame}", flush=True)
+        if self._active and sky_environment is not None:
+            from camera_designer.studio_sky_boundary import upload
+            spectrum, self._sky_azimuth = sky_environment
+            self._sky_texture = upload(spectrum)
         if self._active and self._compound_lens_payload is not None:
             from OpenGL.GL import glGenBuffers, glBindBuffer, glBufferData, GL_SHADER_STORAGE_BUFFER, GL_STATIC_DRAW
             self._ssbo_compound_lens = int(glGenBuffers(1))
@@ -11200,6 +11208,12 @@ class SensorAccumulator:
         for _i, _t in enumerate(self._tex_bands):
             glActiveTexture(GL_TEXTURE0 + _i)
             glBindTexture(GL_TEXTURE_3D, _t)
+        if self._sky_texture:
+            unit = len(self._tex_bands)
+            glActiveTexture(GL_TEXTURE0 + unit)
+            glBindTexture(GL_TEXTURE_2D, self._sky_texture)
+            glUniform1i(glGetUniformLocation(self._prog, b'uStudioSky'), unit)
+            glUniform3f(glGetUniformLocation(self._prog, b'uStudioSkyAzimuth'), *self._sky_azimuth)
         glActiveTexture(GL_TEXTURE0)
         for _i in range(len(self._tex_bands)):
             glUniform1i(glGetUniformLocation(self._prog, f'uFwdLayer{_i}'.encode()), _i)
@@ -11419,6 +11433,9 @@ class SensorAccumulator:
         if self._textures:
             glDeleteTextures(self._textures)
             self._textures = []
+        if self._sky_texture:
+            glDeleteTextures([self._sky_texture])
+            self._sky_texture = 0
         if self._prog:
             glDeleteProgram(self._prog)
             self._prog = 0

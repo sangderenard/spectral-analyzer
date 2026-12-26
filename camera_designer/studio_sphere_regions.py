@@ -173,10 +173,10 @@ def pack_sphere_regions(scene, original_indices, object_offset, regions, *, scal
 def geometry_statistics(*, input_triangles, packed_triangles, sphere_count, policy, budget):
     if policy not in ("mesh", "exact"):
         raise ValueError("sphere_coverage must be mesh or exact")
-    if isinstance(budget, bool) or not isinstance(budget, int) or not 1000 <= budget <= 1000000:
+    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or not 1000 <= budget <= 1000000):
         raise ValueError("triangle_budget must be an integer from 1000 to 1000000")
     effective = int(packed_triangles) - int(sphere_count)
-    if effective > budget:
+    if budget is not None and effective > budget:
         raise ValueError(f"Scene needs {effective} triangles; exposure budget is {budget}. Raise the budget or simplify the saved design.")
     return {"sphere_coverage": policy, "triangle_budget": budget,
             "input_triangles": int(input_triangles), "effective_triangles": effective,

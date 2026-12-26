@@ -49,7 +49,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
             raise ValueError('native scan wavelength override needs eight distinct visible lanes')
         wavelengths = selected.tolist()
     policy = config.get("sphere_coverage", "mesh")
-    budget = config.get("triangle_budget", 250000)
+    budget = None if config.get("_packaged_geometry") is True else config.get("triangle_budget", 250000)
     regions = None
     if policy == "exact":
         regions = validate_sphere_regions(config.get("analytic_spheres"), vertices, material_ids, pbr)

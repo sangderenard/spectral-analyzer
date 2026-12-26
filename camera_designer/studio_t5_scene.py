@@ -415,14 +415,39 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
         tracer.stop_pipeline()
         if writer: writer.abort()
 
-def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
+def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, **settings):
+    """Expose a Studio shutter slice on the native tracer's background workers."""
+    exposure = _native_t5_sensor(scene, wavelengths_um, spheres, roots, **settings)
+    try:
+        next(exposure)
+    except StopIteration as finished:
+        return finished.value
+    finally:
+        exposure.close()
+    raise RuntimeError('background Studio shutter slice unexpectedly requested a stage tick')
+
+
+def begin_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, **settings):
+    """Open a Studio shutter slice for a host that owns the CPU stage ticks.
+
+    Prime the generator with ``next``. Each yield gives the eligible stages
+    and the work count from the preceding tick. Send one eligible stage on
+    each host tick. Completion returns the ordinary linear image and receipt
+    in ``StopIteration.value``. Close the generator to abandon the exposure.
+    """
+    return _native_t5_sensor(scene, wavelengths_um, spheres, roots,
+                             external_stage_steps=True, **settings)
+
+
+def _native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
                             placed_lenses=(), placed_prisms=(), aperture_graph=None,
                             camera: dict, sensor_resolution: int,
                             film_response: dict, max_bounces: int,
                             exposure_weight: float, seed: int,
                             participating_medium=None, scatter_kernel_radius_m=None,
                             timeout_s: float = 420., return_scatter: bool = False,
-                            cancel_requested=None, calibrated_boundary=None):
+                            cancel_requested=None, calibrated_boundary=None,
+                            external_stage_steps=False):
     """Expose one Studio shutter slice on the exact native T2/T4 T5 camera.
 
     The caller owns the canonical SourceRec12 population and the shutter
@@ -483,8 +508,10 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
             tracer.set_studio_air_extinction(
                 participating_medium.extinction.sigma_t_m_inv,
                 participating_medium.extinction.bounds_m)
+        pipeline_settings = {'external_stage_steps': True} if external_stage_steps else {}
         tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
-                               wave_cohort_lanes=len(wavelengths), seed=seed)
+                               wave_cohort_lanes=len(wavelengths), seed=seed,
+                               **pipeline_settings)
         from .studio_native_emitters import native_replay_origins
         tracer.submit_rays(native_replay_origins(active),
                            active[:, 4:7].astype(np.float64), amplitudes,
@@ -533,6 +560,7 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
             raise RuntimeError('native Studio T5 camera did not submit every spectral sensor site')
         deadline = time.monotonic() + timeout_s
         scatter_chunks = []
+        stage_work = 0
         while True:
             if cancel_requested is not None and cancel_requested():
                 raise InterruptedError('native Studio T5 sensor was canceled')
@@ -551,10 +579,30 @@ def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
             if time.monotonic() >= deadline:
                 raise TimeoutError('native Studio T5 shutter slice exceeded transport deadline')
             if active_count:
-                time.sleep(.001)
+                if external_stage_steps:
+                    stage = yield (1, 2, 3, 4), stage_work
+                    if cancel_requested is not None and cancel_requested():
+                        raise InterruptedError('native Studio T5 sensor was canceled')
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('native Studio T5 shutter slice exceeded transport deadline')
+                    if stage not in (1, 2, 3, 4):
+                        raise ValueError('native Studio transport expects a T1–T4 tick')
+                    stage_work = tracer.step_pipeline_stage(stage)
+                else:
+                    time.sleep(.001)
         tracer.signal_flash_dispatched()
         tracer.signal_sensor_dispatched()
-        tracer.join_t5()
+        if external_stage_steps:
+            stage = yield (5,), stage_work
+            if cancel_requested is not None and cancel_requested():
+                raise InterruptedError('native Studio T5 sensor was canceled')
+            if time.monotonic() >= deadline:
+                raise TimeoutError('native Studio T5 shutter slice exceeded transport deadline')
+            if stage != 5:
+                raise ValueError('native Studio connection expects a T5 tick')
+            tracer.step_pipeline_stage(stage)
+        else:
+            tracer.join_t5()
         latch = dict(tracer.get_bdpt_latch_state())
         if latch['t5_fired'] < 1:
             raise RuntimeError('native Studio T5 shutter slice did not connect paths')

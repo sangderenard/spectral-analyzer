@@ -903,6 +903,9 @@ def run(payload: Path, config_path: Path, output: Path, *,
     camera_estimator = config.get("camera_estimator", "gpu-caustic")
     if camera_estimator not in ("gpu-caustic", "native-t5"):
         raise ValueError("camera_estimator must be gpu-caustic or native-t5")
+    if (camera_estimator == 'native-t5'
+            and config.get('camera', {}).get('optical_mode', 'analytical') != 'analytical'):
+        raise ValueError('The compound camera uses the Studio GPU photo path')
     from camera_designer.studio_forward_field import ForwardFieldPublisher, validate_receive_light_field
     receive_light_field = validate_receive_light_field(config)
     response_requested=config.get("light_field_information")=="evaluated-responses-v1"

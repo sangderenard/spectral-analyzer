@@ -134,6 +134,51 @@ def test_t5_replay_uses_linear_root_beta_and_native_launch_point(monkeypatch):
     np.testing.assert_allclose(captured['amplitudes'][0], [root[0, 10], 0., 0.], atol=0.)
 
 
+def test_host_ticks_each_native_shutter_slice_to_its_own_film():
+    from contextlib import ExitStack, closing
+
+    from camera_designer.studio_t5_scene import begin_native_t5_sensor, render_native_t5_sensor
+
+    wavelengths = [.45, .55, .65]
+    bounds = (np.array([-.1, -1., -1.]), np.array([3., 3., 3.]))
+    scene = (*fixture((0., 5., 0.)), (), {}, bounds, ())
+    roots = native_emissive_sources(scene, wavelengths, ray_budget=120)
+    cameras = [dict(eye_m=[2., y, 1.], target_m=[0., y, 1.],
+                    fov_degrees=50., aperture_radius_m=.001) for y in (1., 1.4)]
+    settings = dict(sensor_resolution=8, film_response=None, max_bounces=1,
+                    exposure_weight=.1, seed=42)
+    references = [render_native_t5_sensor(scene, wavelengths, None, roots, camera=camera, **settings)
+                  for camera in cameras]
+    assert not np.array_equal(references[0][0], references[1][0])
+    with ExitStack() as stack:
+        exposures = [stack.enter_context(closing(begin_native_t5_sensor(
+            scene, wavelengths, None, roots, camera=camera, **settings))) for camera in cameras]
+        for exposure in exposures:
+            assert next(exposure) == ((1, 2, 3, 4), 0)
+        ready = set()
+        completed = [set() for _ in exposures]
+        for tick in range(100):
+            stage = 1 + tick % 4
+            for index, exposure in enumerate(exposures):
+                if index not in ready:
+                    eligible, work = exposure.send(stage)
+                    if work:
+                        completed[index].add(stage)
+                    if eligible == (5,):
+                        ready.add(index)
+            if len(ready) == len(exposures):
+                break
+        assert len(ready) == len(exposures)
+        for exposure, stages, (expected_image, expected_receipt) in zip(exposures, completed, references):
+            assert {1, 2, 3} <= stages
+            with pytest.raises(StopIteration) as finished:
+                exposure.send(5)
+            image, receipt = finished.value.value
+            assert image.sum() > 0
+            np.testing.assert_allclose(image, expected_image, rtol=1e-6, atol=0.)
+            assert receipt == expected_receipt
+
+
 def test_slice_light_change_keeps_native_roots_and_reweights_each_band_once():
     scene=fixture((1.,2.,3.))
     roots=native_emissive_sources(scene,[.45,.55,.65],ray_budget=120)

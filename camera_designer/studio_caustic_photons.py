@@ -16,8 +16,26 @@ tracing each root n/N times gives Phi = pi * beta * N / n per traced ray.
 
 Design follows the native VCM merge (csrc/shaders/vcm_grid_build.comp.glsl,
 vcm_merge.comp.glsl): photons are stored only at real non-delta surface
-vertices, kept in a linked-cell hash with cell size = radius, and merged only
-on the same material, on the same side, within the plane gate 0.125 r.
+vertices, hashed by cell (size = radius), and merged only on the same
+material, on the same side, within the plane gate 0.125 r.
+
+Storage (one buffer, binding 26; ABI shared with studio_specular_laws):
+
+    [0] count [1] dropped [2] index cursor [3] reserved
+    heads[H]          after the build: start of the bucket's index range, or ~0 if empty
+    index[2C]         per non-empty bucket: its photon count c, then c photon indices
+    photons[C * 12]
+
+The build is a counting sort into contiguous bucket ranges (count, allocate, scatter), so a
+gather knows each bucket's size before it reads a photon.
+
+Gather: an unbiased subsample (owner, 2026-12-04).  A dense caustic can put 10^4..10^5 photons
+around one point; visiting all of them costs a path more than the GPU watchdog allows.  When the
+27 buckets around p hold more than the ``visit_limit`` budget, each bucket gets a share k of the
+budget in proportion to its size c and is visited by circular systematic sampling from a random
+start: every photon is included with probability exactly k / c and weighed c / k, so the
+estimate's expectation is the full sum.  A smaller budget costs variance, never bias; passes
+(and the time slices of an exposure) average it away like the rest of the estimator.
 
 Progressive, never frozen: each pass expires the previous map, traces a new
 photon population with a new seed (and, when the caller refreshes the native
@@ -51,22 +69,46 @@ uint studio_caustic_hash(ivec3 c){
 GATHER_GLSL = HASH_GLSL + r'''
 uniform float uCausticRadius;
 uniform uint uCausticVisitLimit;
+uniform uint uCausticSeed;
+uint studio_caustic_mix(uint h){h^=h>>16;h*=0x7feb352du;h^=h>>15;h*=0x846ca68bu;h^=h>>16;return h;}
 // Per-band sum over merge-eligible photons near p: irradiance (pbr=false,
 // for a constant BRDF lobe applied by the caller) or outgoing radiance with
-// the shared opaque PBR BSDF (pbr=true).
+// the shared opaque PBR BSDF (pbr=true).  Over budget, an unbiased subsample
+// (module docstring): bucket share k ~ c * budget / total, circular systematic
+// sampling from a random start, weight c / k.
 void studio_caustic_visit(vec3 p,vec3 n,vec3 wo,Tri t,bool pbr,out float l[8]){
     for(int i=0;i<8;++i)l[i]=0.0;
     float r=uCausticRadius;uint count=min(studio_caustic[0],uCausticCapacity);
     if(!(r>0.0)||count==0u)return;
     ivec3 center=ivec3(floor(p/r));uint material=floatBitsToUint(t.emissive.z);
-    uint photon_base=studio_caustic_photon_base(),next_base=4u+uCausticHashSize,visits=0u;
+    uint photon_base=studio_caustic_photon_base(),index_base=4u+uCausticHashSize;
     float area=3.14159265358979323846*r*r;
-    for(int cx=-1;cx<=1;++cx)for(int cy=-1;cy<=1;++cy)for(int cz=-1;cz<=1;++cz){
-        ivec3 cell=center+ivec3(cx,cy,cz);
-        uint photon=studio_caustic[4u+studio_caustic_hash(cell)];
-        while(photon!=0xffffffffu&&photon<count&&visits<uCausticVisitLimit){
-            ++visits;uint b=photon_base+photon*12u;
-            photon=studio_caustic[next_base+photon];
+    uint start[27];uint size[27];uint total=0u;
+    for(int k=0;k<27;++k){
+        ivec3 cell=center+ivec3(k%3-1,(k/3)%3-1,k/9-1);
+        uint head=studio_caustic[4u+studio_caustic_hash(cell)];
+        start[k]=head;size[k]=head==0xffffffffu?0u:studio_caustic[index_base+head-1u];
+        total+=size[k];
+    }
+    if(total==0u)return;
+    uint budget=max(uCausticVisitLimit,1u);
+    uint h=studio_caustic_mix(floatBitsToUint(p.x)^studio_caustic_mix(floatBitsToUint(p.y)
+          ^studio_caustic_mix(floatBitsToUint(p.z)^(uCausticSeed*0x9e3779b9u))));
+    for(int k=0;k<27;++k){
+        uint c=size[k];
+        if(c==0u)continue;
+        ivec3 cell=center+ivec3(k%3-1,(k/3)%3-1,k/9-1);
+        uint take=total<=budget?c:min(c,max(1u,uint(ceil(float(budget)*float(c)/float(total)))));
+        float stride=float(c)/float(take),weight=stride;
+        h=studio_caustic_mix(h+0x632be5abu);
+        float origin=float(h&0x00ffffffu)/16777216.0*float(c);
+        for(uint j=0u;j<take;++j){
+            uint slot=uint(origin+float(j)*stride);
+            if(slot>=c)slot-=c;
+            if(slot>=c)slot=c-1u;
+            uint photon=studio_caustic[index_base+start[k]+slot];
+            if(photon>=count)continue;
+            uint b=photon_base+photon*12u;
             vec3 q=vec3(uintBitsToFloat(studio_caustic[b]),uintBitsToFloat(studio_caustic[b+1u]),uintBitsToFloat(studio_caustic[b+2u]));
             if(any(notEqual(ivec3(floor(q/r)),cell)))continue;
             if(studio_caustic[b+11u]!=material)continue;
@@ -80,7 +122,7 @@ void studio_caustic_visit(vec3 p,vec3 n,vec3 wo,Tri t,bool pbr,out float l[8]){
             int band=studio_band_index(frequency);
             if(band<0||band>=8)continue;
             // Photon counting on the sensor the dichroics send it to (DichroicPrismBack).
-            float flux=uintBitsToFloat(studio_caustic[b+10u])*studio_band_photon_weight(frequency)/area;
+            float flux=weight*uintBitsToFloat(studio_caustic[b+10u])*studio_band_photon_weight(frequency)/area;
             if(pbr){float pdf;flux*=studio_pbr_eval(t,wo,wi,n,studio_band_frequency(band),pdf);}
             l[band]+=flux;
         }
@@ -96,17 +138,52 @@ layout(std430,binding=26) buffer StudioCausticPhotons {uint studio_caustic[];};
 uniform uint uCausticCapacity;
 uniform uint uCausticHashSize;
 uniform float uCausticRadius;
+uniform int uCausticBuildStage;   // 0 count per bucket, 1 allocate ranges, 2 scatter
 ''' + HASH_GLSL + r'''
 void main(){
-    uint i=gl_GlobalInvocationID.x;
+    uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*128u;
+    uint index_base=4u+uCausticHashSize;
+    if(uCausticBuildStage==1){
+        if(i>=uCausticHashSize)return;
+        uint c=studio_caustic[4u+i];
+        if(c==0u){studio_caustic[4u+i]=0xffffffffu;return;}
+        uint s=atomicAdd(studio_caustic[2],c+1u);
+        studio_caustic[index_base+s]=c;
+        studio_caustic[4u+i]=s+1u+c;                     // the scatter fills downward
+        return;
+    }
     uint count=min(studio_caustic[0],uCausticCapacity);
     if(i>=count)return;
-    uint b=4u+uCausticHashSize+uCausticCapacity+i*12u;
+    uint b=4u+uCausticHashSize+2u*uCausticCapacity+i*12u;
     vec3 p=vec3(uintBitsToFloat(studio_caustic[b]),uintBitsToFloat(studio_caustic[b+1u]),uintBitsToFloat(studio_caustic[b+2u]));
     uint cell=studio_caustic_hash(ivec3(floor(p/uCausticRadius)));
-    studio_caustic[4u+uCausticHashSize+i]=atomicExchange(studio_caustic[4u+cell],i);
+    if(uCausticBuildStage==0){atomicAdd(studio_caustic[4u+cell],1u);return;}
+    uint slot=atomicAdd(studio_caustic[4u+cell],0xffffffffu)-1u;   // ends at the range start
+    studio_caustic[index_base+slot]=i;
 }
 '''
+
+
+def subsample(sizes, budget, origins):
+    """The gather's selection (GATHER_GLSL), for checking: per bucket the visited slots and the
+    weight c / k.  ``origins`` are the random starts in [0, 1), one per bucket."""
+    sizes = [int(c) for c in sizes]
+    total = sum(sizes)
+    out = []
+    for c, u in zip(sizes, origins):
+        if c == 0:
+            out.append(([], 0.0))
+            continue
+        take = c if total <= budget else min(c, max(1, math.ceil(budget * c / total)))
+        stride = c / take
+        origin = np.float32(u) * np.float32(c)
+        slots = []
+        for j in range(take):
+            slot = int(np.float32(origin + np.float32(j) * np.float32(stride)))
+            slot = slot - c if slot >= c else slot
+            slots.append(min(slot, c - 1))
+        out.append((slots, stride))
+    return out
 
 
 def settings(config, *, default_on):
@@ -119,15 +196,22 @@ def settings(config, *, default_on):
     if value is None or value is False:
         return None
     base = dict(version=1, rays=65536, radius_fraction=0.004, alpha=2.0 / 3.0,
-                capacity=1 << 20, visit_limit=65536, spectrum='band-lines')
+                capacity=1 << 20, visit_limit=1024, spectrum='band-lines', roots=None)
     if value is not True:
         if not isinstance(value, dict) or not set(value) <= set(base) or value.get('version', 1) != 1:
             raise ValueError('invalid caustic_photons settings')
         base.update(value)
     if type(base['rays']) is not int or not 1024 <= base['rays'] <= 1 << 22:
         raise ValueError('caustic photon rays must be 1024..4194304')
+    # roots: the root budget of one population (native emitter roots are capped at 262144);
+    # rays beyond it trace each root rays / roots times (flux pi N / n).  None: roots = rays.
+    if base['roots'] is not None and (type(base['roots']) is not int
+                                      or not 1024 <= base['roots'] <= min(base['rays'], 262144)):
+        raise ValueError('caustic photon roots must be 1024..min(rays, 262144)')
     if not 0 < float(base['radius_fraction']) <= 0.1:
         raise ValueError('caustic radius fraction must be in (0, 0.1]')
+    if type(base['visit_limit']) is not int or not 1 <= base['visit_limit'] <= 1 << 20:
+        raise ValueError('caustic gather budget (visit_limit) must be 1..1048576 photons')
     if not 0 < float(base['alpha']) < 1:
         raise ValueError('caustic alpha must be in (0, 1)')
     if type(base['capacity']) is not int or not 1 << 12 <= base['capacity'] <= 1 << 23:
@@ -410,7 +494,7 @@ class CausticPhotonMap:
         self.passes = 0
         self.radius = 0.0
         self.last = {}
-        words = HEADER_WORDS + self.hash_size + self.capacity * (1 + RECORD_FLOATS)
+        words = HEADER_WORDS + self.hash_size + self.capacity * (2 + RECORD_FLOATS)
         self.words = words
         self.buffer = int(glGenBuffers(1))
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, self.buffer)
@@ -464,20 +548,26 @@ class CausticPhotonMap:
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, self.buffer)
         glClearBufferSubData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, 0, HEADER_WORDS * 4,
                              GL_RED_INTEGER, GL_UNSIGNED_INT, np.zeros(1, np.uint32))
+        # heads count photons first (studio_caustic_photons BUILD_GLSL stage 0)
         glClearBufferSubData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, HEADER_WORDS * 4, self.hash_size * 4,
-                             GL_RED_INTEGER, GL_UNSIGNED_INT, np.full(1, 0xFFFFFFFF, np.uint32))
+                             GL_RED_INTEGER, GL_UNSIGNED_INT, np.zeros(1, np.uint32))
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
 
     def _build_hash(self):
-        from OpenGL.GL import (glUseProgram, glGetUniformLocation, glUniform1f,
+        from OpenGL.GL import (glUseProgram, glGetUniformLocation, glUniform1f, glUniform1i,
                                glBindBufferBase, glDispatchCompute, glMemoryBarrier,
                                GL_SHADER_STORAGE_BUFFER, GL_SHADER_STORAGE_BARRIER_BIT)
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BINDING, self.buffer)
         glUseProgram(self.build_prog)
         self._uniforms(self.build_prog)
         glUniform1f(glGetUniformLocation(self.build_prog, b'uCausticRadius'), self.radius)
-        glDispatchCompute(max(1, (self.capacity + 127) // 128), 1, 1)
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT)
+        stage = glGetUniformLocation(self.build_prog, b'uCausticBuildStage')
+        for build_stage, items in ((0, self.capacity), (1, self.hash_size), (2, self.capacity)):
+            glUniform1i(stage, build_stage)
+            groups = max(1, (items + 127) // 128)
+            gx = min(groups, 65535)
+            glDispatchCompute(gx, (groups + gx - 1) // gx, 1)
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT)
         glUseProgram(0)
 
     def load_native_rows(self, rows, *, rays):
@@ -493,7 +583,7 @@ class CausticPhotonMap:
         # interactions. Capacity bounds rows; rays counts independent launches.
         self.radius = radius_schedule(self.r0, self.alpha, self.passes + 1)[-1]
         self._clear()
-        offset = (HEADER_WORDS + self.hash_size + self.capacity) * 4
+        offset = (HEADER_WORDS + self.hash_size + 2 * self.capacity) * 4
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, self.buffer)
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 8,
                         np.asarray([len(rows), 0], np.uint32))
@@ -507,14 +597,19 @@ class CausticPhotonMap:
                          r0_m=self.r0, alpha=self.alpha)
         return self.last
 
-    def rebake(self, state, pump, *, n_sources):
-        """Expire the map, trace one new photon population, rebuild the hash."""
+    def rebake(self, state, pump, *, n_sources, after=None, once=False):
+        """Expire the map, trace one new photon population, rebuild the hash.
+
+        ``after(rays)``, when given, runs once the population is traced and before the hash is
+        built: further populations it traces land in this pass's map (the wave exits of
+        ``studio_wave_route``).  ``once`` traces every root exactly once (a coherent population,
+        whose identical copies would add as amplitudes)."""
         from OpenGL.GL import (glUseProgram, glGetUniformLocation, glUniform1i, glUniform1f,
                                glBindBufferBase, glMemoryBarrier,
                                GL_SHADER_STORAGE_BUFFER, GL_SHADER_STORAGE_BARRIER_BIT,
                                glBindBuffer, glGetBufferSubData)
         rays = int(self.options['rays'])
-        rays = max(n_sources, rays - rays % n_sources)
+        rays = n_sources if once else max(n_sources, rays - rays % n_sources)
         k = self.passes + 1
         self.radius = radius_schedule(self.r0, self.alpha, k)[-1]
         self._clear()
@@ -527,6 +622,8 @@ class CausticPhotonMap:
         glUseProgram(0)
         try:
             pump(rays)
+            if after is not None:
+                after(rays)
         finally:
             glUseProgram(prog)
             glUniform1i(glGetUniformLocation(prog, b'uCausticCapture'), 0)
@@ -547,13 +644,14 @@ class CausticPhotonMap:
         self._uniforms(prog)
         glUniform1f(glGetUniformLocation(prog, b'uCausticRadius'), self.radius if self.passes else 0.0)
         glUniform1ui(glGetUniformLocation(prog, b'uCausticVisitLimit'), int(self.options['visit_limit']))
+        glUniform1ui(glGetUniformLocation(prog, b'uCausticSeed'), int(self.passes) & 0xFFFFFFFF)
 
     def photons(self):
         """Read back the current photon records (diagnostics and tests)."""
         from OpenGL.GL import glBindBuffer, glGetBufferSubData, GL_SHADER_STORAGE_BUFFER
         count = int(self.last.get('photons', 0))
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, self.buffer)
-        offset = (HEADER_WORDS + self.hash_size + self.capacity) * 4
+        offset = (HEADER_WORDS + self.hash_size + 2 * self.capacity) * 4
         raw = glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, offset, max(count, 1) * RECORD_FLOATS * 4)
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
         return np.frombuffer(raw, np.float32).reshape(-1, RECORD_FLOATS)[:count].copy()

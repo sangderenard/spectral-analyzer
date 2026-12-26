@@ -70,3 +70,46 @@ def test_photon_and_gather_vertices_see_exact_spheres():
         # The only other read is the area emitter's radiance; emitters are never exact spheres.
         assert all('studio_emitter_radiance(load_tri(area_tri)' in s or s.startswith('//') for s in stray), stray
     assert 'studio_path_vertex(hp, n, rd, packet, tri);' in forward
+
+
+def test_gather_subsample_is_unbiased_and_bounded():
+    """Over budget each photon is visited with probability k / c and weighed c / k."""
+    import numpy as np
+    rng = np.random.default_rng(5)
+    sizes = [0, 7, 300, 4096, 1, 55]
+    budget = 256
+    values = [rng.uniform(0.1, 2.0, c) for c in sizes]
+    full = sum(v.sum() for v in values)
+    trials = 4000
+    hits = [np.zeros(c) for c in sizes]
+    estimates = []
+    for _ in range(trials):
+        est = 0.0
+        visited = 0
+        for k, (slots, weight) in enumerate(cp.subsample(sizes, budget, rng.random(len(sizes)))):
+            assert len(set(slots)) == len(slots)                  # without replacement
+            visited += len(slots)
+            hits[k][slots] += 1
+            est += weight * values[k][slots].sum()
+        assert visited <= budget + len(sizes)                     # the budget, up to rounding up
+        estimates.append(est)
+    for c, h in zip(sizes, hits):
+        if c:
+            take = min(c, max(1, int(np.ceil(budget * c / sum(sizes)))))
+            np.testing.assert_allclose(h / trials, take / c, atol=4 * np.sqrt(take / c / trials) + 1e-12)
+    estimates = np.asarray(estimates)
+    assert abs(estimates.mean() - full) < 4 * estimates.std() / np.sqrt(trials)
+    # within budget: every photon once, weight 1, exact
+    exact = cp.subsample([3, 5], 64, [0.3, 0.9])
+    assert [sorted(s) for s, _ in exact] == [[0, 1, 2], [0, 1, 2, 3, 4]] and [w for _, w in exact] == [1.0, 1.0]
+
+
+def test_store_layout_is_shared_with_the_specular_laws():
+    from camera_designer import studio_specular_laws as laws
+    assert 'return 4u+uCausticHashSize+2u*uCausticCapacity;' in laws.SPECULAR_LAWS_GLSL
+    assert 'uint b=4u+uCausticHashSize+2u*uCausticCapacity+i*12u;' in cp.BUILD_GLSL
+    assert cp.GATHER_GLSL.count('ivec3(k%3-1,(k/3)%3-1,k/9-1)') == 2
+    assert {(k % 3 - 1, (k // 3) % 3 - 1, k // 9 - 1) for k in range(27)} == {
+        (x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)}
+    with pytest.raises(ValueError):
+        cp.settings({'caustic_photons': {'visit_limit': 0}}, default_on=True)

@@ -275,8 +275,11 @@ def reweight_native_sources(roots, shade, baseline_materials, current_materials)
     return out
 
 
-def timed_light_buffers(baseline_scene, current_scene):
-    """Map the current emitter powers onto stable prepared native material IDs."""
+def timed_light_buffers(baseline_scene, current_scene, population=None):
+    """Map the current emitter powers onto stable prepared native material IDs.
+
+    ``population`` (SourceRec12 rows drawn from the baseline scene, as reseeded_population
+    returns) replaces the prepared roots for this slice; None keeps the prepared roots."""
     base_geom,base_shade,base_mat,base_triangles=baseline_scene[:4]
     geom,shade,mat,triangles=current_scene[:4]
     if geom.shape!=base_geom.shape or triangles.shape!=base_triangles.shape:
@@ -297,7 +300,10 @@ def timed_light_buffers(baseline_scene, current_scene):
     adjusted_mat=adjusted_mat.reshape(-1,12)
     adjusted_shade=np.array(shade,copy=True)
     adjusted_shade[:,14]=base_shade[:,14]
-    roots=reweight_native_sources(baseline_scene[7],base_shade,base_mat,adjusted_mat)
+    prepared=baseline_scene[7] if population is None else population
+    if population is not None and np.shape(population)!=np.shape(baseline_scene[7]):
+        raise ValueError('a reseeded source population must keep the prepared root count')
+    roots=reweight_native_sources(prepared,base_shade,base_mat,adjusted_mat)
     if not np.array_equal(triangles,base_triangles):
         roots=relocate_native_sources(roots,base_triangles,triangles)
     return adjusted_shade,adjusted_mat,roots
@@ -348,19 +354,40 @@ def relocate_native_sources(roots, old_triangles, new_triangles):
     return out
 
 
+def reseeded_population(scene, wavelengths, settings, index):
+    """An independent native root population for one timed slice (owner, 2026-12-05).
+
+    The prepared population is a fixed point set: reused by every slice and loop, its
+    quadrature error of the emitter area integral is the same in every loop, so the
+    exposure loops' standard error cannot see it.  A new set per slice makes each slice an
+    independent unbiased estimate.  Counts follow emitter power and area only, so the root
+    count and triangle identities are those of the prepared population; only the points on
+    each triangle (and their directions) change.  Seeds stride by 2**16 per slice so the
+    per-lane seed offsets (seed + lane index) stay disjoint at every slice.
+    """
+    seed=(int(settings['seed'])+65536*(int(index)+1))%2147483648
+    rows=native_emissive_sources(scene,wavelengths,ray_budget=settings['ray_budget'],seed=seed)
+    prepared=np.asarray(scene[7])
+    if rows.shape!=prepared.shape or not np.array_equal(rows[:,7],prepared[:,7]):
+        raise ValueError('reseeded source population changed the prepared root identities')
+    return rows
+
+
 def install_timed_light_frame(field, sensor, baseline_scene, current_scene, *,
-                              installed_scene=None, renderer=None, sphere_regions=None):
+                              installed_scene=None, renderer=None, sphere_regions=None, population=None):
     """Install one captured light state in both native readers at a sweep boundary.
 
     The sensor texture and its pass counter remain owned by the exposure.  The
-    forward field is rebuilt by the caller for this interval only.
+    forward field is rebuilt by the caller for this interval only.  ``population``
+    (reseeded_population) replaces the prepared roots for this slice in both readers.
+    The camera estimates direct light by area NEE only (refused otherwise).
     """
     from .studio_forward_responses import require_queue_idle
     require_queue_idle(field)
     if sensor._row_off != 0:
         raise RuntimeError('timed light state requires a complete sensor sweep')
     base_geom,_,_,base_triangles=baseline_scene[:4]
-    adjusted_shade,adjusted_mat,roots=timed_light_buffers(baseline_scene,current_scene)
+    adjusted_shade,adjusted_mat,roots=timed_light_buffers(baseline_scene,current_scene,population)
     if len(roots)!=field['n_sources'] or len(roots)!=sensor._nee_source_count:
         raise ValueError(
             f'timed light frame changed the prepared source population: '
@@ -389,6 +416,9 @@ def install_timed_light_frame(field, sensor, baseline_scene, current_scene, *,
         GL.glBufferData(GL.GL_SHADER_STORAGE_BUFFER,data.nbytes,data,GL.GL_STATIC_DRAW)
     GL.glBindBuffer(GL.GL_SHADER_STORAGE_BUFFER,0)
     sensor.set_nee_spectral_sources(roots,field['ssbo'][5],area_scene=(current_scene[0],adjusted_shade,adjusted_mat,current_scene[3]))
+    if not getattr(sensor,'_nee_area_sources',True):
+        # The point-source NEE (1/(1+d^2), no lobe term) is biased by its own declaration.
+        raise ValueError('timed exposures estimate direct light by area NEE only')
     field['source_buf']=roots
     return roots
 

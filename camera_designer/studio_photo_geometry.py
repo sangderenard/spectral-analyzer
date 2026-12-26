@@ -13,6 +13,13 @@ from .studio_sphere_regions import validate_sphere_regions, pack_sphere_regions,
 CAMERA_GEOMETRY_VERSION = "native-housing-behind-thin-lens-v1"
 
 
+def transport_wavelengths(transport):
+    """The native source wavelengths (um) of a Studio transport."""
+    return ([.5875618] if transport == "fixed:1" else
+            [.650, .550, .450, .590, .365, .395, .850, .940] if transport == "fixed:8" else
+            [.650, .550, .450, .850] if transport == "fixed:4" else [.450, .550, .650])
+
+
 def camera_geometry_key(camera, target_default):
     """Only changes that physically move or resize the authored pupil."""
     return (tuple(np.asarray(camera.get("eye_m", [0, 0, .07]), np.float32)),
@@ -33,9 +40,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         "game-transparent-outside-authored-v1" if transport=="fixed:8" else "error")
     if optical_outside_policy not in ("error","game-transparent-outside-authored-v1") or (transport!="fixed:8" and optical_outside_policy!="error"):
         raise ValueError('unsupported optical outside-spectrum policy')
-    wavelengths = ([.5875618] if transport == "fixed:1" else
-                   [.650, .550, .450, .590, .365, .395, .850, .940] if transport == "fixed:8" else
-                   [.650, .550, .450, .850] if transport == "fixed:4" else [.450, .550, .650])
+    wavelengths = transport_wavelengths(transport)
     if wavelengths_override is not None:
         selected = np.asarray(wavelengths_override, np.float64)
         if (transport != 'fixed:3' or selected.shape != (8,) or
@@ -75,6 +80,10 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     if compound_camera:
         # The analytical housing puts a pupil at the front vertex. Its shell
         # blocks valid off-axis exits from the four-group physical lens.
+        camera_visible = False
+    if camera.get("optical_mode") == "bare-sensor":
+        # A bare-sensor shot (studio_bare_sensor) has no thin-lens camera: its
+        # housing is not in the scene the sensor looks out into.
         camera_visible = False
     preset = thin_lens_housing_preset(camera)
     checker = config.get("checker", {})
@@ -170,15 +179,40 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
             fixture_index_map_out.extend(retained_fixture_indices.tolist())
         else:
             scene = fixture_append
+    # A vector back that names its owner (a subject triangle range) reads the
+    # packed material those triangles carry, from the same original-index map
+    # the exact spheres use; it must be one material.
+    owner = (config.get("vector_back") or {}).get("owner")
+    owner_record = None
+    if owner is not None:
+        indices = np.asarray(original_indices, np.int64)
+        selected = np.flatnonzero((indices >= owner["start"]) & (indices < owner["start"] + owner["count"])) + int(object_offset)
+        if len(selected) != owner["count"]:
+            raise ValueError("vector back owner range is not wholly in the packed subject")
+        materials = np.unique(np.ascontiguousarray(scene[1][selected, 14]).view(np.uint32))
+        if len(materials) != 1:
+            raise ValueError("vector back owner triangles carry more than one material")
+        owner_record = dict(owner, material=int(materials[0]), packed_triangles=int(len(selected)))
     input_count = len(scene[0])
     spheres = np.zeros((0, 8), np.float32)
+    index_map = None
     if regions is not None:
+        index_map = {}
         pre_sphere_count = len(scene[0])
         scene, spheres = pack_sphere_regions(scene, original_indices, object_offset, regions,
             scale_m=float(config.get("scale_m", .025)), center_m=config.get("object_center_m", [0,0,.18]),
-            rotation=config.get("object_rotation"),response_lineage_out=response_lineage)
+            rotation=config.get("object_rotation"),response_lineage_out=response_lineage,
+            index_map_out=index_map)
         if fixtures is not None:
             fixture_triangle_offset -= pre_sphere_count - len(scene[0])
+    # Mesh sensors (studio_mesh_sensors): each sensor's subject ordinals, as
+    # packed rows of the final scene, in declaration order.
+    mesh_sensor_rows = None
+    if config.get("mesh_sensors") is not None:
+        from .studio_mesh_sensors import settings as mesh_sensor_settings, resolve_rows
+        sensors = mesh_sensor_settings(config)["multisensor"]
+        mesh_sensor_rows = [resolve_rows(sensors.ordinals(k), original_indices, object_offset, index_map).tolist()
+                            for k in range(len(sensors.sensors))]
     if fixtures is not None and prepare_sources:
         from .studio_native_emitters import native_emissive_sources, sampling_settings
         sampling=sampling_settings(config)
@@ -188,6 +222,10 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     stats = geometry_statistics(input_triangles=input_count, packed_triangles=len(scene[0]),
         sphere_count=len(spheres), policy=policy, budget=budget)
     stats['optical_outside_policy']=optical_outside_policy
+    if owner_record is not None:
+        stats['vector_back_owner'] = owner_record
+    if mesh_sensor_rows is not None:
+        stats['mesh_sensor_rows'] = mesh_sensor_rows
     if fixtures is not None:
         stats['fixture_triangle_offset'] = fixture_triangle_offset
         from .studio_native_emitters import VERSION

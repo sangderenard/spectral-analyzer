@@ -28,6 +28,11 @@ def tile_plan(config):
         return None
     if sample_target is None and "tiled" not in config and not custom and oversampling == 1 and resolution in (128,256,512,768,1024,2048,4096):
         return None
+    # A bare sensor's image is its mosaic (studio_bare_sensor.layout), not camera.resolution:
+    # it is tiled only when the job asks for tiles.
+    if (camera.get("optical_mode") == "bare-sensor" and sample_target is None and "tiled" not in config
+            and not custom and oversampling == 1):
+        return None
     if custom and not ("width" in camera and "height" in camera):
         raise ValueError("custom camera size requires both width and height")
     value = config.get("tiled", {"tile_size": 1024})

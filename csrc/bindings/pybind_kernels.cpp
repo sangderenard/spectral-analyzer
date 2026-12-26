@@ -2206,6 +2206,10 @@ struct PyRayTracer
             ri.color_flag    = cp ? cp[i] : 0u;
             ri.launch_time   = ltp ? ltp[i] : 0.0;
             ri.path_len      = has_initial_path ? initial_path_arr.data()[i] : 0.0;
+            /* A root launched here carries its differentials from launch; a ray
+             * handed over mid-path (path_len > 0) has no known tangent map and
+             * carries none (reception uses the free-space law for it). */
+            if (ri.path_len == 0.0) ray_intent_seed_differentials(ri);
             const uint8_t film_channel = static_cast<uint8_t>((ri.tag >> 60) & 0x3u);
             if (((ri.color_flag & 1u) != 0u) && film_channel == 1u)
                 ri.priority = 1.0e9f;
@@ -4163,6 +4167,9 @@ struct PyRayTracer
                 reception["geometric_power"] = r.geometric_power;
                 reception["diffracted_power"] = r.diffracted_power;
                 reception["evanescent_power"] = r.evanescent_power;
+                reception["tube_samples"] = r.tube_samples;
+                reception["tube_samples_mapped"] = r.tube_samples_mapped;
+                reception["tube_area_sum_m2"] = r.tube_area_sum_m2;
                 reception["shadow_line_fits"] = r.shadow_line_fits;
                 reception["shadow_line_bracket_hits"] = r.shadow_line_bracket_hits;
                 reception["shadow_line_offset_sum_m"] = r.shadow_line_offset_sum_m;
@@ -7735,6 +7742,9 @@ coordinates when its world origin has been moved by a calibrated optical
 boundary. It requires color_flags with the sensor bit set for every row.
 initial_path_len_m carries the optical length already traversed before the
 submitted origin, including a calibrated boundary transfer.
+A ray submitted with a positive initial path (for example one handed over
+mid-path) also seeds a declared ray-bundle tube at a coherent reception by
+the free-space law; one submitted at zero carries ray differentials.
 Call drain_records() to collect output records.)doc")
         .def("submit_emissive_triangles", &PyRayTracer::submit_emissive_triangles,
              py::arg("tri_ids"),
@@ -8354,7 +8364,11 @@ n_imag       : imaginary part (extinction coefficient; >0 = absorbing)
 context_kind : SCALE_CONTEXT_KIND_* — 0=RAY (default), 1=WAVE_HELMHOLTZ,
                2=THIN_LENS_TRANSFORM, 3=THICK_LENS_WAVE, 4=SPLINE_SURFACE,
                5=NEURAL_SURFACE, 6=NEURAL_VOLUMETRIC,
-               7=PARAMETRIC_LENS (CPU exact-conic group in a sphere).
+               7=PARAMETRIC_LENS (CPU exact-conic group in a sphere),
+               8=PARAMETRIC_PRISM (CPU exact planar prism in a sphere),
+               9=PARAMETRIC_GROUP (T2: places a registered PLENS
+               triangle group in the world; payload float64[14] =
+               [14949, group_id, origin(3), lens x(3), y(3), z(3)]).
                Selects the dispatch path the integrator takes inside the region.
                Stub-passthrough for kinds 3..6 right now.
 payload      : optional bytes/array carrying kind-specific parameters.
@@ -9872,6 +9886,7 @@ Uses staggered trilinear interpolation — phase-exact, no approximation.
     m.attr("SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC")   = (int)SCALE_CONTEXT_KIND_NEURAL_VOLUMETRIC;
     m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_LENS")     = (int)SCALE_CONTEXT_KIND_PARAMETRIC_LENS;
     m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_PRISM")    = (int)SCALE_CONTEXT_KIND_PARAMETRIC_PRISM;
+    m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_GROUP")    = (int)SCALE_CONTEXT_KIND_PARAMETRIC_GROUP;
     m.attr("RAY_INTERACTION_NON_DELTA") = RAY_INTERACTION_NON_DELTA;
     /* Triangle-group registry constants (used with register_tri_group). */
     m.attr("TRI_GROUP_ROLE_EMISSIVE")     = (int)TRI_GROUP_ROLE_EMISSIVE;

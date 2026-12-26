@@ -43,3 +43,21 @@ def test_population_replicates_and_mapping():
     assert img.shape == (2, 20, 1) and np.isclose(img.sum(), VectorBack.photon_weight(ev).sum() / 8)
     with pytest.raises(ValueError):
         VectorBack.from_mapping({**back.mapping(), "version": 2})
+
+
+def test_an_owned_back_reads_only_the_light_on_its_owner():
+    """A back that names its owner triangles accepts a photon only when the
+    record's material word (the packed id, as uint bits) is the material
+    the photograph resolved for those triangles."""
+    back = VectorBack((0, 0, 0), (0, 0, 1), (1, 0, 0), (1, 1), owner={"start": 4, "count": 12})
+    pts = [(0.1, 0.0, 0.0)] * 3
+    r = _records(pts, [(0, 0, 1)] * 3, [(0, 0, 1)] * 3, [550] * 3, [1] * 3)
+    r[:, 11] = np.array([5, 9, 5], np.uint32).view(np.float32)
+    with pytest.raises(ValueError):
+        back.accept(r, population=1)                 # not yet bound
+    back.bind_owner_material(5)
+    assert len(back.accept(r, population=1)) == 2
+    again = VectorBack.from_mapping(back.mapping())
+    assert again.owner == {"start": 4, "count": 12} and again.owner_material is None
+    with pytest.raises(ValueError):
+        VectorBack((0, 0, 0), (0, 0, 1), (1, 0, 0), (1, 1), owner={"start": 0})

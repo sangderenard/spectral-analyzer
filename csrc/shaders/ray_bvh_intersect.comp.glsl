@@ -393,10 +393,16 @@ void main() {
     }
 
     /* ── Hit: amplitude propagation ─────────────────────────────────────── */
-    float tot_len = path_len + best_t;
     vec3  hit_pos = pos + best_t * dir;
 
     int nb = min(n_bands, MAX_GPU_BANDS);
+    /* path_len is optical path length, by the CPU T1 rule: n*t at a resolved
+     * ray's own lane, and at reference lane 0 for fixed-band rays. */
+    int path_band = (color_meta & (1u << 14u)) != 0u
+        ? min(int((color_meta >> 8u) & 0x3fu), max(0, nb - 1)) : 0;
+    float path_n = (medium_mat >= 0 && nb > 0)
+        ? max(1.0, mat_field_at_frequency(medium_mat, path_band, spectral_frequency_hz, 7)) : 1.0;
+    float tot_len = path_len + path_n * best_t;
     for (int b = 0; b < nb; ++b) {
         float n_re = (medium_mat >= 0) ? mat_field_at_frequency(medium_mat, b, spectral_frequency_hz, 7) : 1.0;
         float n_im = (medium_mat >= 0) ? mat_field_at_frequency(medium_mat, b, spectral_frequency_hz, 8) : 0.0;
@@ -410,7 +416,7 @@ void main() {
         /* Backward rays (color_flag==1): no geometric spreading (importance sampling) */
         float spread   = ((color_flag & 1u) != 0u) ? 1.0 : 1.0 / (1.0 + tot_len);
         float amp_scale = atten * spread;
-        float phase     = -k_med * best_t;
+        float phase     = k_med * best_t;   /* exp(+i k n t), as T2/T4 */
         float cos_p     = cos(phase);
         float sin_p     = sin(phase);
         float re = amp_re[b];

@@ -339,17 +339,39 @@ def _sparse_sensor_regions(linear, spec):
 WHITE_BALANCE_MODES = ('as_shot', 'reference')
 
 
-def scene_white_lines(fixtures):
+def scene_white_lines(fixtures, *, band_cache=None):
     """The bare white of the scene's lit lamps in the three transport lines (650/550/450 nm):
     each named emitter record's unfiltered band power times its gain, summed. None when no
     named lamp is lit."""
     from camera_designer.studio_named_emitters import named_emitter, transport_band_power
+    band_cache = {} if band_cache is None else band_cache
     white = np.zeros(3)
     for record in ((fixtures or {}).get('emitter_profiles') or {}).get('records', []):
         gain = float(record.get('gain', 0.0))
         if gain > 0:
-            white += gain * np.asarray(transport_band_power(named_emitter(record['profile'])[0], [.650, .550, .450], None), float)
+            key = record['profile'], record.get('temperature_k')
+            if key not in band_cache:
+                source, _ = named_emitter(key[0], temperature_k=key[1])
+                band_cache[key] = transport_band_power(source, [.650, .550, .450])
+            white += gain * band_cache[key]
     return white if white.sum() > 0 else None
+
+
+def exposure_white_lines(timed_programs, *, band_cache=None):
+    """Use the same integrating camera intervals as the timed sensor exposure."""
+    band_cache = {} if band_cache is None else band_cache
+    white = np.zeros(3)
+    seconds = 0.0
+    for intervals, _ in timed_programs:
+        for interval in intervals:
+            if not interval['sensor_integrating']:
+                continue
+            duration = float(interval['t1']) - float(interval['t0'])
+            lines = scene_white_lines(interval, band_cache=band_cache)
+            if lines is not None:
+                white += duration * lines
+            seconds += duration
+    return white / seconds if seconds > 0 and white.sum() > 0 else None
 
 
 def _sensor_sum(accumulator, transport):
@@ -1090,7 +1112,11 @@ def run(payload: Path, config_path: Path, output: Path, *,
             'lenses': len(placed_lenses), 'prisms': len(placed_prisms),
             'apertures': len(placed_apertures),
             'wave_patches': len(aperture_graph.t4_descriptors) if aperture_graph else 0}
-    white_lines = scene_white_lines(config.get('fixtures')) if transport in ('fixed:3', 'fixed:4') else None  # authored gains, not the timed-exposure probe gains
+    white_lines = None
+    white_band_cache = {}
+    if transport in ('fixed:3', 'fixed:4'):
+        white_lines = (exposure_white_lines(timed_programs, band_cache=white_band_cache) if timed_frames is not None
+                       else scene_white_lines(config.get('fixtures')))
     if surface_transport is not None:geometry_stats['surface_transport']=surface_transport
     # Caustic photons replace the frozen forward-voxel read (studio_caustic_photons).
     from camera_designer.studio_caustic_photons import settings as caustic_settings, VERSION as CAUSTIC_VERSION
@@ -1312,6 +1338,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     timed_barrier.confirm_detector_integration_committed(slice_id)
             now = time.monotonic()
             done = slice_id + 1 == len(intervals)
+            native_white = (exposure_white_lines([(intervals[:slice_id + 1], None)], band_cache=white_band_cache)
+                            if timed_frames is not None and not done else white_lines)
             status = _snapshot(
                 None, output, digest, slice_id + 1, now-job_start,
                 job_start-preparation_start, ray_jobs, sensor_sites,
@@ -1319,7 +1347,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 film_response=film_response, display_params=display_params,
                 frame_elapsed=now-job_start, native_sensor_image=image,
                 native_camera=native_camera, native_geometry_stats=geometry_stats,
-                native_white_lines=white_lines)
+                native_white_lines=native_white)
             status['camera_estimator'] = 'native-t5'
             status['native_t5_slices'] = list(native_receipts)
             if timed_frames is not None:
@@ -1958,6 +1986,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 # term per light group weighted by its integrated gain, instead of per time slice.
                 from camera_designer.studio_static_light import BASIS, basis_declared, basis_frames, term_label
                 basis_terms = None
+                shutter_programs = timed_programs
                 if basis_declared(config):
                     if static_light is None:
                         raise ValueError('exposure_basis needs an exposure whose slices change only emitter gains')
@@ -2107,6 +2136,13 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     # A streamed exposure publishes whole loops only (their mean).
                     if done or (now - last_snapshot >= snapshot_seconds
                                 and (loop_end or exposure_loops.max_loops == 1)):
+                        if transport in ('fixed:3', 'fixed:4'):
+                            exposed = shutter_programs[:loop_index + 1]
+                            if not loop_end and basis_terms is None:
+                                exposed = [*exposed[:-1], (exposed[-1][0][:interval_index + 1], None)]
+                            exposed_white = exposure_white_lines(exposed, band_cache=white_band_cache)
+                            for lane in lane_records:
+                                lane['accumulator']._scene_white_lines = exposed_white
                         lane_statuses = []
                         for lane in lane_records[1:]:
                             lane_output = output / f"lane-{lane['index']:02d}"

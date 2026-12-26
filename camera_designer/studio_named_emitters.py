@@ -6,7 +6,7 @@ import json
 import math
 import numpy as np
 import yaml
-from material_db import EmissionProfile,HistogramSpread,profile_to_rgb
+from material_db import EmissionProfile,HistogramSpread,planck_spectral_radiance,profile_to_rgb
 
 ROOT=Path(__file__).resolve().parents[1]
 # The three laser lines (one per fixed:3 band: 633 red, 532 green, 405 blue) tag a lamp so every
@@ -14,7 +14,7 @@ ROOT=Path(__file__).resolve().parents[1]
 KEYS=('fluorescent_cool_white','fluorescent_warm_white','led_cool_white','led_warm_white',
       'laser_633nm_HeNe','laser_532nm_green','laser_405nm_violet',
       'laser_450nm_blue','laser_488nm_cyan','laser_594nm_amber','laser_650nm_red',
-      'studio_calibration_nir850','sodium_vapor_hps')
+      'studio_calibration_nir850','sodium_vapor_hps','tungsten_3200k')
 
 
 def filter_transmission(filter_rgb,wavelengths_nm):
@@ -26,15 +26,22 @@ def filter_transmission(filter_rgb,wavelengths_nm):
     return np.array([studio_material_weight(filter_rgb,nm) for nm in np.asarray(wavelengths_nm,float)])
 
 
-def named_emitter(key):
+def named_emitter(key, *, temperature_k=None):
     if key not in KEYS:raise ValueError('unknown named Studio emitter profile')
+    if temperature_k is not None and (key != 'tungsten_3200k' or isinstance(temperature_k, bool)
+            or not isinstance(temperature_k, (int, float)) or not math.isfinite(temperature_k)
+            or temperature_k <= 0):
+        raise ValueError('filament temperature requires a positive kelvin value on a tungsten emitter')
     wavelengths=np.arange(380.,901. if key=='studio_calibration_nir850' else 751.,1.)
-    if key.startswith('fluorescent_') or key in ('studio_calibration_nir850','sodium_vapor_hps'):
+    if key.startswith('fluorescent_') or key in ('studio_calibration_nir850','sodium_vapor_hps','tungsten_3200k'):
         path=ROOT/'configs'/'lights'/f'{key}.yaml';raw=path.read_bytes();definition=yaml.safe_load(raw)
         # Same normalized Gaussian-mixture law as original LightSpec sampling.
         spec=definition['spectrum']
         density=np.zeros_like(wavelengths)
-        if spec['type']=='gaussian_peaks':
+        if spec['type']=='planck':
+            temperature = spec['color_temperature_k'] if temperature_k is None else temperature_k
+            density=planck_spectral_radiance(float(temperature),wavelengths*1e-9)
+        elif spec['type']=='gaussian_peaks':
             for peak in spec['peaks']:
                 sigma=float(peak['fwhm_nm'])/(2*math.sqrt(2*math.log(2)))
                 density+=float(peak['weight'])/sum(float(x['weight']) for x in spec['peaks'])*np.exp(-.5*((wavelengths-float(peak['nm']))/sigma)**2)/(sigma*math.sqrt(2*math.pi))
@@ -167,10 +174,14 @@ def validate_named_emitter_refs(value,material_count):
     if len(value['records'])>material_count:raise ValueError('too many emitter references')
     result={}
     for reference in value['records']:
-        if not isinstance(reference,dict) or set(reference)!={'material','profile','revision','gain','filter'}:raise ValueError('invalid named emitter record')
+        fields = {'material','profile','revision','gain','filter'}
+        if not isinstance(reference,dict) or set(reference) not in (fields, fields | {'temperature_k'}):
+            raise ValueError('invalid named emitter record')
         material=reference['material']
         if type(material) is not int or not 0<=material<material_count or material in result:raise ValueError('invalid or repeated emitter material')
-        definition,_=named_emitter(reference['profile'])
+        if 'temperature_k' in reference and reference['temperature_k'] is None:
+            raise ValueError('missing filament temperature')
+        definition,_=named_emitter(reference['profile'], temperature_k=reference.get('temperature_k'))
         if reference['revision']!=definition['revision']:raise ValueError('named emitter revision changed; refresh authored profile before capture')
         gain=reference['gain']
         if isinstance(gain,bool) or not isinstance(gain,(int,float)) or not 0<=gain<=1e6:raise ValueError('invalid named emitter gain/filter')
@@ -183,7 +194,7 @@ def validate_named_emitter_refs(value,material_count):
 
 def named_source_material(reference,wavelengths_um,profile_database,surface=None):
     """Resolve original named source into shared profile/material native buffers."""
-    definition,native=named_emitter(reference['profile'])
+    definition,native=named_emitter(reference['profile'], temperature_k=reference.get('temperature_k'))
     if reference['revision']!=definition['revision']:raise ValueError('named emitter source revision mismatch')
     gain=float(reference['gain']);filter_rgb=None if reference['filter'] is None else np.asarray(reference['filter'],float)
     power=transport_band_power(definition,wavelengths_um,filter_rgb)*gain

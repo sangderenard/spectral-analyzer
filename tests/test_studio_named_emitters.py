@@ -36,6 +36,32 @@ def test_revision_and_duplicate_material_fail_closed():
     with pytest.raises(ValueError,match='repeated'):validate_named_emitter_refs({'version':1,'records':[a,a]},2)
 
 
+def test_camera_slice_filament_temperature_drives_transport_and_as_shot_white():
+    from camera_designer.marble_color_profile import response_matrix, sensor_to_linear_srgb
+    from camera_designer.marble_preview_worker import _timed_exposure_program, exposure_white_lines
+
+    cool = dict(ref('tungsten_3200k', gain=.25), temperature_k=2530.)
+    hot = dict(ref('tungsten_3200k'), temperature_k=3200.)
+    lines = []
+    for source in (cool, hot):
+        optical, shade, material, *_ = scene(source, [.65, .55, .45])
+        material_id = shade[0, 14:15].view(np.uint32)[0]
+        bands = material.reshape(-1, 32, 12)[material_id, :3, 5]
+        assert optical[0, 15:16].view(np.uint32)[0] & 1
+        lines.append(bands)
+    assert lines[0][0] / lines[0][2] > lines[1][0] / lines[1][2]
+    frames = [
+        dict(t0=0., t1=.2, emitter_profiles=dict(version=1, records=[cool])),
+        dict(t0=.2, t1=1., emitter_profiles=dict(version=1, records=[hot])),
+    ]
+    program = _timed_exposure_program(frames, {}, 1.)
+    white = exposure_white_lines([program])
+    np.testing.assert_allclose(white, .2 * lines[0] + .8 * lines[1], rtol=1e-6)
+    rgb, profile = sensor_to_linear_srgb((response_matrix() @ white)[None], white_lines=white)
+    np.testing.assert_allclose(rgb[0], np.full(3, rgb[0].mean()), rtol=1e-6)
+    assert profile['white_balance']['lines_650_550_450'] == white.tolist()
+
+
 def test_native_colour_is_not_peak_normalized():
     from material_db import profile_to_rgb
     for key in KEYS:
@@ -47,11 +73,10 @@ def test_native_colour_is_not_peak_normalized():
 def test_source_power_is_preserved_without_pdf_height_dimming():
     d={'wavelengths_nm':[380,750],'spectral_power':[1/370,1/370]}
     assert transport_band_power(d,[.45,.55,.65]).sum()==pytest.approx(3)
-    for key in KEYS[:-1]:
+    for key in KEYS:
         definition,_=named_emitter(key)
-        assert transport_band_power(definition,[.45,.55,.65]).sum()==pytest.approx(3)
-    definition,_=named_emitter(KEYS[-1])
-    assert transport_band_power(definition,[.65,.55,.45,.59,.365,.395,.85,.94]).sum()==pytest.approx(8)
+        wavelengths = [.65,.55,.45,.59,.365,.395,.85,.94] if key == 'studio_calibration_nir850' else [.45,.55,.65]
+        assert transport_band_power(definition,wavelengths).sum()==pytest.approx(len(wavelengths))
 
 @pytest.mark.parametrize('key',KEYS)
 def test_original_native_triangle_emitter_samples_named_power(key):

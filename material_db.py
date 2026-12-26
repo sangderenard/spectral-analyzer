@@ -1307,6 +1307,17 @@ def profile_to_rgb(profile: Any, *, clamp_negative: bool = True) -> np.ndarray:
     return np.maximum(rgb, 0) if clamp_negative else rgb
 
 
+def planck_spectral_radiance(temperature_k, wavelength_m):
+    """Blackbody spectral radiance per metre at the given wavelengths."""
+    planck = 6.62607015e-34
+    light_speed = 299792458.0
+    boltzmann = 1.380649e-23
+    wavelength_m = np.asarray(wavelength_m, dtype=np.float64)
+    numerator = 2.0 * planck * light_speed**2 / wavelength_m**5
+    exponent = np.clip(planck * light_speed / (wavelength_m * boltzmann * temperature_k), 0.0, 200.0)
+    return numerator / np.maximum(np.expm1(exponent), 1e-30)
+
+
 def profile_to_radiance(profile: Any) -> float:
     """Compute physical visible radiance from an EmissionProfile.
 
@@ -1319,11 +1330,6 @@ def profile_to_radiance(profile: Any) -> float:
     Returns:
         Visible radiance in W/(m³·sr) — integrated Planck function (NOT normalized)
     """
-    # Physical constants
-    PLANCK_H = 6.62607015e-34      # J·s
-    LIGHT_C = 299792458.0          # m/s
-    BOLTZMANN_K = 1.380649e-23     # J/K
-
     model = getattr(profile, 'emission_model', "")
 
     # ── Blackbody model: raw Planck integration ───────────────────────────────
@@ -1334,14 +1340,7 @@ def profile_to_radiance(profile: Any) -> float:
         if T_K <= 0.0:
             return float(np.float32(0.0))
         
-        # Planck spectral radiance L_λ(λ,T) = (2hc²/λ⁵) / (exp(hc/λk_BT) - 1)
-        wl_m = _WL_NM * 1e-9
-        numerator = 2.0 * PLANCK_H * LIGHT_C**2 / (wl_m**5)
-        exponent = (PLANCK_H * LIGHT_C) / (wl_m * BOLTZMANN_K * T_K)
-        exponent = np.clip(exponent, 0.0, 200.0)
-        denominator = np.expm1(exponent)
-        denominator = np.maximum(denominator, 1e-30)
-        L_lambda = numerator / denominator  # W/(m³·sr)
+        L_lambda = planck_spectral_radiance(T_K, _WL_NM * 1e-9)
         
         # Integrate visible spectrum weighted by CIE Y
         # NO normalization: use raw integrated value for shader calibration

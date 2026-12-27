@@ -26,6 +26,7 @@ uniform float uLayer;          // this layer's centre, 0..1 up the box's third a
 uniform mat4 uSkyView;         // house -> the straight-down picture's clip space
 uniform sampler2DArrayShadow uSkyDepth;   // layer 0 of the house's sky depth array
 uniform float uSkyStep;        // metres between the 25 sky samples
+uniform bool uSkipSkyOcclusion; // fill the box with open sky without reading sky depth
 uniform sampler2DArray uLampShadows;
 uniform int uShadowedLamps;    // 0: no lamp's shadow pictures are read
 uniform vec2 uShadowPlanes;    // near, far of the shadow pictures, metres
@@ -91,15 +92,19 @@ void main() {
         weight += w;
     }
 
-    float sky = 0.0;
-    for (int a = -2; a <= 2; ++a) {
-        for (int b = -2; b <= 2; ++b) {
-            // 0.35 m up: a cell lying on a roof or on open ground still sees the sky.
-            vec4 clip = uSkyView * vec4(at + vec3(float(a) * uSkyStep, 0.35, float(b) * uSkyStep), 1.0);
-            sky += texture(uSkyDepth, vec4(clip.xy * 0.5 + 0.5, 0.0, clip.z * 0.5 + 0.5));
+    float sky = 1.0;
+    if (!uSkipSkyOcclusion) {
+        sky = 0.0;
+        for (int a = -2; a <= 2; ++a) {
+            for (int b = -2; b <= 2; ++b) {
+                // 0.35 m up: a cell lying on a roof or on open ground still sees the sky.
+                vec4 clip = uSkyView * vec4(at + vec3(float(a) * uSkyStep, 0.35, float(b) * uSkyStep), 1.0);
+                sky += texture(uSkyDepth, vec4(clip.xy * 0.5 + 0.5, 0.0, clip.z * 0.5 + 0.5));
+            }
         }
+        sky = max(sky / 25.0, 0.04);
     }
 
-    LampLight = vec4(sum, max(sky / 25.0, 0.04));
+    LampLight = vec4(sum, sky);
     LampAim = vec4(weight > 0.0 ? aim / weight : vec3(0.0), 0.0);
 }

@@ -13,6 +13,59 @@ from camera_designer.studio_t5_scene import create_native_t5_tracer, render_nati
 native = pytest.importorskip("_spectral_kernels")
 
 
+def test_native_analytical_pupil_rays_cross_the_requested_focus_plane():
+    wavelengths = np.array([.65, .55, .45])
+    frequency = 299792458. / (wavelengths * 1e-6)
+    triangle = np.array([[[0., -.5, -.5], [0., .5, -.5], [0., -.5, .5]]])
+    zeros = np.zeros((1, 3))
+    ids, materials, _ = per_tri_spectral_to_mat_buf(
+        zeros, zeros, zeros, frequency, emission_bands=np.ones((1, 3)))
+    geom = np.zeros((1, 16), np.float32)
+    geom[0, :3] = triangle[0, 0]
+    geom[0, 4:7] = triangle[0, 1] - triangle[0, 0]
+    geom[0, 8:11] = triangle[0, 2] - triangle[0, 0]
+    geom[0, 12] = 1.
+    geom[0, 15] = np.asarray([MAT_FLAG_EMISSIVE], np.uint32).view(np.float32)[0]
+    shade = np.zeros((1, 16), np.float32)
+    shade[0, 14] = ids.astype(np.uint32).view(np.float32)[0]
+    scene = (geom, shade, materials, triangle, (), {},
+             (np.array([-.1, -1., -1.]), np.array([6., 1., 1.])), ())
+    eye = np.array([4.9, 0., 0.])
+    camera = {
+        "eye_m": eye, "target_m": [0., 0., 0.],
+        "fov_degrees": np.rad2deg(2. * np.arctan(.05)),
+        "focal_length_m": .5, "aperture_radius_m": .0625,
+    }
+
+    def sample(optical_mode, focus_distance):
+        tracer = create_native_t5_tracer(
+            scene, wavelengths, camera={
+                **camera, "optical_mode": optical_mode, "focus_distance_m": focus_distance,
+            }, sensor_resolution=4, aperture_samples=3)
+        try:
+            return tracer.sample_sensor_sweep(max_bounces=1, aperture_samples=3, seed=1)
+        finally:
+            tracer.stop_pipeline()
+
+    far = sample("analytical", 4.9)
+    near = sample("analytical", 2.45)
+    assert far["directions"].shape == (48, 3)
+    assert not np.allclose(far["directions"], near["directions"])
+    np.testing.assert_array_equal(far["film_yz"], near["film_yz"])
+    np.testing.assert_array_equal(far["pixels"], near["pixels"])
+    for focus, rays in ((4.9, far), (2.45, near)):
+        origins, directions = rays["origins"], rays["directions"]
+        plane_x = eye[0] - focus
+        intersection = origins + directions * ((plane_x - origins[:, 0]) / directions[:, 0])[:, None]
+        # For this pose the film axes are world +Z and +Y.
+        expected = -rays["film_yz"][:, ::-1] * (focus / camera["focal_length_m"])
+        np.testing.assert_allclose(intersection[:, 1:], expected, atol=1e-7)
+
+    cone_far = sample("aperture-cone", 4.9)
+    cone_near = sample("aperture-cone", 2.45)
+    np.testing.assert_array_equal(cone_far["directions"], cone_near["directions"])
+
+
 def test_native_sensor_ray_keeps_film_site_after_origin_is_mapped():
     frequency = np.array([299792458. / 550e-9])
     zeros = np.zeros((1, 1))

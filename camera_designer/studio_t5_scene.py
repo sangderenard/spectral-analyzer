@@ -102,6 +102,7 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
     world frame as the authored T2 and T4 contexts. The caller owns T5 dispatch.
     """
     import _spectral_kernels as native
+    from bdpt_integrator import CAMERA_MODE_THIN_LENS_GEOMETRIC
     from .studio_optical_elements import scene_with_lens_proxies
 
     placed_t2 = (*placed_lenses, *placed_prisms)
@@ -109,6 +110,7 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
     native_scene = scene_with_lens_proxies(scene, placed_t2)
     inputs = native_t5_scene_inputs(native_scene, wavelengths_um, spheres)
     sensor_ids = None
+    focus_descriptor = {}
     if camera is not None:
         if sensor_resolution is None or not 1 <= int(sensor_resolution) <= 4096:
             raise ValueError("native Studio camera needs a bounded sensor resolution")
@@ -135,6 +137,20 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
         right = np.cross(forward, up)
         right /= np.linalg.norm(right)
         up = np.cross(right, forward)
+        if camera.get("optical_mode") == "analytical" and "focus_distance_m" in camera:
+            focus_distance = float(camera["focus_distance_m"])
+            if not np.isfinite(focus_distance) or focus_distance <= 0.0:
+                raise ValueError("native Studio analytical camera needs a positive focus distance")
+            if (camera.get("lens_projection", "rectilinear") != "rectilinear"
+                    or any(camera.get("tilt_shift", (0., 0.)))
+                    or any(camera.get("lens_tilt", (0., 0.)))
+                    or camera.get("aperture_blades", 0)):
+                raise ValueError("native Studio analytical focus requires a rectilinear camera with a circular pupil")
+            focus_descriptor = {
+                "camera_mode": CAMERA_MODE_THIN_LENS_GEOMETRIC,
+                "effective_focal_m": focal,
+                "focus_distance_m": focus_distance,
+            }
         half = focal * np.tan(np.deg2rad(fov) * .5)
         center = eye - focal * forward
         corners = np.asarray((center - half * right - half * up,
@@ -214,6 +230,7 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
                     "pixel_stream_divisor": 1, "pixel_stream_phase": 0,
                     "pixel_stream_phase_from_seed": 0,
                     "aperture_stop_group_id": -1,
+                    **focus_descriptor,
                 })
             tracer.configure_sensor_image(
                 float(center[0]), float(half), float(half), int(sensor_resolution),

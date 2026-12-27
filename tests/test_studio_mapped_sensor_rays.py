@@ -57,8 +57,9 @@ def test_native_analytical_pupil_rays_cross_the_requested_focus_plane():
         origins, directions = rays["origins"], rays["directions"]
         plane_x = eye[0] - focus
         intersection = origins + directions * ((plane_x - origins[:, 0]) / directions[:, 0])[:, None]
-        # For this pose the film axes are world +Z and +Y.
-        expected = -rays["film_yz"][:, ::-1] * (focus / camera["focal_length_m"])
+        # For this pose the film axes are world -Z and +Y.
+        film_right, film_up = rays["film_yz"].T
+        expected = np.column_stack((-film_up, film_right)) * (focus / camera["focal_length_m"])
         np.testing.assert_allclose(intersection[:, 1:], expected, atol=1e-7)
 
     cone_far = sample("aperture-cone", 4.9)

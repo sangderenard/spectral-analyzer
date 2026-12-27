@@ -76,7 +76,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     if type(camera_visible) is not bool:
         raise ValueError("camera_visible must be boolean")
     compound_camera = camera.get("optical_mode", "analytical") in (
-        "compound-four-group", "compound-manifest-four-group")
+        "compound-four-group", "compound-manifest-four-group", "compound-prescription")
     if compound_camera:
         # The analytical housing puts a pupil at the front vertex. Its shell
         # blocks valid off-axis exits from the four-group physical lens.
@@ -250,7 +250,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         "eye_m": list(map(float, eye)), "target_m": list(map(float, target)),
         "pupil_radius_m": float(preset.aperture_stop.r_outer),
         "front_clearance_m": float(preset.aperture_stop.thickness_m),
-        "optics": ("solved four-group exact spectral conics; per-frame physical film focus"
+        "optics": ("exact spectral conics; per-frame physical film focus"
                    if compound_camera else
                    "analytical thin lens; native nonrefractive housing behind pupil"),
         "housing_visible": camera_visible,

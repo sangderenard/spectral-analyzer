@@ -632,10 +632,14 @@ def _snapshot(accumulator, output: Path, digest: str, epoch: int,
                       else "fixed:1@587.5618nm"),
         "camera": ("Spectral native T5 pixel-cone sensor"
                    if native_sensor_image is not None else
-                   "Spectral exact four-group compound lens"
+                   "Spectral exact compound lens"
                    if getattr(accumulator, '_compound_lens_spec', None) is not None
                    else "Spectral analytical thin lens"),
     }
+    optical = getattr(accumulator, "_compound_lens_spec", None)
+    if optical is not None:
+        status["compound_optics"] = {key: value for key, value in optical.items()
+                                     if key != "payload"}
     if getattr(accumulator, "_has_rod_bundle", False):
         from camera_designer.studio_rod_bundle_gpu import read_bundle_failures
         failed=read_bundle_failures(accumulator._ssbo_regions,accumulator._n_regions)
@@ -1758,13 +1762,19 @@ def run(payload: Path, config_path: Path, output: Path, *,
         sensor_spheres = lane['spheres'] if lane is not None else sphere_regions
         sensor_stats = lane['stats'] if lane is not None else geometry_stats
         optical_mode = frame_camera.get('optical_mode', 'analytical')
-        if optical_mode not in ('analytical', 'compound-four-group', 'compound-manifest-four-group', 'bare-sensor'):
+        if optical_mode not in ('analytical', 'compound-four-group', 'compound-manifest-four-group', 'compound-prescription', 'bare-sensor'):
             raise ValueError('unsupported Studio optical_mode')
         compound_lens_spec = None
-        if optical_mode in ('compound-four-group', 'compound-manifest-four-group'):
+        if optical_mode in ('compound-four-group', 'compound-manifest-four-group', 'compound-prescription'):
             if sensor_transport != 'fixed:3' or response_requested:
                 raise ValueError('compound camera currently requires ordinary fixed:3 photo transport')
-            if optical_mode == 'compound-manifest-four-group':
+            if optical_mode == 'compound-prescription':
+                from camera_designer.studio_compound_sensor import prescription_camera
+                compound_lens_spec = prescription_camera(
+                    (.650, .550, .450), frame_camera['focus_distance_m'],
+                    frame_camera['aperture_radius_m'], frame_camera['prescription'],
+                    frame_camera.get('film_width_m', .0336))
+            elif optical_mode == 'compound-manifest-four-group':
                 from camera_designer.studio_compound_sensor import manifest_four_group_camera
                 compound_lens_spec = manifest_four_group_camera(
                     (.650, .550, .450), frame_camera['focus_distance_m'],

@@ -80,6 +80,43 @@ def _film_camera(lens, wavelengths: np.ndarray, distance: float,
                 focus_distance_m=distance)
 
 
+def prescription_camera(wavelengths_um, focus_distance_m: float,
+                        aperture_radius_m: float, prescription: dict, film_width_m: float = .0336) -> dict:
+    """Load a refractive prescription into the existing spectral film camera."""
+    from camera_designer.compound_optics import ConicSurface
+    from camera_designer.lens_prescription import Prescription
+
+    wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
+    distance = float(focus_distance_m)
+    if wavelengths.size != 3 or not np.all(np.isfinite(wavelengths) & (wavelengths > 0)):
+        raise ValueError("the Studio compound camera requires fixed:3 wavelength lanes")
+    if not np.isfinite(distance) or distance < .10:
+        raise ValueError("compound focus distance must be at least 0.10 m")
+
+    optic = Prescription.from_dict(prescription)
+    if len(optic.surfaces) > 24 or any(
+            surface.mirror or surface.obscuration or surface.semi_diameter <= 0
+            or not np.isfinite(surface.semi_diameter) or surface.thickness <= 0
+            for surface in optic.surfaces):
+        raise ValueError("Studio requires a clear, sequential refractive prescription of at most 24 surfaces")
+    lens = optic.compound_lens()
+    previous = np.ones(wavelengths.size)
+    for i, element in enumerate(lens.elements):
+        if isinstance(element, ConicSurface):
+            current = np.array([optic.index_after(i, wave) for wave in wavelengths])
+            element.n_before_spectral = previous
+            element.n_after_spectral = current
+            previous = current
+
+    result = _film_camera(lens, wavelengths, distance, aperture_radius_m)
+    film_width = float(film_width_m)
+    scene_half_angle = np.arctan(film_width / (np.sqrt(2) * lens.f_eff))
+    if not np.isfinite(film_width) or film_width <= 0 or scene_half_angle > optic.field_half_angle_rad:
+        raise ValueError("film gate exceeds the field of the prescription")
+    result.update(source=optic.key, film_width=film_width,
+                  f_number=float(lens.f_eff / (2 * lens.entrance_pupil[1])))
+    return result
+
 def manifest_four_group_camera(wavelengths_um, focus_distance_m: float,
                                aperture_radius_m: float, zoom: float,
                                glass: str = "BK7") -> dict:

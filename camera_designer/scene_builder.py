@@ -855,7 +855,8 @@ def _collect_optical_geometry(
 
     _body_bv, _body_bn = _triangulate_box_shell_walls(
         _bx, _by, _body_z_front, _body_z_back,
-        port_r=_body_port_r, n_div=32, resolved_port=camera_frame is not None)
+        port_r=_body_port_r if include_camera_geometry else 0.0, n_div=32,
+        resolved_port=camera_frame is not None and include_camera_geometry)
     if len(_body_bv) > 0:
         _n_new = len(_body_bv)
         all_verts.append(_body_bv);   all_normals.append(_body_bn)

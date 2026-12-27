@@ -23955,6 +23955,25 @@ int ray_pipeline_submit_sensor_sweep(RayPipelineState* ps,
     if (!(target_r > 0.0) || !std::isfinite(target_x) || !std::isfinite(target_y) || !std::isfinite(target_z))
         return 0;
 
+    // The sweep owns one configured film/pupil pose. Only an explicitly
+    // registered, unambiguous thin-lens camera supplies a focus plane.
+    const CameraSensorDesc* focus_camera = nullptr;
+    if (target_mode == 0) {
+        for (size_t group = 0; group < ps->st->tri_groups.size(); ++group) {
+            if (!(ps->st->tri_groups[group].role_bits & TRI_GROUP_ROLE_SENSOR)
+                || !ps->st->tri_group_has_camera[group])
+                continue;
+            const auto& camera = ps->st->tri_group_camera[group];
+            if (focus_camera || camera.camera_mode != CAMERA_MODE_THIN_LENS_GEOMETRIC
+                || !std::isfinite(camera.focus_distance_m) || camera.focus_distance_m <= 0.0
+                || !std::isfinite(camera.effective_focal_m) || camera.effective_focal_m <= 0.0) {
+                focus_camera = nullptr;
+                break;
+            }
+            focus_camera = &camera;
+        }
+    }
+
     auto aperture_sample_at = [&](int ap_idx, double& dx, double& dy, double& au, double& av) {
         dx = dy = 0.0;
         au = av = 0.5;
@@ -24127,10 +24146,21 @@ int ray_pipeline_submit_sensor_sweep(RayPipelineState* ps,
         aperture_sample_at(ap_idx, ap_dx, ap_dy, ap_u, ap_v);
         const V3d aperture_right(ps->aperture_right[0], ps->aperture_right[1], ps->aperture_right[2]);
         const V3d aperture_up(ps->aperture_up[0], ps->aperture_up[1], ps->aperture_up[2]);
-        V3d target = V3d(target_x, target_y, target_z)
+        const V3d aperture_center(target_x, target_y, target_z);
+        const V3d target = aperture_center
                    + aperture_right * (target_r * ap_dx)
                    + aperture_up * (target_r * ap_dy);
         V3d dir = (target_mode == 1) ? (pos - target) : (target - pos);
+        if (focus_camera) {
+            // Studio's rectilinear analytical rule intersects the axial focus
+            // plane along the chief ray, then aims from the sampled pupil.
+            // Native film coordinates are behind the pupil, hence the sign.
+            const V3d forward(focus_camera->fwd[0], focus_camera->fwd[1], focus_camera->fwd[2]);
+            const V3d chief_ray = forward
+                - (sensor_right * y + sensor_up * z) / focus_camera->effective_focal_m;
+            dir = aperture_center + chief_ray * focus_camera->focus_distance_m - target;
+            pos = target;
+        }
         if (dir.squaredNorm() <= 1e-24)
             dir = V3d(-1.0, 0.0, 0.0);
         else

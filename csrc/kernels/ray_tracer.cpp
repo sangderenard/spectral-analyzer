@@ -23576,9 +23576,11 @@ int ray_pipeline_submit_emissive_triangles(
              * launches many stratified samples, so assign them round-robin to
              * bands and compensate by nb.  The expectation is the original
              * full spectrum, while each path retains its exact band IOR. */
-            const int sampled_band = static_cast<int>(seq++ % static_cast<uint64_t>(nb));
+            const uint64_t spectral_ordinal = seq++;
+            const int sampled_band = static_cast<int>(spectral_ordinal % static_cast<uint64_t>(nb));
             RayIntent ri{};
-            const uint32_t spectral_sample_id = rt_spectral_sample_id(seq);
+            const uint32_t spectral_sample_id = rt_spectral_sample_id(
+                st.spectral_lut_cache.enabled ? spectral_ordinal / nb : seq);
             if (st.spectral_lut_cache.enabled) {
                 const uint64_t spectral_key = rt_spectral_cache_key(
                     sampled_band, spectral_sample_id);

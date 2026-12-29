@@ -1155,6 +1155,28 @@ def run(payload: Path, config_path: Path, output: Path, *,
         white_lines = (exposure_white_lines(timed_programs, band_cache=white_band_cache) if timed_frames is not None
                        else scene_white_lines(config.get('fixtures')))
     if surface_transport is not None:geometry_stats['surface_transport']=surface_transport
+    direct_lighting_mis = config.get("direct_lighting_mis", False)
+    manifold_nee = config.get("manifold_nee", False)
+    if type(direct_lighting_mis) is not bool:
+        raise ValueError("Studio direct_lighting_mis must be a boolean")
+    if type(manifold_nee) is not bool:
+        raise ValueError("Studio manifold_nee must be a boolean")
+    if direct_lighting_mis or manifold_nee:
+        if (transport != "fixed:3" or camera_estimator != "gpu-caustic"
+                or surface_transport is None or not geometry_stats.get("emissive_sampling")
+                or cooperative or lane_cameras is not None
+                or response_requested or receive_light_field):
+            raise ValueError("Studio lighting experiments need the corrected fixed-three camera and native area emitters")
+    if direct_lighting_mis:
+        geometry_stats["direct_lighting_mis"] = "power-heuristic-v1"
+    if manifold_nee:
+        if (config.get("caustic_photons", False) is not False or config.get("region_media") is not None
+                or config.get("live") or dynamic_scene_receiver is not None
+                or placed_lenses or placed_prisms or placed_apertures):
+            raise ValueError("Manifold NEE requires a static scene without a photon gather")
+        from camera_designer.studio_manifold_nee import validate_parallel_medium
+        validate_parallel_medium(vertices, config.get("boundary_media"))
+        geometry_stats["manifold_nee"] = "parallel-slab-transmission-v1"
     # Caustic photons replace the frozen forward-voxel read (studio_caustic_photons).
     from camera_designer.studio_caustic_photons import settings as caustic_settings, VERSION as CAUSTIC_VERSION
     native_optics = bool(placed_lenses or placed_prisms or placed_apertures)
@@ -1164,7 +1186,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
         and lane_cameras is None and not receive_light_field and not response_requested)
     # A timed exposure re-bakes the map in every slice from that slice's emitters
     # (_dispatch_timed_sensor_lanes rebake), so its single lane gathers light of its own time.
-    caustic_options=caustic_settings(config,default_on=caustic_eligible)
+    caustic_options=caustic_settings(config,default_on=caustic_eligible and not manifold_nee)
     if native_optics and (not caustic_eligible or caustic_options is None):
         raise ValueError('placed Studio optics require one fixed:3 caustic photon photograph')
     if native_optics and caustic_options['spectrum'] != 'band-lines':
@@ -1837,6 +1859,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
             pixel_interest=(None if pixel_interest_options is None or lane is not None else
                             PixelInterest(*((width, height) if window else (sensor_width, sensor_height)))),
             sky_environment=sky_environment,
+            direct_lighting_mis=direct_lighting_mis,
+            manifold_nee=manifold_nee,
             **({"light_field_information":response_owner} if response_owner is not None else {}),
         )
         if response_requested:sensor_state['response_camera_accumulator']=accumulator
@@ -2363,6 +2387,10 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     done = (now - frame_start >= seconds or
                             (max_epochs is not None and frame_epochs >= max_epochs))
                 if cooperative_pump is not None or tiles:done=done and accumulator._pass>=1 and accumulator._row_off==0
+                if done and manifold_nee:
+                    glFinish()
+                    now = time.monotonic()
+                    geometry_stats["manifold_connections"] = accumulator.manifold_connection_stats()
                 if tiles and not done and now - last_snapshot >= snapshot_seconds:
                     # The UI receives queue progress, not a costly full-tile
                     # readback/tonemap that it cannot display as the final image.

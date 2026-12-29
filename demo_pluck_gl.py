@@ -10462,7 +10462,8 @@ class SensorAccumulator:
                  sensor_origin: tuple[int, int] = (0, 0),
                  volume_extinction=None,surface_transport=None,camera_interval_observer=None,field_continuation=False,light_field_information=None,
                  compound_lens_spec=None, projection="rectilinear", caustic_photons=None, wave_route=None,
-                 bare_sensor_payload=None, pixel_interest=None, sky_environment=None):
+                 bare_sensor_payload=None, pixel_interest=None, sky_environment=None,
+                 direct_lighting_mis=False, manifold_nee=False):
         (self._w, self._h), self._full_sensor_size, self._sensor_origin = _sensor_tile_coordinates(
             sensor_w, sensor_h, full_sensor_size, sensor_origin)
         # Borrow the prebuilt field; its owner outlives every camera accumulator.
@@ -10546,6 +10547,15 @@ class SensorAccumulator:
         if sky_environment is not None:
             from camera_designer.studio_sky_boundary import with_sky_boundary
             sensor_shader_source = with_sky_boundary(sensor_shader_source)
+        self._manifold_stats = 0
+        self._direct_lighting_mis = direct_lighting_mis
+        self._nee_pdf_word = 0
+        if direct_lighting_mis:
+            from camera_designer.studio_direct_mis import with_direct_mis
+            sensor_shader_source = with_direct_mis(sensor_shader_source)
+        if manifold_nee:
+            from camera_designer.studio_manifold_nee import with_manifold_nee
+            sensor_shader_source = with_manifold_nee(sensor_shader_source)
         self._sensor_shader_source = sensor_shader_source
         self._tile_sampling = full_sensor_size is not None
         import math
@@ -10711,6 +10721,12 @@ class SensorAccumulator:
             self._active = False
         else:
             print(f"  [SensorAccumulator] compute shader linked OK  {self._w}x{self._h}  rows_per_frame={self._rows_per_frame}", flush=True)
+        if self._active and manifold_nee:
+            from OpenGL.GL import glGenBuffers, glBindBuffer, glBufferData, GL_SHADER_STORAGE_BUFFER, GL_DYNAMIC_DRAW
+            self._manifold_stats = int(glGenBuffers(1))
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, self._manifold_stats)
+            glBufferData(GL_SHADER_STORAGE_BUFFER, 56, np.zeros(14, np.uint32), GL_DYNAMIC_DRAW)
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
         if self._active and sky_environment is not None:
             from camera_designer.studio_sky_boundary import upload
             spectrum, self._sky_azimuth = sky_environment
@@ -10751,8 +10767,15 @@ class SensorAccumulator:
             raise ValueError("NEE records must match the declared source count")
         # Camera-only: the declared emitter laws follow the roots (uEmitterLawRow).
         self._nee_law_row = -1 if law_rows is None or not len(records) else len(records)
+        root_records = records
         if law_rows is not None and len(records):
             records = np.ascontiguousarray(np.vstack([records, law_rows]), np.float32)
+        if self._direct_lighting_mis:
+            if not self._nee_area_sources or not len(root_records):
+                raise ValueError("Studio MIS requires the native area emitter camera view")
+            from camera_designer.studio_direct_mis import light_area_pdf_rows
+            self._nee_pdf_word = records.size
+            records = np.vstack((records, light_area_pdf_rows(root_records, len(area_scene[0]))))
         if not int(original_buffer):
             raise ValueError("NEE integration needs the original forward source buffer")
         self._ssbo_sources_original = int(original_buffer)
@@ -11182,6 +11205,8 @@ class SensorAccumulator:
                 raise OverflowError("sample evidence count requires reset")
             self._sample_evidence.bind_sensor()
         glUseProgram(self._prog)
+        if self._manifold_stats:
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 20, self._manifold_stats)
         if self._volume_extinction is not None:
             from camera_designer.studio_volume_extinction import bind as bind_volume
             bind_volume(self._volume_extinction, self._prog)
@@ -11240,6 +11265,8 @@ class SensorAccumulator:
         _u1i(b'uSourceCount',     self._nee_source_count)
         _u1i(b'uNEEFullSpectrum', int(full_spectrum_nee))
         _u1i(b'uNEEAreaSources', int(self._nee_area_sources))
+        if self._direct_lighting_mis:
+            _u1i(b'uStudioLightPdfWord', self._nee_pdf_word)
         # Declared emitter laws ride on the camera-only NEE view; without it every emitter is
         # evaluated as the Lambertian surface it was before laws were declared.
         _u1i(b'uEmitterLawRow', self._nee_law_row + 1 if (full_spectrum_nee and self._nee_area_sources) else 0)
@@ -11414,6 +11441,16 @@ class SensorAccumulator:
         # state, so the blit must not double-multiply by a compounded factor.
         self._decay_total = 1.0
 
+    def manifold_connection_stats(self):
+        from OpenGL.GL import glBindBuffer, glGetBufferSubData, GL_SHADER_STORAGE_BUFFER
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, self._manifold_stats)
+        counts = np.frombuffer(glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 56), np.uint32)
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
+        return {key: int(value) for key, value in zip(
+            ("receivers", "entered", "two_planes", "transmitted", "converged", "visible",
+             "missed_interface", "untagged_hit", "nonparallel_hit", "medium_mismatch",
+             "failed_transmission", "bad_exit_direction", "bad_exit_distance", "absorbed"), counts)}
+
     def destroy(self):
         from OpenGL.GL import glDeleteTextures, glDeleteProgram, glDeleteBuffers
         if getattr(self, '_light_field_information', None) is not None:
@@ -11436,6 +11473,9 @@ class SensorAccumulator:
         if self._sky_texture:
             glDeleteTextures([self._sky_texture])
             self._sky_texture = 0
+        if self._manifold_stats:
+            glDeleteBuffers(1, [self._manifold_stats])
+            self._manifold_stats = 0
         if self._prog:
             glDeleteProgram(self._prog)
             self._prog = 0

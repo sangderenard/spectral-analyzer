@@ -630,7 +630,8 @@ def _native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, *,
         # remaining axes are (right, up); Studio photos are (down, right).
         image = image.transpose(1, 0, 2).copy()
         receipt = {'emitter_roots': len(active), 'sensor_roots': submitted,
-                   't5_fired': int(latch['t5_fired'])}
+                   't5_fired': int(latch['t5_fired']),
+                   'overflow': {name: int(count) for name, count in tracer.get_bdpt_overflow().items()}}
         if coverage is not None:
             receipt['calibrated_boundary'] = {
                 'schema': 'studio-point-camera-sensor-v1',

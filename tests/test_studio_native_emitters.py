@@ -117,6 +117,9 @@ def test_t5_replay_uses_linear_root_beta_and_native_launch_point(monkeypatch):
         def get_bdpt_latch_state(self):
             return {'t5_fired': 1}
 
+        def get_bdpt_overflow(self):
+            return {'connections': 17}
+
         def get_sensor_image_linear(self):
             return np.zeros((1, 1, 3), np.float32)
 
@@ -130,6 +133,7 @@ def test_t5_replay_uses_linear_root_beta_and_native_launch_point(monkeypatch):
         camera={}, sensor_resolution=1, film_response={}, max_bounces=1,
         exposure_weight=1., seed=42)
     assert receipt['emitter_roots'] == 1 and receipt['t5_fired'] == 1
+    assert receipt['overflow'] == {'connections': 17}
     np.testing.assert_allclose(captured['origins'][0], [2e-7, 0., 0.], atol=1e-15)
     np.testing.assert_allclose(captured['amplitudes'][0], [root[0, 10], 0., 0.], atol=0.)
 

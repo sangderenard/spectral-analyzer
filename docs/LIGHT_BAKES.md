@@ -2,7 +2,7 @@
 
 A light bake is a folder that keeps every ray traced through a bench, so a picture can be resumed, redrawn from
 another camera, recoloured or handed to another program without tracing again. Code: `camera_designer/light_bake.py`
-(save, resume, draw), `camera_designer/light_bake_export.py` (USD, glTF, TIFF), `camera_designer/beam_diagram.py`
+(save, resume, draw), `camera_designer/light_bake_picture.py` (finished pictures), `camera_designer/light_bake_export.py` (USD, glTF, TIFF), `camera_designer/beam_diagram.py`
 (the drawing laws). Schema name: `light-bake-v1`.
 
 ```
@@ -28,7 +28,8 @@ again (keep the `view.json` files, which hold the cameras).
 | trace, or resume later | `LightBake(folder).trace(seconds=...)`; parallel workers each pass their own `first_seed` |
 | merge two bakes of one job | copy the `rays/` chunks together; their seed ranges must not overlap |
 | draw | `add_view(name, camera)`, then `develop(name, workers=...)`, which adds only chunks not drawn yet |
-| change colours or exposure | `light(film)` gives each source's picture; weigh and add them |
+| make a picture | `light_bake_picture.save_picture(bake, view, name, brightness={source: 1.6, ...})`; 0 turns a source off |
+| change colours yourself | `light(film)` gives each source's picture; weigh and add them |
 | export | `light_bake_export.export(bake)` |
 
 A ray chunk has one row per segment: `start_m`, `end_m`, `power` (share of its root's emitted power), `lane`,

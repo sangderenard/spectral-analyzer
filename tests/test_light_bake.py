@@ -74,6 +74,19 @@ def test_a_film_brought_up_to_date_is_the_film_of_all_the_rays(tmp_path, view):
         np.testing.assert_allclose(film[key], whole[key], rtol=1e-4, atol=1e-6 * whole[key].max())
 
 
+def test_a_source_can_be_switched_off_after_the_trace(tmp_path):
+    from camera_designer import light_bake_picture as pic
+    bake = _bake(tmp_path)
+    film = bake.develop("eye")
+    dark = dict(fill=0., bloom=0.)
+    lamp = pic.exposures(bake, film, {"lamp:a": 1.})
+    assert lamp["laser-b"] == 0. and lamp["lamp:a"] > 0.
+    alone = {key: value for key, value in film.items() if not key.split("/")[1:2] == ["1"]}
+    np.testing.assert_allclose(pic.picture(bake, "eye", film, lamp, **dark),
+                               pic.picture(bake, "eye", alone, lamp, **dark))
+    assert pic.picture(bake, "eye", film, {}, **dark).max() == 0.
+
+
 def test_distance_fade_comes_out_of_every_strike():
     paths = np.array([1., 3., 4.])
     faded = np.cumprod(1. / (1. + paths))

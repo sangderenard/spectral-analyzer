@@ -94,7 +94,7 @@ def native_t5_scene_inputs(scene: tuple, wavelengths_um, spheres=None) -> dict:
 
 def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
                             placed_lenses=(), placed_prisms=(), aperture_graph=None, wave_slides=(),
-                            wave_windows=False, camera=None, sensor_resolution=None, aperture_samples=1,
+                            volume_bodies=(), wave_windows=False, camera=None, sensor_resolution=None, aperture_samples=1,
                             record_t5_connections=False, film_response=None):
     """Install the verified Studio scene on the existing native T1–T5 tracer.
 
@@ -209,6 +209,8 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
             count = len(optic.proxy_triangles_m())
             optic.register_native_context(tracer, range(next_proxy, next_proxy + count))
             next_proxy += count
+        for body in volume_bodies:
+            body.register(tracer, wavelengths_um)
         if aperture_graph is not None:
             from camera_software.optical_transport_graph import install_optical_graph
 
@@ -248,13 +250,18 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
 
 
 
+#: `hit_triangle` of a flight inside a volume body, and of a ray that met nothing
+INSIDE, MET_NOTHING = -2, -1
+
+
 def _group_names(source_groups):
     return [''] if source_groups is None else sorted(set(source_groups.values()))
 
 
 def _visible_segments(records, active, bounds, max_bounces, source_groups, wavelengths_um, mean_beta):
-    """One drained batch's strikes and misses, clipped to the display bounds: one array per field, one row per
-    segment, in record order. `hit_triangle` is -1 for a miss; `source_group` indexes `_group_names`.
+    """One drained batch's strikes, misses and flights inside volume bodies, clipped to the display bounds: one array
+    per field, one row per segment, in record order. `hit_triangle` is MET_NOTHING for a miss and INSIDE for a flight;
+    `source_group` indexes `_group_names`.
 
     `phase_rad` is the native amplitude's phase per lane at the segment's drawn end, where it lands, and
     `path_at_end_m` the light's optical path there; d metres before it, in air, the phase is 2 pi d / wavelength less.
@@ -262,8 +269,8 @@ def _visible_segments(records, active, bounds, max_bounces, source_groups, wavel
     from .studio_scattering_segments import clip_rays
 
     kind = np.asarray(records['kind'])
-    rows = np.flatnonzero(((kind == 0) | (kind == 2)) & ~np.asarray(records['is_sensor'], bool))
-    strike = kind[rows] == 0
+    rows = np.flatnonzero(((kind == 0) | (kind == 2) | (kind == 4)) & ~np.asarray(records['is_sensor'], bool))
+    strike = kind[rows] != 2        # a segment with an end of its own
     start = np.asarray(records['seg_start'], np.float64)[rows]
     ray = np.where(strike[:, None], np.asarray(records['pos'], np.float64)[rows] - start,
                    np.asarray(records['dir'], np.float64)[rows])
@@ -300,7 +307,8 @@ def _visible_segments(records, active, bounds, max_bounces, source_groups, wavel
             'source_mean_beta': np.array([mean_beta.get(name, np.nan) for name in names])[group],
             'path_id': np.asarray(records['path_id'], np.int64)[rows],
             'phase_rad': phase, 'path_at_end_m': path_at_end,
-            'hit_triangle': np.where(strike, np.asarray(records['hit_tri'], np.int64)[rows], -1),
+            'hit_triangle': np.where(kind[rows] == 0, np.asarray(records['hit_tri'], np.int64)[rows],
+                                     np.where(strike, INSIDE, MET_NOTHING)),
             'path_at_seg_m': np.asarray(records['path_at_seg'], np.float64)[rows],
             'path_len_m': np.asarray(records['path_len'], np.float64)[rows]}
 
@@ -332,7 +340,8 @@ def _segment_row(batch, row):
 
 def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                               bounds_m, placed_lenses=(), placed_prisms=(),
-                              aperture_graph=None, participating_medium=None, wave_slides=(), source_modes=None,
+                              aperture_graph=None, participating_medium=None, wave_slides=(), volume_bodies=(),
+                              source_modes=None,
                               source_mean_beta=None,
                               max_bounces=8, top_k_per_bounce=32,
                               source_groups=None, seed=42, timeout_s=20.,
@@ -349,6 +358,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     `gpu`: run the tracer's compute stages on the card.
     `segment_sink` gets each drained batch as the arrays of `_visible_segments`.
     `wave_slides`: placed slit slides (studio_wave_slides); a tracer made here meets their solid metal and film.
+    `volume_bodies`: closed bodies a tracer made here marches light through (volume_march_native); CPU stages only.
     `source_modes`: (operator state block, mode per root) of roots that are one coherent field per mode.
     `source_mean_beta`: {source: power of one of its mean drawn roots}, for roots that are not an ordinary draw.
     """
@@ -418,7 +428,8 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     if owned:
         tracer = create_native_t5_tracer(
             scene, wavelengths, spheres, placed_lenses=placed_lenses,
-            placed_prisms=placed_prisms, aperture_graph=aperture_graph, wave_slides=wave_slides)
+            placed_prisms=placed_prisms, aperture_graph=aperture_graph, wave_slides=wave_slides,
+            volume_bodies=volume_bodies)
     elif archive_output_root is not None:
         raise ValueError('a burst session traces without an archive')
     if (archive_output_root is None) != (archive_receipt is None):

@@ -9887,6 +9887,7 @@ Uses staggered trilinear interpolation — phase-exact, no approximation.
     m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_LENS")     = (int)SCALE_CONTEXT_KIND_PARAMETRIC_LENS;
     m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_PRISM")    = (int)SCALE_CONTEXT_KIND_PARAMETRIC_PRISM;
     m.attr("SCALE_CONTEXT_KIND_PARAMETRIC_GROUP")    = (int)SCALE_CONTEXT_KIND_PARAMETRIC_GROUP;
+    m.attr("SCALE_CONTEXT_KIND_VOLUME_MARCH")        = (int)SCALE_CONTEXT_KIND_VOLUME_MARCH;
     m.attr("RAY_INTERACTION_NON_DELTA") = RAY_INTERACTION_NON_DELTA;
     /* Triangle-group registry constants (used with register_tri_group). */
     m.attr("TRI_GROUP_ROLE_EMISSIVE")     = (int)TRI_GROUP_ROLE_EMISSIVE;
@@ -9904,6 +9905,7 @@ Uses staggered trilinear interpolation — phase-exact, no approximation.
     m.attr("TRI_PARAM_SURFACE_NEURAL_ASSEMBLY")  = (int)TRI_PARAM_SURFACE_NEURAL_ASSEMBLY;
     m.attr("TRI_PARAM_SURFACE_PARAMETRIC_LENS")  = (int)TRI_PARAM_SURFACE_PARAMETRIC_LENS;
     m.attr("TRI_PARAM_SURFACE_PARAMETRIC_PRISM") = (int)TRI_PARAM_SURFACE_PARAMETRIC_PRISM;
+    m.attr("TRI_PARAM_SURFACE_VOLUME_MARCH")     = (int)TRI_PARAM_SURFACE_VOLUME_MARCH;
 
     /* ── Surface spline fitter ──────────────────────────────────────────────── */
     m.def("surface_spline_fit",

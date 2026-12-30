@@ -197,6 +197,9 @@ SK_API int ray_tracer_trace_callback(
  * owned, already framed by its own payload trailer (PARAMETRIC_LENS above),
  * or with a vertex outside the sphere. */
 #define SCALE_CONTEXT_KIND_PARAMETRIC_GROUP    9
+/* Interaction bit of a ray that came through a T1.2 body (TRI_PARAM_SURFACE_VOLUME_MARCH). The body's own faces bound
+ * it, so no context sphere is registered with this kind. */
+#define SCALE_CONTEXT_KIND_VOLUME_MARCH       10
 
 /**
  * Scale context descriptor.

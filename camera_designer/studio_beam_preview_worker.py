@@ -104,6 +104,8 @@ def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
                     scene[2], scene[3][native_ids])
     elements = fixture.get('optical_elements') or ()
     lenses, prisms, aperture_graph, slides = _optics(elements, wavelengths)
+    from camera_designer.volume_march_native import placed_volume_bodies
+    bodies = placed_volume_bodies(fixture, retained, stats['fixture_triangle_offset'], scene[3])
     from camera_designer.studio_volume_extinction import studio_t5_medium_from_config
     medium, _ = studio_t5_medium_from_config(config)
     from camera_designer.studio_wave_slides import coherent_feed
@@ -112,7 +114,7 @@ def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
                 wavelengths=wavelengths, plan_report=plan_report, scene=scene, spheres=spheres,
                 native_to_laser=native_to_laser, native_ids=native_ids, launch_scene=launch_scene,
                 sampling=sampling, lenses=lenses, prisms=prisms, aperture_graph=aperture_graph, medium=medium,
-                slides=slides, feed=(coherent_feed(slides, launch_scene, native_ids, native_to_laser, wavelengths)
+                bodies=bodies, slides=slides, feed=(coherent_feed(slides, launch_scene, native_ids, native_to_laser, wavelengths)
                                      if slides else None),
                 bounds=[np.asarray(low).tolist(), np.asarray(high).tolist()])
 
@@ -182,7 +184,7 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None, *
         bounds_m=job['bounds'],
         placed_lenses=lenses, placed_prisms=prisms,
         aperture_graph=aperture_graph, participating_medium=medium,
-        wave_slides=job['slides'],
+        wave_slides=job['slides'], volume_bodies=job['bodies'],
         max_bounces=int(config.get('max_bounces', 8)),
         top_k_per_bounce=32,
         source_groups=native_to_laser,
@@ -224,12 +226,15 @@ class BeamBursts:
         self.job = _prepare(payload, config_path, None)
         if self.job is None:
             raise ValueError('a beam burst session needs a placed source')
+        if gpu and self.job['bodies']:
+            raise ValueError('volume bodies are marched by the CPU stages: open this session with gpu=False')
         job = self.job
         self.gpu = gpu
         self.waves = {}
         self.tracer = create_native_t5_tracer(job['scene'], job['wavelengths'], job['spheres'],
                                               placed_lenses=job['lenses'], placed_prisms=job['prisms'],
-                                              aperture_graph=job['aperture_graph'], wave_slides=job['slides'])
+                                              aperture_graph=job['aperture_graph'], wave_slides=job['slides'],
+                                              volume_bodies=job['bodies'])
 
     @property
     def wavelengths_um(self):
@@ -323,7 +328,7 @@ class BeamBursts:
             scene = (*job['scene'][:2], narrow.reshape(-1, 12), *job['scene'][3:])
             tracer = create_native_t5_tracer(scene, wavelengths, job['spheres'], placed_lenses=lenses,
                                              placed_prisms=prisms, aperture_graph=graph, wave_slides=job['slides'],
-                                             wave_windows=True)
+                                             volume_bodies=job['bodies'], wave_windows=True)
             self.waves[lane] = tracer, scene, wavelengths, (lenses, prisms, graph)
         return self.waves[lane]
 

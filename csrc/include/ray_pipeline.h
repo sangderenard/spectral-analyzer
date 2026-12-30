@@ -341,6 +341,7 @@ enum class RayRecordKind : uint8_t {
     TERMINAL = 1,  /* ray path ended in T3 (absorbed/aperture/budget/dim)     */
     MISS     = 2,  /* ray escaped all geometry — from T1                      */
     FIELD    = 3,  /* wave-solver traversal — from T4                         */
+    VOLUME   = 4,  /* a straight flight inside a body — from T1.2             */
 };
 
 /* Flat POD record pushed to the output queue by all stages.

@@ -110,6 +110,13 @@ extern "C" {
  * only used by T1 for intersection detection. */
 #define TRI_PARAM_SURFACE_PARAMETRIC_LENS   5
 #define TRI_PARAM_SURFACE_PARAMETRIC_PRISM  6  /* exact planar T2 prism from declared vertices */
+/* T1.2 volume march. The group's triangles are a closed body of one medium, wound outward. T1 meets a face; the march
+ * then follows the ray inside, face to face and scattering to scattering, until it leaves, and hands it back to T1.
+ * Laws: volume_march_laws_generated.h. Payload (float32), built by camera_designer/volume_march_native.py:
+ *   [0] 14955  [1] version 1  [2] knots  [3] most events per ray
+ *   [4] phase function: 0 Rayleigh, 1 Henyey-Greenstein  [5] its g  [6] 1 = record the flights inside  [7] 0
+ *   then per knot: wavelength (um, increasing), index, scattering (1/m), absorption (1/m) */
+#define TRI_PARAM_SURFACE_VOLUME_MARCH      7
 
 /* Camera operating modes for CameraSensorDesc.camera_mode.
  *

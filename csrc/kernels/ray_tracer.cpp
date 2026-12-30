@@ -55,6 +55,7 @@
 #include "optical_handlers.h"
 #include "bdpt_record.h"
 #include "studio_beam_scatter.h"
+#include "volume_march_laws_generated.h"
 /* t5_hash_grid.h removed — full brute-force GPU path; no hash needed */
 
 #include <mutex>
@@ -21234,6 +21235,167 @@ static int pipeline_intersector(RayPipelineState& ps)
     }
 }
 
+/* ── T1.2: volume march ───────────────────────────────────────────────────── */
+
+/* The T1.2 group a triangle belongs to, or -1. */
+static inline int tri_volume_group(const RayTracerState& st, int tri_id)
+{
+    if (tri_id < 0 || static_cast<size_t>(tri_id) >= st.tri_param_group_of_tri.size()) return -1;
+    const int gid = st.tri_param_group_of_tri[static_cast<size_t>(tri_id)];
+    return gid >= 0 && st.tri_group_parametric_kind[static_cast<size_t>(gid)] == TRI_PARAM_SURFACE_VOLUME_MARCH
+        ? gid : -1;
+}
+
+/* A payload the march can read: whole, and its wavelengths increasing. */
+static bool volume_payload_valid(const std::vector<uint8_t>& bytes)
+{
+    const float* p = reinterpret_cast<const float*>(bytes.data());
+    if (bytes.size() < 16 * sizeof(float) || p[0] != 14955.0f || p[1] != 1.0f) return false;
+    const int knots = static_cast<int>(p[2]);
+    if (knots < 2 || bytes.size() != static_cast<size_t>(8 + 4 * knots) * sizeof(float)
+        || !(p[3] >= 1.0f) || !(p[4] == 0.0f || (p[4] == 1.0f && std::abs(p[5]) < 1.0f)))
+        return false;
+    for (int k = 0; k < knots; ++k) {
+        const float* row = p + 8 + 4 * k;
+        if (!std::isfinite(row[0]) || !(row[1] > 0.0f) || !(row[2] >= 0.0f) || !(row[3] >= 0.0f)
+            || !std::isfinite(row[1]) || !std::isfinite(row[2]) || !std::isfinite(row[3])
+            || (k && !(row[0] > row[-4])))
+            return false;
+    }
+    return true;
+}
+
+/* A ray that met a T1.2 body, followed until it is outside again. Reflecting or refracting is drawn, not split, so the
+ * ray's power falls by absorption alone; the drawn reflection keeps the boundary's sign. A ray carrying several lanes
+ * goes on in one of them, drawn by its share of the power and carrying all of it: each lane has its own index.
+ * Returns false for a ray that is lost: it found no face of its body ahead (it slipped through an edge, or the body is
+ * cut by another surface), or had not left after the payload's most events. */
+static bool volume_march(const RayTracerState& st, int gid, const HitRecord& hr, uint64_t seed, RayIntent& out,
+                         std::vector<RayRecord>& flights)
+{
+    namespace laws = volume_march_laws;
+    const float* p = reinterpret_cast<const float*>(st.tri_group_parametric_payload[static_cast<size_t>(gid)].data());
+    const int knots = static_cast<int>(p[2]), most = static_cast<int>(p[3]);
+    const bool henyey = p[4] != 0.0f && p[5] != 0.0f, isotropic = p[4] != 0.0f && p[5] == 0.0f;
+    const bool record = p[6] != 0.0f;
+
+    V3d at = hr.hit_pos, dir = hr.incoming_dir.normalized();
+    uint64_t state = rt_splitmix64(seed ^ rt_splitmix64(hr.ray.tag ^ (static_cast<uint64_t>(hr.ray.bounce) << 48)));
+    for (const V3d& v : {at, dir})
+        for (int k = 0; k < 3; ++k) {
+            uint64_t bits;
+            std::memcpy(&bits, &v[k], sizeof bits);
+            state = rt_splitmix64(state ^ bits);
+        }
+    auto draw = [&state] { state = rt_splitmix64(state); return (state >> 11) * (1.0 / 9007199254740992.0); };
+
+    VXcd amp = hr.amp_propagated;
+    double total = 0.0;
+    int lane = 0, lit = 0;
+    for (int b = 0; b < amp.size(); ++b)
+        if (std::norm(amp[b]) > 0.0) { total += std::norm(amp[b]); lane = b; ++lit; }
+    if (lit > 1) {
+        double left = draw() * total;
+        for (int b = 0; b < amp.size(); ++b) {
+            if (!(std::norm(amp[b]) > 0.0)) continue;
+            lane = b;
+            if ((left -= std::norm(amp[b])) < 0.0) break;
+        }
+        const cd kept = amp[lane] * std::sqrt(total / std::norm(amp[lane]));
+        amp.setZero();
+        amp[lane] = kept;
+    }
+
+    const double frequency = ray_frequency(st, hr.ray, lane);
+    const double um = std::max<double>(p[8], std::min<double>(p[8 + 4 * (knots - 1)], 299792458.0e6 / frequency));
+    int upper = 1;
+    while (upper < knots - 1 && p[8 + 4 * upper] < um) ++upper;
+    const float *a = p + 8 + 4 * (upper - 1), *b = p + 8 + 4 * upper;
+    const double t = (um - a[0]) / (static_cast<double>(b[0]) - a[0]);
+    auto read = [&](int column) { return a[column] + t * (static_cast<double>(b[column]) - a[column]); };
+    const double index = read(1), scattering = read(2), absorption = read(3);
+    const double wavenumber = TWO_PI * frequency / st.speed_m_s;
+
+    double path = hr.ray.path_len;
+    int face = hr.hit_tri;
+    bool inside = false;
+    for (int event = 0; event < most; ++event) {
+        if (face >= 0) {
+            const Triangle& tri = st.tris[static_cast<size_t>(face)];
+            V3d m = tri.edge1.cross(tri.edge2).normalized();
+            if (inside) m = -m;
+            const double ci = -dir.dot(m);
+            if (!(ci > 0.0)) return false;
+            const double n1 = inside ? index : 1.0, n2 = inside ? 1.0 : index;
+            const auto at_face = laws::face(ci, n1, n2);
+            const auto both = laws::turn(ci, at_face.cosine, dir.x(), dir.y(), dir.z(), m.x(), m.y(), m.z(), n1, n2);
+            const bool back = draw() < at_face.reflectance;
+            dir = (back ? V3d(both.rx, both.ry, both.rz) : V3d(both.tx, both.ty, both.tz)).normalized();
+            if (back && at_face.cosine > 0.0) amp *= boundary_reflection_sign(n1, n2);
+            inside = inside == back;
+            if (!inside) {
+                out.pos = at;
+                out.dir = dir;
+                out.amp = std::move(amp);
+                out.path_len = path;
+                return true;
+            }
+        }
+        double chord = 1e18;
+        int next = -1;
+        bvh_query(st.bvh_nodes, st.bvh_tri_ids, st.tris, at, dir, dir.cwiseInverse(), chord, next);
+        if (next < 0 || tri_volume_group(st, next) != gid) return false;
+        if (scattering > 0.0) {
+            const double free_path = laws::flight(scattering, 1.0 - draw()).chord;
+            if (free_path < chord) { chord = free_path; next = -1; }
+        }
+        const V3d end = at + chord * dir;
+        const double optical = index * chord;
+        amp *= std::polar(std::exp(-0.5 * absorption * chord), std::fmod(wavenumber * optical, TWO_PI));
+        if (record) {
+            RayRecord rec;
+            rec.kind = RayRecordKind::VOLUME;
+            rec.tag = hr.ray.tag;
+            rec.path_id = hr.ray.path_id;
+            rec.parent_path_id = hr.ray.parent_path_id;
+            rec.src_id = hr.ray.src_id;
+            rec.bounce = hr.ray.bounce;
+            for (int k = 0; k < 3; ++k) {
+                rec.seg_start[k] = static_cast<float>(at[k]);
+                rec.pos[k] = static_cast<float>(end[k]);
+                rec.dir[k] = static_cast<float>(dir[k]);
+            }
+            rec.path_len = static_cast<float>(path + optical);
+            rec.path_at_seg_start = static_cast<float>(path);
+            rec.interaction_flags = hr.ray.interaction_flags;
+            rec.launch_time = static_cast<float>(hr.ray.launch_time);
+            rec.hit_tri = next;
+            rec.hit_group_id = gid;
+            rec.color_flag = hr.ray.color_flag;
+            rec.sensor_origin_y = hr.ray.sensor_origin_y;
+            rec.sensor_origin_z = hr.ray.sensor_origin_z;
+            rec.n_bands = std::min(static_cast<int>(amp.size()), RAY_RECORD_MAX_BANDS);
+            for (int k = 0; k < rec.n_bands; ++k) {
+                rec.amp_re[k] = static_cast<float>(amp[k].real());
+                rec.amp_im[k] = static_cast<float>(amp[k].imag());
+            }
+            flights.push_back(std::move(rec));
+        }
+        path += optical;
+        at = end;
+        face = next;
+        if (face < 0) {
+            const double u = draw(), phi = TWO_PI * draw();
+            const double mu = henyey ? laws::henyey_angle(p[5], u).mu
+                : isotropic ? 2.0 * u - 1.0 : laws::rayleigh_angle(u).mu;
+            const auto bent = laws::bend(dir.x(), dir.y(), dir.z(), mu, phi, dir.z() >= 0.0 ? 1.0 : -1.0);
+            dir = V3d(bent.bx, bent.by, bent.bz).normalized();
+            out.interaction_flags |= RAY_INTERACTION_NON_DELTA;
+        }
+    }
+    return false;
+}
+
 /* ── T2: refiner ──────────────────────────────────────────────────────────── */
 
 static int pipeline_refiner(RayPipelineState& ps)
@@ -21254,7 +21416,51 @@ static int pipeline_refiner(RayPipelineState& ps)
 
         std::vector<RefinedHit> refined_batch;
         refined_batch.reserve(static_cast<size_t>(n));
+        std::vector<RayRecord> flights;
         for (auto& hr : batch) {
+            /* A body's own march takes the ray before any surface law: T1.2 is T1's other way on. */
+            const int volume_group = hr.ray.lens_resume_si >= 0 ? -1 : tri_volume_group(st, hr.hit_tri);
+            if (volume_group >= 0) {
+                RayIntent ri = hr.ray;
+                const bool left = hr.ray.bounces_left > 0
+                    && volume_march(st, volume_group, hr, static_cast<uint64_t>(ps.cfg.seed), ri, flights);
+                auto& tally = st.gid_manifold_stats[static_cast<size_t>(volume_group)];
+                (left ? tally.ok : tally.abs).fetch_add(1, std::memory_order_relaxed);
+                /* Before the ray goes on: a caller that sees nothing in flight has every record. */
+                if (!flights.empty()) {
+                    ps.Q_out.push_many_bounded(flights, ps.cfg.caller_queue_bound);
+                    flights.clear();
+                }
+                if (!left) {
+                    pipeline_finish_ray(ps, hr.ray.color_flag);
+                    continue;
+                }
+                if (hr.ray.bdpt_subpath_id != 0u) {
+                    /* Nothing connects to a point inside a body, so for T5 the way through is a delta event, as a
+                     * T2 lens is: only a ray that is sent through samples it. */
+                    BdptPdfRecord pr{};
+                    pr.subpath_id = hr.ray.bdpt_subpath_id;
+                    pr.vertex_index = hr.ray.bdpt_vertex;
+                    pr.sample_domain = BDPT_DOMAIN_SOLID_ANGLE;
+                    pr.measure = BDPT_DOMAIN_SOLID_ANGLE;
+                    pr.pdf_fwd = pr.pdf_rev = pr.pdf_area = pr.pdf_solid_angle = 1.0f;
+                    pr.jacobian_det = pr.geometry_term = 1.0f;
+                    pr.flags = st.tris[static_cast<size_t>(hr.hit_tri)].flags | BDPT_PDF_FLAG_DELTA_SPECULAR;
+                    ps.push_bdpt_pdf(pr);
+                    if (ri.bdpt_vertex < 0xFFFFu) ri.bdpt_vertex += 1u;
+                }
+                RtRayDifferentials none = RtRayDifferentials::of(hr.ray);
+                none.valid = false;      /* the march maps no differentials */
+                none.store(ri);
+                ri.interaction_flags |= 1u << SCALE_CONTEXT_KIND_VOLUME_MARCH;
+                ri.bounce += 1;
+                ri.bounces_left -= 1;
+                if (ri.priority > 1.0f)
+                    ps.Q_intent.push_front(std::move(ri));
+                else
+                    ps.Q_intent.push(std::move(ri));
+                continue;
+            }
             RefinedHit rh;
             rh.base        = hr;
             rh.refined_pos = hr.hit_pos;
@@ -22541,6 +22747,18 @@ RayPipelineState* ray_pipeline_create(
     if (!st->studio_regions.empty() && ps->cfg.use_gpu_compute) {
         fprintf(stderr,
                 "[Studio-region] native GPU T1/T3 lacks authored region traversal; use CPU stages\n");
+        delete ps;
+        return nullptr;
+    }
+    for (size_t gid = 0; gid < st->tri_group_parametric_kind.size(); ++gid) {
+        if (st->tri_group_parametric_kind[gid] != TRI_PARAM_SURFACE_VOLUME_MARCH) continue;
+        const char* refusal =
+            ps->cfg.use_gpu_compute ? "volume bodies are marched by the CPU stages"
+            : st->bvh_nodes.empty() ? "a volume body needs the scene's BVH"
+            : !volume_payload_valid(st->tri_group_parametric_payload[gid]) ? "invalid volume payload"
+            : nullptr;
+        if (!refusal) continue;
+        fprintf(stderr, "[T1.2] %s\n", refusal);
         delete ps;
         return nullptr;
     }

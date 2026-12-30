@@ -28,6 +28,8 @@ from pathlib import Path
 
 import numpy as np
 
+from camera_designer.studio_t5_scene import INSIDE
+
 SCHEMA = "light-bake-v2"
 #: v1 kept no phase and counted every drawn ray alike, whatever its lane's share of the source: light() puts that right
 OLD_SCHEMA = "light-bake-v1"
@@ -62,7 +64,7 @@ def _without_distance_fade(rays):
     """What undoes 1/(1 + path) at every strike up to each segment, so a ray keeps its power until a surface takes
     some. A burst's whole ray history must be in `rays`. A wave window fades nothing itself. The rays it sends out share
     a tag, so there a segment is known by the path it sets out at, which is exactly the path its parent struck at. One
-    that met an optic in between does not match: it gets 0 and ends there."""
+    that met an optic or a volume body in between does not match: it gets 0 and ends there."""
     strike = rays["hit_triangle"] >= 0
     tags = np.unique(rays["ray_tag"].astype(np.int64), return_inverse=True)[1]
     bounces, ends = rays["bounce"].astype(np.int64), rays["path_len_m"]
@@ -79,6 +81,9 @@ def _without_distance_fade(rays):
     for row in rows[np.argsort(bounces[rows], kind="stable")]:
         tag, bounce = tags[row], bounces[row]
         sets_out = float(rays["path_at_seg_m"][row] if strike[row] else ends[row])
+        if rays["hit_triangle"][row] == INSIDE:
+            undo[row] = 0.
+            continue
         before = 1. if bounce == first[tag] else struck.get((tag, bounce - 1, sets_out), 0.)
         undo[row] = before * (1. + ends[row]) if strike[row] else before
         if strike[row]:
@@ -369,6 +374,9 @@ class LightBake:
             return
         seen = self.surfaces(name)
         depth, facing = seen["depth_m"], seen["normal"]
+        # light inside a body is no haze in the air: what a camera sees of it comes out through the body's faces
+        air = rays["hit_triangle"] != INSIDE
+        rays, channel = {key: value[air] for key, value in rays.items()}, channel[air]
         for first in range(0, len(channel), 20000):
             part = slice(first, first + 20000)
             row, pixel, weight = view_deposit(camera, depth, rays["start_m"][part], rays["end_m"][part],

@@ -141,13 +141,83 @@ def transport_band_edges(wavelengths_um):
     order sorts the grid by wavelength; bin k spans edges[k]..edges[k+1] and is
     band order[k] (fixed:3: the dichroic prism back's sensors, 380-500, 500-600, 600-750 nm)."""
     grid=np.asarray(wavelengths_um,float)*1000
-    if len(grid) not in (1,3,4,8) or len(set(grid))!=len(grid):raise ValueError('named source supports fixed1/fixed3/fixed4/fixed8 transport')
+    if not 1<=len(grid)<=MAX_TRANSPORT_BANDS or len(set(grid))!=len(grid):
+        raise ValueError(f'named source transport needs 1..{MAX_TRANSPORT_BANDS} distinct lanes')
     from camera_software.sensor_back import DichroicPrismBack
     if sorted(grid)==sorted(DichroicPrismBack.LINE_NM):
         return np.argsort(grid),DichroicPrismBack.transport_edges()[1]
     order=np.argsort(grid);ordered=grid[order]
-    edges=np.r_[350. if len(grid)==8 else 380.,(ordered[:-1]+ordered[1:])*.5,1000. if len(grid)==8 else 900. if len(grid)==4 else 750.]
+    lo,hi=((350.,1000.) if len(grid)==8 else (380.,900.) if len(grid)==4 else (380.,750.))
+    edges=np.r_[min(lo,ordered[0]),(ordered[:-1]+ordered[1:])*.5,max(hi,ordered[-1])]
     return order,edges
+
+
+#: Native and GPU MatBuf both carry MAX_SPECTRAL_BANDS lanes (mat_flags_generated.h, ray_bvh_intersect.comp.glsl).
+MAX_TRANSPORT_BANDS = 32
+
+
+def source_band_plan(references, *, broadband_lanes):
+    """Transport lanes for the sources in use, read from their named definitions.
+
+    A coherent Gaussian line (a laser) gets one lane at its declared centre.
+    Broadband sources share ``broadband_lanes`` lanes at the stratified quantiles
+    of their summed, gain-weighted spectral power, so lanes sit where that
+    source's rays are drawn. Bin edges are the existing midpoints
+    (transport_band_edges); continuous_root_frequencies then draws each root's
+    own wavelength inside its bin, so a continuum's power near a line goes out
+    on that line's lane at the root's true frequency.
+    Returns (wavelengths_um, report).
+    """
+    if type(broadband_lanes) is not int or broadband_lanes < 0:
+        raise ValueError('broadband lane count must be a non-negative integer')
+    lines, continuum, grid, used = {}, None, None, []
+    for reference in references:
+        gain = float(reference['gain'])
+        if gain <= 0:
+            continue
+        definition, _ = named_emitter(reference['profile'], temperature_k=reference.get('temperature_k'))
+        spectral = definition['definition'].get('spectral') or {}
+        phase = definition['definition'].get('phase') or {}
+        if spectral.get('model') == 'gaussian' and phase.get('model') == 'coherent':
+            centre = round(float(spectral['center_um']), 7)
+            lines.setdefault(centre, []).append(reference['profile'])
+            used.append(dict(profile=reference['profile'], kind='line', center_um=centre))
+            continue
+        w = np.asarray(definition['wavelengths_nm'], np.float64)
+        d = np.asarray(definition['spectral_power'], np.float64) * gain
+        if grid is None:
+            grid, continuum = w, np.zeros_like(w)
+        elif not np.array_equal(grid, w):
+            raise ValueError('named broadband sources disagree on their spectral grid')
+        continuum = continuum + d
+        used.append(dict(profile=reference['profile'], kind='broadband'))
+    lanes = sorted(lines)
+    if continuum is not None and broadband_lanes:
+        # The optical graph runs whole lane cohorts (SUPPORTED_LANE_COUNTS):
+        # the broadband sources take every lane the lines leave in the
+        # smallest cohort that holds both.
+        from camera_software.optical_transport_graph import SUPPORTED_LANE_COUNTS
+        cohort = next((n for n in SUPPORTED_LANE_COUNTS if n >= len(lanes) + broadband_lanes), None)
+        if cohort is None:
+            raise ValueError('source band plan exceeds the largest optical lane cohort')
+        broadband_lanes = cohort - len(lanes)
+        cdf = np.r_[0., np.cumsum(.5 * (continuum[1:] + continuum[:-1]) * np.diff(grid))]
+        if not cdf[-1] > 0:
+            raise ValueError('broadband sources carry no spectral power')
+        u = (np.arange(broadband_lanes) + .5) / broadband_lanes * cdf[-1]
+        for nm in np.interp(u, cdf, grid):
+            um = round(float(nm) / 1000., 7)
+            if um not in lanes:
+                lanes.append(um)
+    elif continuum is not None:
+        raise ValueError('broadband sources are in use but no broadband lanes were given')
+    lanes = sorted(lanes)
+    from camera_software.optical_transport_graph import SUPPORTED_LANE_COUNTS
+    if len(lanes) not in SUPPORTED_LANE_COUNTS:
+        raise ValueError(f'source band plan has {len(lanes)} lanes; the optical graph runs {SUPPORTED_LANE_COUNTS}')
+    if not 1 <= len(lanes) <= MAX_TRANSPORT_BANDS:
+        raise ValueError(f'source band plan needs 1..{MAX_TRANSPORT_BANDS} lanes, got {len(lanes)}')
+    return tuple(lanes), dict(sources=used, lines_um=sorted(lines), lanes_um=lanes)
 
 
 def transport_band_power(record,wavelengths_um,filter_rgb=None):

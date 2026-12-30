@@ -39,8 +39,9 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42):
     geom, shade, materials, triangles = scene[:4]
     frequencies = 299792458. / (np.asarray(wavelengths_um, np.float64) * 1e-6)
     bands = len(frequencies)
-    if bands not in (1, 3, 4, 8):
-        raise ValueError('Studio native emitter adapter supports fixed:1, fixed:3, fixed:4 and fixed:8')
+    from .studio_named_emitters import MAX_TRANSPORT_BANDS
+    if not 1 <= bands <= MAX_TRANSPORT_BANDS:
+        raise ValueError(f'Studio native emitter adapter carries 1..{MAX_TRANSPORT_BANDS} lanes')
     mat_ids = np.ascontiguousarray(shade[:,14]).view(np.uint32)
     flags = np.ascontiguousarray(geom[:,15]).view(np.uint32)
     selected = np.flatnonzero((flags & int(native.MAT_FLAG_EMISSIVE)) != 0)

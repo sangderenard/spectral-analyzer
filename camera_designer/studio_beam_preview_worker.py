@@ -15,7 +15,8 @@ from camera_designer.studio_photo_geometry import prepare_photo_geometry
 from camera_designer.studio_t5_scene import trace_native_studio_beams
 
 
-def render(payload: Path, config_path: Path, archive_root: Path | None = None) -> dict:
+def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
+    """The prepared beam job, or None when it has no placed source: scene, lanes, sources and optics."""
     config = json.loads(config_path.read_text(encoding='utf-8'))
     fixture = config.get('fixtures')
     candidates = (fixture or {}).get('optics_receiver_candidates', [])
@@ -24,6 +25,10 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
     laser_materials = {int(item['material']): str(item['receiver'])[6:]
                        for item in candidates if isinstance(item, dict)
                        and str(item.get('receiver', '')).startswith('laser:')}
+    # A placed bench lamp is a source of its own; its segments keep the lamp: prefix.
+    laser_materials.update({int(item['material']): str(item['receiver'])
+                            for item in candidates if isinstance(item, dict)
+                            and str(item.get('receiver', '')).startswith('lamp:')})
     if archive_root is not None:
         table_materials = fixture.get('table_light_material_ids') or []
         if not isinstance(table_materials, list) or len(table_materials) > 2:
@@ -33,22 +38,35 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
         if not config.get('gimbal_pose'):
             raise ValueError('native scan needs the current Machine gimbal pose')
     if not laser_materials:
-        return {'segments': [], 'roots': 0, 'records': 0,
-                'selection': 'native T5 amplitude top-k per bounce'}
+        return None
     with np.load(payload, allow_pickle=False) as saved:
         vertices = np.asarray(saved['vertices'], np.float32)
         material_ids = np.asarray(saved['material_ids'], np.int32)
         pbr = np.asarray(saved['pbr'], np.float32)
-    # Seven named fixed laser lines plus a 550 nm broadband table-light probe.
-    # Each archived lane builds the native source and optical materials at
-    # that wavelength. The normal live preview retains the camera RGB grid.
-    wavelengths = ((.405, .450, .488, .532, .550, .594, .6328, .650)
-                   if archive_root is not None else (.45, .55, .65))
+    # A declared beam_bands plan puts one lane on every laser line in use and
+    # spreads the broadband lanes over the lamps' own spectral power
+    # (studio_named_emitters.source_band_plan). Without one, the archive keeps
+    # its seven named lines plus a 550 nm probe and the live preview the camera
+    # RGB grid.
+    band_plan = config.get('beam_bands')
+    plan_report = None
+    if band_plan is not None:
+        from camera_designer.studio_named_emitters import source_band_plan
+        if not isinstance(band_plan, dict) or set(band_plan) != {'broadband_lanes'}:
+            raise ValueError('beam_bands declares only broadband_lanes')
+        records = (fixture.get('emitter_profiles') or {}).get('records', [])
+        wavelengths, plan_report = source_band_plan(
+            records, broadband_lanes=band_plan['broadband_lanes'])
+    elif archive_root is not None:
+        wavelengths = (.405, .450, .488, .532, .550, .594, .6328, .650)
+    else:
+        wavelengths = (.45, .55, .65)
     retained = []
     scene, spheres, stats, _ = prepare_photo_geometry(
         config, vertices, material_ids, pbr, prepare_sources=False,
         fixture_index_map_out=retained,
-        wavelengths_override=wavelengths if archive_root is not None else None)
+        wavelengths_override=(wavelengths if archive_root is not None or band_plan is not None
+                              else None))
     original_ids = np.asarray(fixture['material_ids'], np.int32)
     native_to_laser = {stats['fixture_triangle_offset'] + i:
                        laser_materials[int(original_ids[original])]
@@ -56,26 +74,10 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
                        if int(original_ids[original]) in laser_materials}
     native_ids = np.asarray(list(native_to_laser), np.int32)
     if not len(native_ids):
-        return {'segments': [], 'roots': 0, 'records': 0,
-                'selection': 'native T5 amplitude top-k per bounce'}
-    from camera_designer.studio_native_emitters import native_emissive_sources
+        return None
     sampling = config.get('emitter_sampling') or {}
     launch_scene = (scene[0][native_ids], scene[1][native_ids],
                     scene[2], scene[3][native_ids])
-    roots = native_emissive_sources(
-        launch_scene, wavelengths,
-        ray_budget=int(sampling.get('ray_budget', 2048)),
-        seed=int(sampling.get('seed', 42)))
-    root_pdf_hz = None
-    if archive_root is not None and len(roots):
-        from camera_designer.studio_native_emitters import continuous_root_frequencies
-        roots, root_pdf_hz = continuous_root_frequencies(
-            roots, launch_scene, wavelengths,
-            seed=int(sampling.get('seed', 42)), return_pdf=True)
-    if len(roots):
-        roots[:, 7] = native_ids[roots[:, 7].astype(np.int32) - 1] + 1
-    elif archive_root is not None:
-        raise ValueError('No powered light-table emitters produced native scan roots')
     elements = fixture.get('optical_elements') or ()
     lenses = prisms = ()
     aperture_graph = None
@@ -89,7 +91,7 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
         prisms = placed_equilateral_prisms(elements, wavelengths)
         if any(item['kind'] == 'apertures' for item in elements):
             from engine_toy.studio_parts import studio_part_catalog
-            catalogue = {part['key']: part for part in studio_part_catalog()['parts']}
+            catalogue = {part['key']: part for part in studio_part_catalog(include_instruments=False)['parts']}
             apertures = placed_circular_apertures(elements, catalogue)
             aperture_graph = compile_aperture_rim_graph(
                 apertures, lane_count=len(wavelengths),
@@ -97,6 +99,42 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
     from camera_designer.studio_volume_extinction import studio_t5_medium_from_config
     medium, _ = studio_t5_medium_from_config(config)
     low, high = scene[6]
+    return dict(config=config, fixture=fixture, laser_materials=laser_materials, vertices=vertices, stats=stats,
+                wavelengths=wavelengths, plan_report=plan_report, scene=scene, spheres=spheres,
+                native_to_laser=native_to_laser, native_ids=native_ids, launch_scene=launch_scene,
+                sampling=sampling, lenses=lenses, prisms=prisms, aperture_graph=aperture_graph, medium=medium,
+                bounds=[np.asarray(low).tolist(), np.asarray(high).tolist()])
+
+
+def _roots(job, seed, ray_budget, archive_root):
+    """Emitter roots drawn from the placed sources' own profiles with this seed."""
+    from camera_designer.studio_native_emitters import native_emissive_sources
+    roots = native_emissive_sources(job['launch_scene'], job['wavelengths'], ray_budget=ray_budget, seed=seed)
+    root_pdf_hz = None
+    if archive_root is not None and len(roots):
+        from camera_designer.studio_native_emitters import continuous_root_frequencies
+        roots, root_pdf_hz = continuous_root_frequencies(
+            roots, job['launch_scene'], job['wavelengths'], seed=seed, return_pdf=True)
+    if len(roots):
+        roots[:, 7] = job['native_ids'][roots[:, 7].astype(np.int32) - 1] + 1
+    elif archive_root is not None:
+        raise ValueError('No powered light-table emitters produced native scan roots')
+    return roots, root_pdf_hz
+
+
+def render(payload: Path, config_path: Path, archive_root: Path | None = None, *,
+           segment_sink=None, timeout_s: float | None = None) -> dict:
+    job = _prepare(payload, config_path, archive_root)
+    if job is None:
+        return {'segments': [], 'roots': 0, 'records': 0,
+                'selection': 'native T5 amplitude top-k per bounce'}
+    config, fixture, sampling = job['config'], job['fixture'], job['sampling']
+    wavelengths, plan_report, scene, spheres = job['wavelengths'], job['plan_report'], job['scene'], job['spheres']
+    vertices, stats, laser_materials = job['vertices'], job['stats'], job['laser_materials']
+    native_to_laser, native_ids = job['native_to_laser'], job['native_ids']
+    lenses, prisms, aperture_graph, medium = job['lenses'], job['prisms'], job['aperture_graph'], job['medium']
+    roots, root_pdf_hz = _roots(job, int(sampling.get('seed', 42)), int(sampling.get('ray_budget', 2048)),
+                                archive_root)
     receipt = None
     if archive_root is not None:
         from camera_designer.studio_boundary_observer import object_boundary
@@ -120,7 +158,8 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
                               'profiles': profiles, 'sampling': sampling, 'root_count': len(roots),
                               **({'pose': config['source_pose']} if 'source_pose' in config else {})},
                    'gimbal_pose': config['gimbal_pose'], 'boundary': boundary,
-                   'spectrum': {'mode': 'mixed-continuous:8', 'wavelengths_um': list(wavelengths),
+                   'spectrum': {'mode': f'mixed-continuous:{len(wavelengths)}', 'wavelengths_um': list(wavelengths),
+                                **({'band_plan': plan_report} if plan_report else {}),
                                 'resolved_roots': int(np.count_nonzero(root_pdf_hz)),
                                 'fixed_line_roots': int(np.count_nonzero(root_pdf_hz == 0.)),
                                 'density_measure': 'per-Hz; zero PDF marks a fixed line'},
@@ -128,14 +167,15 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
                                  'max_children': 2, 'min_amplitude': 1e-12}}
     result = trace_native_studio_beams(
         scene, wavelengths, spheres, roots,
-        bounds_m=[np.asarray(low).tolist(), np.asarray(high).tolist()],
+        bounds_m=job['bounds'],
         placed_lenses=lenses, placed_prisms=prisms,
         aperture_graph=aperture_graph, participating_medium=medium,
         max_bounces=int(config.get('max_bounces', 8)),
         top_k_per_bounce=32,
         source_groups=native_to_laser,
         seed=int((config.get('emitter_sampling') or {}).get('seed', 42)),
-        timeout_s=60. if archive_root is not None else 20.,
+        timeout_s=timeout_s if timeout_s is not None else 60. if archive_root is not None else 20.,
+        segment_sink=segment_sink,
         archive_output_root=archive_root, archive_receipt=receipt,
         root_pdf_hz=root_pdf_hz)
     if archive_root is None:
@@ -143,9 +183,50 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None) -
             segment['laser_id'] = native_to_laser[segment['source_triangle']]
     else:
         result['segments'] = []
+    result['wavelengths_um'] = list(wavelengths)
+    if plan_report is not None:
+        result['band_plan'] = plan_report
     result['scene_triangles'] = len(scene[3])
     result['laser_triangles'] = len(native_ids)
     return result
+
+
+class BeamBursts:
+    """One prepared beam job and one open native tracer, traced a burst at a time.
+
+    The scene, its lanes, its sources and its optics are prepared once. Each burst draws fresh roots from the
+    placed sources with its own seed and traces them on the kept tracer; `segment_sink` gets every clipped segment.
+    Close it to stop the tracer's pipeline.
+    """
+
+    def __init__(self, payload: Path, config_path: Path):
+        from camera_designer.studio_t5_scene import create_native_t5_tracer
+        self.job = _prepare(payload, config_path, None)
+        if self.job is None:
+            raise ValueError('a beam burst session needs a placed source')
+        job = self.job
+        self.tracer = create_native_t5_tracer(job['scene'], job['wavelengths'], job['spheres'],
+                                              placed_lenses=job['lenses'], placed_prisms=job['prisms'],
+                                              aperture_graph=job['aperture_graph'])
+
+    @property
+    def wavelengths_um(self):
+        return list(self.job['wavelengths'])
+
+    def burst(self, seed: int, ray_budget: int, segment_sink, *, timeout_s: float = 60.) -> int:
+        """Trace one burst; returns its root count."""
+        job = self.job
+        roots, _ = _roots(job, seed, ray_budget, None)
+        result = trace_native_studio_beams(
+            job['scene'], job['wavelengths'], job['spheres'], roots, bounds_m=job['bounds'],
+            placed_lenses=job['lenses'], placed_prisms=job['prisms'], aperture_graph=job['aperture_graph'],
+            participating_medium=job['medium'], max_bounces=int(job['config'].get('max_bounces', 8)),
+            top_k_per_bounce=1, source_groups=job['native_to_laser'], seed=seed, timeout_s=timeout_s,
+            segment_sink=segment_sink, tracer=self.tracer)
+        return result['roots']
+
+    def close(self):
+        self.tracer.stop_pipeline()
 
 
 def main() -> int:

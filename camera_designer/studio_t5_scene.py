@@ -289,7 +289,8 @@ def _visible_segments(records, active, bounds, max_bounces, source_groups):
             'ray_tag': np.asarray(records['tag'])[rows], 'source_id': source, 'source_triangle': triangle,
             'source_group': group, 'source_beta': active[source, 10].astype(np.float64),
             'hit_triangle': np.where(strike, np.asarray(records['hit_tri'], np.int64)[rows], -1),
-            'path_at_seg_m': np.asarray(records['path_at_seg'], np.float64)[rows]}
+            'path_at_seg_m': np.asarray(records['path_at_seg'], np.float64)[rows],
+            'path_len_m': np.asarray(records['path_len'], np.float64)[rows]}
 
 
 def _segment_row(batch, row):

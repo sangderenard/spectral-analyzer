@@ -1,0 +1,389 @@
+"""A light bake: a folder that keeps every ray, so a picture can be resumed, redrawn, recoloured or exported.
+
+    <name>.lightbake/
+      bake.json                 what was traced: schema, units, sources, lanes, what was changed or left out, digests
+      job/subject.npz           the exact tracer input, as studio_beam_preview_worker reads it
+      job/config.json
+      bench/document.json       the machine graph the job was built from (optional; for editing and export)
+      rays/rays-<seed>-<n>.npz  n bursts of ray segments; a chunk is written once and never changed
+      views/<view>/view.json    a camera
+      views/<view>/film.npz     its light sums per channel, and the chunks already in them
+      pictures/                 finished pictures, each beside the exposures that made it
+      export/                   USD and other hand-overs
+
+The rays are the master. Resuming a bake adds chunks with seeds no chunk has used. Two bakes of the same job merge
+by copying chunks. Views, pictures and exports can always be made again from bake.json, job and rays.
+
+Lengths are metres, the house frame is right-handed with +Y up. A segment's power is the share of its root's emitted
+power it carries, so a picture is a sum over rays divided by the rays traced.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+
+SCHEMA = "light-bake-v1"
+RAY_FIELDS = ("start_m", "end_m", "power", "lane", "source", "bounce", "hit_triangle")
+#: what each segment's 1/(1 + path) from the native tracer's acoustic T1 law becomes in the bake
+DISTANCE_FADE = ("divided-out", "kept")
+
+
+def _write_json(path: Path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + ".part")
+    part.write_text(json.dumps(value, indent=1, allow_nan=False), encoding="utf-8")
+    os.replace(part, path)
+
+
+def _write_arrays(path: Path, **arrays):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + ".part.npz")
+    np.savez(part, **arrays)
+    os.replace(part, path)
+
+
+def _sha256(path: Path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _without_distance_fade(rays):
+    """Divide out 1/(1 + path) at every strike up to each segment, so a ray keeps its power until a surface takes
+    some. A burst's whole ray history must be in `rays`."""
+    strike = rays["hit_triangle"] >= 0
+    tags, bounces = rays["ray_tag"].astype(np.int64), rays["bounce"].astype(np.int64)
+    factor = np.ones((int(tags.max()) + 1, int(bounces.max()) + 1))
+    factor[tags[strike], bounces[strike]] = 1. + rays["path_len_m"][strike]
+    if not np.array_equal(factor[tags[strike], bounces[strike]], 1. + rays["path_len_m"][strike]):
+        raise RuntimeError("One ray tag has two paths at one bounce; its distance fade is not known")
+    return np.cumprod(factor, 1)[tags, bounces]
+
+
+class LightBake:
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        self.meta = json.loads((self.folder / "bake.json").read_text(encoding="utf-8"))
+        if self.meta.get("schema") != SCHEMA:
+            raise ValueError(f"{self.folder} is not a {SCHEMA} folder")
+
+    # ---- save -------------------------------------------------------------------------------------------------
+
+    @classmethod
+    def create(cls, folder, arrays, config, *, document=None, distance_fade="divided-out", thinning=None,
+               notes=None):
+        """A new, empty bake of one beam job. `thinning` {"source", "inside_m": [low, high], "one_in"} keeps one
+        segment in `one_in` of a source's rays inside its own housing, at that many times the power."""
+        folder = Path(folder)
+        if distance_fade not in DISTANCE_FADE:
+            raise ValueError(f"distance_fade is one of {DISTANCE_FADE}")
+        if (folder / "bake.json").exists():
+            raise FileExistsError(f"{folder} already holds a bake; open it to add rays")
+        (folder / "job").mkdir(parents=True, exist_ok=True)
+        np.savez(folder / "job/subject.npz", **arrays)
+        (folder / "job/config.json").write_text(json.dumps(config), encoding="utf-8")
+        files = ["job/subject.npz", "job/config.json"]
+        if document is not None:
+            _write_json(folder / "bench/document.json", document)
+            files.append("bench/document.json")
+        from camera_designer.studio_beam_preview_worker import _prepare
+        from camera_designer.studio_t5_scene import _group_names
+        job = _prepare(folder / "job/subject.npz", folder / "job/config.json", None)
+        if job is None:
+            raise ValueError("A light bake needs a placed source")
+        _write_json(folder / "bake.json", {
+            "schema": SCHEMA, "unit": "m", "frame": "right-handed, +Y up",
+            "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sources": _group_names(job["native_to_laser"]),
+            "lanes_um": [float(v) for v in job["wavelengths"]], "bounds_m": job["bounds"],
+            "contract": {"distance_fade": distance_fade, "thinning": thinning,
+                         "power": "share of the root's emitted power"},
+            "notes": notes or {}, "sha256": {name: _sha256(folder / name) for name in files}})
+        return cls(folder)
+
+    def verify(self):
+        """The job files are the ones the bake was made from."""
+        changed = [name for name, digest in self.meta["sha256"].items() if _sha256(self.folder / name) != digest]
+        if changed:
+            raise ValueError(f"{self.folder}: changed since the bake was made: {changed}")
+
+    def chunks(self):
+        """[(first seed, bursts, path)] in seed order."""
+        found = []
+        for path in (self.folder / "rays").glob("rays-*-*.npz"):
+            if path.name.endswith(".part.npz"):
+                continue
+            _, seed, bursts = path.stem.split("-")
+            found.append((int(seed), int(bursts), path))
+        return sorted(found)
+
+    def next_seed(self):
+        return max((seed + bursts for seed, bursts, _ in self.chunks()), default=0)
+
+    def rays_traced(self):
+        total = 0
+        for _, _, path in self.chunks():
+            with np.load(path) as chunk:
+                total += int(chunk["roots"])
+        return total
+
+    # ---- resume -----------------------------------------------------------------------------------------------
+
+    def trace(self, *, seconds, ray_budget=4096, first_seed=None, chunk_bursts=100, gpu=True, report=None):
+        """Trace for about `seconds` and add the rays. Workers sharing a bake give each its own `first_seed`, far
+        enough apart that no two bursts share a seed."""
+        from camera_designer.studio_beam_preview_worker import BeamBursts
+        self.verify()
+        seed = self.next_seed() if first_seed is None else int(first_seed)
+        thin = self.meta["contract"]["thinning"]
+        bursts = BeamBursts(self.folder / "job/subject.npz", self.folder / "job/config.json", gpu=gpu)
+        traced, stop = 0, time.monotonic() + seconds
+        try:
+            while time.monotonic() < stop:
+                kept, roots, count = [], 0, 0
+                while count < chunk_bursts and time.monotonic() < stop:
+                    batches = []
+                    roots += bursts.burst(seed + count, ray_budget, batches.append)
+                    if batches:
+                        rays = {key: np.concatenate([b[key] for b in batches]) for key in batches[0]}
+                        kept.append(self._columns(rays, thin, seed + count))
+                    count += 1
+                if any(first < seed + count and seed < first + n for first, n, _ in self.chunks()):
+                    raise ValueError(f"Seeds {seed}..{seed + count - 1} are already in this bake")
+                _write_arrays(self.folder / f"rays/rays-{seed:012d}-{count:05d}.npz", roots=roots,
+                              ray_budget=ray_budget,
+                              **{key: np.concatenate([part[key] for part in kept]) for key in RAY_FIELDS})
+                seed, traced = seed + count, traced + roots
+                if report:
+                    report(traced, seed)
+        finally:
+            bursts.close()
+        return traced
+
+    def _columns(self, rays, thin, seed):
+        power = np.square(rays["bands"])
+        if self.meta["contract"]["distance_fade"] == "divided-out":
+            power = np.square(rays["bands"] * _without_distance_fade(rays)[:, None])
+        power /= rays["source_beta"][:, None]
+        if thin:
+            low, high = np.asarray(thin["inside_m"], np.float64)
+            inside = rays["source_group"] == self.meta["sources"].index(thin["source"])
+            for end in ("start_m", "end_m"):
+                inside &= ((rays[end] >= low) & (rays[end] <= high)).all(1)
+            chosen = (rays["ray_tag"].astype(np.int64) * 7919 + seed * 31) % thin["one_in"] == 0
+            power[inside] *= thin["one_in"]
+            power[inside & ~chosen] = 0.
+        row, lane = np.nonzero(power)
+        return {"start_m": rays["start_m"][row].astype(np.float32), "end_m": rays["end_m"][row].astype(np.float32),
+                "power": power[row, lane].astype(np.float32), "lane": lane.astype(np.uint8),
+                "source": rays["source_group"][row].astype(np.uint8), "bounce": rays["bounce"][row].astype(np.uint8),
+                "hit_triangle": rays["hit_triangle"][row].astype(np.int32)}
+
+    # ---- views ------------------------------------------------------------------------------------------------
+
+    def add_view(self, name, camera):
+        """An OverheadPlane or a PerspectiveView the bake can be drawn from."""
+        from dataclasses import asdict
+        kind = type(camera).__name__
+        _camera({"kind": kind, **asdict(camera)})
+        _write_json(self.folder / f"views/{name}/view.json", {"kind": kind, **asdict(camera)})
+
+    def view(self, name):
+        return _camera(json.loads((self.folder / f"views/{name}/view.json").read_text(encoding="utf-8")))
+
+    def surfaces(self, name):
+        """What the view sees of the traced scene: depth_m along the view (infinite where nothing is), normal,
+        albedo and material per pixel. Drawn once per view and kept beside its film."""
+        path = self.folder / f"views/{name}/surfaces.npz"
+        camera = self.view(name)
+        if path.exists():
+            with np.load(path) as saved:
+                return {key: saved[key] for key in saved.files}
+        fixture = json.loads((self.folder / "job/config.json").read_text(encoding="utf-8"))["fixtures"]
+        triangles = np.asarray(fixture["vertices"], np.float64).reshape(-1, 3, 3)
+        seen = _raster(camera, triangles)
+        pbr = np.asarray(fixture["pbr"], np.float32).reshape(-1, 16)
+        material = np.asarray(fixture["material_ids"], np.int64)
+        index = seen.pop("triangle")
+        seen["material"] = np.where(index >= 0, material[index], -1).astype(np.int32)
+        seen["albedo"] = np.where(index[..., None] >= 0, pbr[material[index], :3], 0.).astype(np.float32)
+        _write_arrays(path, **seen)
+        return seen
+
+    def draw(self, name, *, chunks=None):
+        """This view's film of the given chunks (all by default): {"roots", "chunks", "<layer>/<source>/<lane>":
+        (height, width) light sums}, one layer entry per source and lane that has light. The air layer is light
+        scattered by haze along the beams; a perspective view also has surface, light landing on what it sees."""
+        from camera_designer.beam_diagram import OverheadPlane, burst_deposit, view_deposit
+        camera, lanes, film = self.view(name), len(self.meta["lanes_um"]), {}
+        overhead = isinstance(camera, OverheadPlane)
+        if not overhead:
+            seen = self.surfaces(name)
+            depth, facing = seen["depth_m"], seen["normal"]
+
+        def add(layer, channel, pixel, weight):
+            for which in np.unique(channel):
+                key = f"{layer}/{which // lanes}/{which % lanes}"
+                if key not in film:
+                    film[key] = np.zeros(camera.height * camera.width, np.float32)
+                chosen = channel == which
+                np.add.at(film[key], pixel[chosen], weight[chosen].astype(np.float32))
+
+        roots, drawn = 0, []
+        for _, _, path in (self.chunks() if chunks is None else chunks):
+            with np.load(path) as chunk:
+                rays = {key: chunk[key] for key in RAY_FIELDS}
+                roots += int(chunk["roots"])
+            channel = rays["source"].astype(np.int64) * lanes + rays["lane"]
+            for first in range(0, len(channel), 20000):
+                part = slice(first, first + 20000)
+                if overhead:
+                    for which in np.unique(channel[part]):
+                        rows = np.flatnonzero(channel[part] == which) + first
+                        pixel, weight = burst_deposit(camera, rays["start_m"][rows], rays["end_m"][rows],
+                                                      rays["power"][rows], np.ones(len(rows)), 1.)
+                        add("air", np.full(len(pixel), which), pixel, weight)
+                    continue
+                row, pixel, weight = view_deposit(camera, depth, rays["start_m"][part], rays["end_m"][part],
+                                                  rays["power"][part])
+                add("air", channel[part][row], pixel, weight)
+            if not overhead:
+                hit = rays["hit_triangle"] >= 0
+                pixel, weight, kept = _landing(camera, depth, facing, rays["start_m"][hit], rays["end_m"][hit],
+                                               rays["power"][hit])
+                add("surface", channel[hit][kept], pixel, weight)
+            drawn.append(path.name)
+        return {**{key: value.reshape(camera.height, camera.width) for key, value in film.items()},
+                "roots": roots, "chunks": drawn}
+
+    def develop(self, name, workers=1):
+        """Bring this view's saved film up to date with the bake's rays and return it."""
+        path = self.folder / f"views/{name}/film.npz"
+        film = None
+        if path.exists():
+            with np.load(path) as saved:
+                film = {key: saved[key] for key in saved.files}
+        done = set() if film is None else set(film["chunks"].tolist())
+        todo = [chunk for chunk in self.chunks() if chunk[2].name not in done]
+        if not todo:
+            if film is None:
+                raise ValueError("The bake has no rays to draw")
+            return film
+        if not isinstance(self.view(name), _camera_kinds()["OverheadPlane"]):
+            self.surfaces(name)
+        if workers > 1 and len(todo) > 1:
+            from concurrent.futures import ProcessPoolExecutor
+            groups = [todo[i::workers] for i in range(min(workers, len(todo)))]
+            with ProcessPoolExecutor(len(groups)) as pool:
+                parts = list(pool.map(_draw_part, [str(self.folder)] * len(groups), [name] * len(groups), groups))
+        else:
+            parts = [self.draw(name, chunks=todo)]
+        total = {}
+        for part in ([] if film is None else [film]) + parts:
+            for key in part:
+                if key not in ("roots", "chunks"):
+                    total[key] = total[key] + part[key] if key in total else part[key]
+        film = {**total,
+                "roots": np.int64(sum(p["roots"] for p in parts) + (0 if not done else int(film["roots"]))),
+                "chunks": np.asarray(sorted(done | {c for p in parts for c in p["chunks"]}))}
+        _write_arrays(path, **film)
+        return film
+
+    def light(self, film, layer="air"):
+        """{source: (height, width, 3) linear sRGB} of a film: its sums over the rays traced, in lane colours."""
+        from camera_designer.beam_diagram import lane_colours
+        colours, out = lane_colours(self.meta["lanes_um"]), {}
+        for key, value in film.items():
+            if key.startswith(layer + "/"):
+                source, lane = map(int, key.split("/")[1:])
+                image = out.setdefault(self.meta["sources"][source], np.zeros((*value.shape, 3), np.float32))
+                image += value[..., None] * (colours[lane] / float(film["roots"])).astype(np.float32)
+        return out
+
+
+def _camera_kinds():
+    from camera_designer.beam_diagram import OverheadPlane, PerspectiveView
+    return {"OverheadPlane": OverheadPlane, "PerspectiveView": PerspectiveView}
+
+
+def _camera(row):
+    row = dict(row)
+    return _camera_kinds()[row.pop("kind")](**{k: tuple(v) if isinstance(v, list) else v for k, v in row.items()})
+
+
+def _draw_part(folder, name, chunks):
+    return LightBake(folder).draw(name, chunks=chunks)
+
+
+def _landing(camera, depth_m, facing, from_m, points_m, power):
+    """(pixel, weight, row) of light landing on surfaces the view sees: power over the picture area it lands in.
+    A landing counts when the surface drawn at its pixel is the one it struck, to the depth one pixel spans there,
+    and the light came in on the side the view sees."""
+    seen = camera.camera_space(points_m)
+    front = np.flatnonzero(seen[:, 2] > 0)
+    x, y, z = seen[front].T
+    u = np.floor(.5 * camera.width + camera.focal_px * x / z).astype(np.int64)
+    v = np.floor(.5 * camera.height - camera.focal_px * y / z).astype(np.int64)
+    inside = (u >= 0) & (u < camera.width) & (v >= 0) & (v < camera.height)
+    front, z, pixel = front[inside], z[inside], v[inside] * camera.width + u[inside]
+    depth = np.asarray(depth_m)
+    # the drawn surface's own change of depth across a pixel, both ways, is how well it is known there
+    steps = [np.abs(np.diff(depth, axis=axis, append=np.take(depth, [-1], axis))) for axis in (0, 1)]
+    with np.errstate(invalid="ignore"):
+        slack = np.nan_to_num(steps[0] + steps[1], nan=0., posinf=0.).reshape(-1)[pixel]
+    near = np.abs(depth.reshape(-1)[pixel] - z) <= slack + z / camera.focal_px
+    arriving = np.asarray(points_m, np.float64)[front] - np.asarray(from_m, np.float64)[front]
+    near &= (arriving * np.asarray(facing).reshape(-1, 3)[pixel]).sum(1) < 0
+    return pixel[near], power[front[near]] / np.square(z[near]), front[near]
+
+
+def _raster(camera, triangles_m):
+    """The nearest triangle per pixel of a perspective view: its depth along the view, normal and index."""
+    space = camera.camera_space(triangles_m.reshape(-1, 3)).reshape(-1, 3, 3)
+    normal = np.cross(triangles_m[:, 1] - triangles_m[:, 0], triangles_m[:, 2] - triangles_m[:, 0])
+    normal /= np.maximum(np.linalg.norm(normal, axis=1), 1e-30)[:, None]
+    W, H, f = camera.width, camera.height, camera.focal_px
+    depth = np.full((H, W), np.inf)
+    index = np.full((H, W), -1, np.int64)
+    from camera_designer.beam_diagram import NEAR_M
+    for i, corners in enumerate(space):
+        ahead = corners[:, 2] >= NEAR_M
+        if not ahead.any():
+            continue
+        if not ahead.all():
+            points = []
+            for a, b in zip(corners, np.roll(corners, -1, 0)):
+                if a[2] >= NEAR_M:
+                    points.append(a)
+                if (a[2] >= NEAR_M) != (b[2] >= NEAR_M):
+                    points.append(a + (b - a) * (NEAR_M - a[2]) / (b[2] - a[2]))
+        else:
+            points = corners
+        for k in range(1, len(points) - 1):
+            p = np.asarray((points[0], points[k], points[k + 1]))
+            u, v = .5 * W + f * p[:, 0] / p[:, 2], .5 * H - f * p[:, 1] / p[:, 2]
+            x0, x1 = max(int(np.floor(u.min())), 0), min(int(np.ceil(u.max())) + 1, W)
+            y0, y1 = max(int(np.floor(v.min())), 0), min(int(np.ceil(v.max())) + 1, H)
+            area = (u[1] - u[0]) * (v[2] - v[0]) - (u[2] - u[0]) * (v[1] - v[0])
+            if x1 <= x0 or y1 <= y0 or abs(area) < 1e-12:
+                continue
+            X, Y = np.meshgrid(np.arange(x0, x1) + .5, np.arange(y0, y1) + .5)
+            s = ((X - u[0]) * (v[2] - v[0]) - (u[2] - u[0]) * (Y - v[0])) / area
+            t = ((u[1] - u[0]) * (Y - v[0]) - (X - u[0]) * (v[1] - v[0])) / area
+            covered = (s >= 0) & (t >= 0) & (s + t <= 1)
+            if not covered.any():
+                continue
+            # 1/depth is what is linear on the picture
+            z = 1. / np.where(covered, (1 - s - t) / p[0, 2] + s / p[1, 2] + t / p[2, 2], 1.)
+            box = np.s_[y0:y1, x0:x1]
+            nearer = covered & (z < depth[box])
+            depth[box][nearer], index[box][nearer] = z[nearer], i
+    facing = normal[index]
+    toward = np.asarray(camera.eye_m) - triangles_m[index].mean(2)
+    facing = np.where(((facing * toward).sum(-1) < 0)[..., None], -facing, facing)
+    return {"depth_m": depth.astype(np.float32), "triangle": index,
+            "normal": np.where(index[..., None] >= 0, facing, 0.).astype(np.float32)}

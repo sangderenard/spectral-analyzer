@@ -68,7 +68,20 @@ def beam_diagram_equations():
     keep = sp.exp(-dt / tau)
     leak = (sp.Eq(sp.Symbol("gain_next"), gain * keep, evaluate=False),
             sp.Eq(sp.Symbol("share"), (1 - keep) / (roots * gain * keep), evaluate=False))
-    return {"track_point": track, "deposit": deposit, "leak": leak}
+    # view_point: the same k-th sample seen by a pinhole at the origin looking along +c with `f` pixels of focal
+    # length, spaced evenly on the picture. Hazy air sends power * dl / r^2 of the sample's stretch dl to the lens.
+    ac, bc, ay, by, f, cx, cy = sp.symbols("ac bc ay by f cx cy", real=True)
+    s = (k + sp.Rational(1, 2)) / n
+    q = bc + s * (ac - bc)
+    along = s * ac / q
+    x, y, c = ax + (bx - ax) * along, ay + (by - ay) * along, ac * bc / q
+    length = sp.sqrt((bx - ax) ** 2 + (by - ay) ** 2 + (bc - ac) ** 2)
+    view = (sp.Eq(sp.Symbol("u"), cx + f * x / c, evaluate=False),
+            sp.Eq(sp.Symbol("v"), cy - f * y / c, evaluate=False),
+            sp.Eq(sp.Symbol("depth"), c, evaluate=False),
+            sp.Eq(sp.Symbol("weight"), power * length * ac * bc / (q ** 2 * n) / (x ** 2 + y ** 2 + c ** 2),
+                  evaluate=False))
+    return {"track_point": track, "deposit": deposit, "leak": leak, "view_point": view}
 
 
 class _Laws:
@@ -193,3 +206,72 @@ class BeamIntegrator:
         filled = 1. - np.exp(-self.bursts / self.history)
         bands = self.store.reshape(self.plane.height, self.plane.width, -1)
         return bands @ (self._colours * (self.gain / filled))
+
+
+@dataclass(frozen=True)
+class PerspectiveView:
+    """A pinhole camera: eye and target in house metres, a horizontal field of view, a picture in pixels."""
+    eye_m: tuple
+    target_m: tuple
+    fov_degrees: float
+    width: int
+    height: int
+    up: tuple = (0., 1., 0.)
+
+    @property
+    def focal_px(self):
+        return .5 * self.width / np.tan(np.radians(self.fov_degrees) * .5)
+
+    def axes(self):
+        """(3, 3): the picture's right, up and forward in house coordinates."""
+        forward = np.asarray(self.target_m, np.float64) - np.asarray(self.eye_m, np.float64)
+        forward /= np.linalg.norm(forward)
+        right = np.cross(forward, np.asarray(self.up, np.float64))
+        if np.linalg.norm(right) < 1e-9:
+            raise ValueError("The view looks along its own up direction")
+        right /= np.linalg.norm(right)
+        return np.stack([right, np.cross(right, forward), forward])
+
+    def camera_space(self, points_m):
+        return (np.asarray(points_m, np.float64) - np.asarray(self.eye_m, np.float64)) @ self.axes().T
+
+
+#: nearest distance drawn in front of a perspective eye
+NEAR_M = .01
+
+
+def view_deposit(view, depth_m, start_m, end_m, power):
+    """(row, pixel, weight) of segments in hazy air seen by `view`: the view_point law on every sample not behind
+    `depth_m`, the (height, width) distance along the view to the nearest surface."""
+    a, b = view.camera_space(start_m), view.camera_space(end_m)
+    power = np.asarray(power, np.float64)
+    # clip to the picture's own pyramid, so no sample is spent outside it
+    halfx, halfy = .5 * view.width / view.focal_px, .5 * view.height / view.focal_px
+    first, last = np.zeros(len(a)), np.ones(len(a))
+    for normal, offset in (((0, 0, 1), -NEAR_M), ((1, 0, halfx), 0), ((-1, 0, halfx), 0),
+                           ((0, 1, halfy), 0), ((0, -1, halfy), 0)):
+        da, db = a @ np.asarray(normal, float) + offset, b @ np.asarray(normal, float) + offset
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cross = da / (da - db)
+        first = np.where((da < 0) & (db >= 0), np.maximum(first, cross), first)
+        last = np.where((da >= 0) & (db < 0), np.minimum(last, cross), last)
+        last = np.where((da < 0) & (db < 0), -1., last)
+    row = np.flatnonzero(last > first)
+    a, b = a[row] + first[row, None] * (b - a)[row], a[row] + last[row, None] * (b - a)[row]
+    f = view.focal_px
+    span = np.hypot(b[:, 0] / b[:, 2] - a[:, 0] / a[:, 2], b[:, 1] / b[:, 2] - a[:, 1] / a[:, 2]) * f
+    n = np.maximum(1, np.ceil(span * SAMPLES_PER_PIXEL)).astype(np.int64)
+    owner = np.repeat(np.arange(len(n)), n)
+    if not len(owner):
+        return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
+    k = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
+    full = lambda value: np.full(len(owner), float(value))
+    seen = _chunked("view_point", LAW_BATCH, ax=a[owner, 0], ay=a[owner, 1], ac=a[owner, 2], bx=b[owner, 0],
+                    by=b[owner, 1], bc=b[owner, 2], k=k.astype(np.float64), n=n[owner].astype(np.float64),
+                    f=full(f), cx=full(.5 * view.width), cy=full(.5 * view.height), power=power[row][owner])
+    u, v = np.floor(seen["u"]).astype(np.int64), np.floor(seen["v"]).astype(np.int64)
+    inside = np.flatnonzero((u >= 0) & (u < view.width) & (v >= 0) & (v < view.height))
+    pixel = v[inside] * view.width + u[inside]
+    clear = seen["depth"][inside] < np.asarray(depth_m).reshape(-1)[pixel]
+    inside, pixel = inside[clear], pixel[clear]
+    return row[owner[inside]], pixel, seen["weight"][inside]

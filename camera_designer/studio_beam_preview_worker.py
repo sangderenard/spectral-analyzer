@@ -15,6 +15,30 @@ from camera_designer.studio_photo_geometry import prepare_photo_geometry
 from camera_designer.studio_t5_scene import trace_native_studio_beams
 
 
+def _optics(elements, wavelengths):
+    """(lenses, prisms, aperture graph, wave slides) of the placed optics for these lanes."""
+    if not elements:
+        return (), (), None, ()
+    aperture_graph = None
+    from camera_designer.marble_preview_worker import _add_engine_toy_path
+    _add_engine_toy_path()
+    from camera_designer.studio_optical_elements import (
+        placed_plano_convex_lenses, placed_equilateral_prisms,
+        placed_circular_apertures, compile_aperture_rim_graph)
+    lenses = placed_plano_convex_lenses(elements, wavelengths)
+    prisms = placed_equilateral_prisms(elements, wavelengths)
+    from camera_designer.studio_wave_slides import placed_wave_slides
+    slides = placed_wave_slides(elements)
+    if any(item['kind'] == 'apertures' for item in elements):
+        from engine_toy.studio_parts import studio_part_catalog
+        catalogue = {part['key']: part for part in studio_part_catalog(include_instruments=False)['parts']}
+        apertures = placed_circular_apertures(elements, catalogue)
+        aperture_graph = compile_aperture_rim_graph(
+            apertures, lane_count=len(wavelengths),
+            patch_radius_m=60e-6, longitudinal_steps=8)
+    return lenses, prisms, aperture_graph, slides
+
+
 def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
     """The prepared beam job, or None when it has no placed source: scene, lanes, sources and optics."""
     config = json.loads(config_path.read_text(encoding='utf-8'))
@@ -79,30 +103,17 @@ def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
     launch_scene = (scene[0][native_ids], scene[1][native_ids],
                     scene[2], scene[3][native_ids])
     elements = fixture.get('optical_elements') or ()
-    lenses = prisms = ()
-    aperture_graph = None
-    if elements:
-        from camera_designer.marble_preview_worker import _add_engine_toy_path
-        _add_engine_toy_path()
-        from camera_designer.studio_optical_elements import (
-            placed_plano_convex_lenses, placed_equilateral_prisms,
-            placed_circular_apertures, compile_aperture_rim_graph)
-        lenses = placed_plano_convex_lenses(elements, wavelengths)
-        prisms = placed_equilateral_prisms(elements, wavelengths)
-        if any(item['kind'] == 'apertures' for item in elements):
-            from engine_toy.studio_parts import studio_part_catalog
-            catalogue = {part['key']: part for part in studio_part_catalog(include_instruments=False)['parts']}
-            apertures = placed_circular_apertures(elements, catalogue)
-            aperture_graph = compile_aperture_rim_graph(
-                apertures, lane_count=len(wavelengths),
-                patch_radius_m=60e-6, longitudinal_steps=8)
+    lenses, prisms, aperture_graph, slides = _optics(elements, wavelengths)
     from camera_designer.studio_volume_extinction import studio_t5_medium_from_config
     medium, _ = studio_t5_medium_from_config(config)
+    from camera_designer.studio_wave_slides import coherent_feed
     low, high = scene[6]
     return dict(config=config, fixture=fixture, laser_materials=laser_materials, vertices=vertices, stats=stats,
                 wavelengths=wavelengths, plan_report=plan_report, scene=scene, spheres=spheres,
                 native_to_laser=native_to_laser, native_ids=native_ids, launch_scene=launch_scene,
                 sampling=sampling, lenses=lenses, prisms=prisms, aperture_graph=aperture_graph, medium=medium,
+                slides=slides, feed=(coherent_feed(slides, launch_scene, native_ids, native_to_laser, wavelengths)
+                                     if slides else None),
                 bounds=[np.asarray(low).tolist(), np.asarray(high).tolist()])
 
 
@@ -171,6 +182,7 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None, *
         bounds_m=job['bounds'],
         placed_lenses=lenses, placed_prisms=prisms,
         aperture_graph=aperture_graph, participating_medium=medium,
+        wave_slides=job['slides'],
         max_bounces=int(config.get('max_bounces', 8)),
         top_k_per_bounce=32,
         source_groups=native_to_laser,
@@ -184,6 +196,8 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None, *
             segment['laser_id'] = native_to_laser[segment['source_triangle']]
     else:
         result['segments'] = []
+    if job['slides']:
+        result['untraced'] = 'light through the wave slides: a burst session carries it'
     result['wavelengths_um'] = list(wavelengths)
     if plan_report is not None:
         result['band_plan'] = plan_report
@@ -193,13 +207,17 @@ def render(payload: Path, config_path: Path, archive_root: Path | None = None, *
 
 
 class BeamBursts:
-    """One prepared beam job and one open native tracer, traced a burst at a time.
+    """One prepared beam job and its open native tracers, traced a burst at a time.
 
     The scene, its lanes, its sources and its optics are prepared once. Each burst draws fresh roots from the
     placed sources with its own seed and traces them on the kept tracer; `segment_sink` gets every clipped segment,
     a batch of arrays at a time (studio_t5_scene._visible_segments).
-    Close it to stop the tracer's pipeline.
+    Laser light on a wave slide's windows is one coherent field per window, so it goes to a tracer of its own that
+    carries one colour. One burst in WAVES_EVERY traces it, at that many times its power.
+    Close it to stop the tracers' pipelines.
     """
+
+    WAVES_EVERY = 8
 
     def __init__(self, payload: Path, config_path: Path, *, gpu: bool = False):
         from camera_designer.studio_t5_scene import create_native_t5_tracer
@@ -208,9 +226,10 @@ class BeamBursts:
             raise ValueError('a beam burst session needs a placed source')
         job = self.job
         self.gpu = gpu
+        self.waves = {}
         self.tracer = create_native_t5_tracer(job['scene'], job['wavelengths'], job['spheres'],
                                               placed_lenses=job['lenses'], placed_prisms=job['prisms'],
-                                              aperture_graph=job['aperture_graph'])
+                                              aperture_graph=job['aperture_graph'], wave_slides=job['slides'])
 
     @property
     def wavelengths_um(self):
@@ -220,16 +239,97 @@ class BeamBursts:
         """Trace one burst; returns its root count."""
         job = self.job
         roots, _ = _roots(job, seed, ray_budget, None, triangle_seeds=True)
-        result = trace_native_studio_beams(
-            job['scene'], job['wavelengths'], job['spheres'], roots, bounds_m=job['bounds'],
-            placed_lenses=job['lenses'], placed_prisms=job['prisms'], aperture_graph=job['aperture_graph'],
-            participating_medium=job['medium'], max_bounces=int(job['config'].get('max_bounces', 8)),
-            top_k_per_bounce=1, source_groups=job['native_to_laser'], seed=seed, timeout_s=timeout_s,
-            segment_sink=segment_sink, tracer=self.tracer, gpu=self.gpu)
-        return result['roots']
+        drawn, feed, power, mean = len(roots), job['feed'], None, None
+        if feed is not None:
+            names = np.array([job['native_to_laser'][int(t) - 1] for t in roots[:, 7]])
+            beta = roots[:, 10].astype(np.float64)
+            power = {str(name): float(beta[names == name].sum()) for name in np.unique(names)}
+            mean = {str(name): float(beta[names == name].mean()) for name in np.unique(names)}
+            roots = feed.outside(roots, job['native_to_laser'])
+        common = dict(bounds_m=job['bounds'], participating_medium=job['medium'], wave_slides=job['slides'],
+                      max_bounces=int(job['config'].get('max_bounces', 8)), top_k_per_bounce=1,
+                      source_groups=job['native_to_laser'], source_mean_beta=mean, seed=seed, timeout_s=timeout_s,
+                      gpu=self.gpu)
+        trace_native_studio_beams(
+            job['scene'], job['wavelengths'], job['spheres'], roots, placed_lenses=job['lenses'],
+            placed_prisms=job['prisms'], aperture_graph=job['aperture_graph'], segment_sink=segment_sink,
+            tracer=self.tracer, **common)
+        if feed is not None and seed % self.WAVES_EVERY == 0:
+            grid, modes = feed.draw({name: value * self.WAVES_EVERY for name, value in power.items()}, seed)
+            lane = int(np.argmin(np.abs(np.asarray(job['wavelengths']) - 299792458e6 / float(grid[0, 8]))))
+            tracer, scene, wavelengths, (lenses, prisms, graph) = self._wave_tracer(lane)
+
+            def widen(batch):
+                # One colour back into the job's lanes, under tags the main tracer does not use.
+                batch = dict(batch)
+                for key in ('bands', 'phase_rad'):
+                    wide = np.zeros((len(batch[key]), len(job['wavelengths'])))
+                    wide[:, lane] = batch[key][:, 0]
+                    batch[key] = wide
+                batch['ray_tag'] = batch['ray_tag'].astype(np.int64) + (1 << 40)
+                segment_sink(batch)
+
+            trace_native_studio_beams(scene, wavelengths, job['spheres'], grid, placed_lenses=lenses,
+                                      placed_prisms=prisms, aperture_graph=graph, segment_sink=widen, tracer=tracer,
+                                      source_modes=(feed.block, modes), **common)
+        return drawn
+
+    def wave_fields(self):
+        """[WaveFieldRecord]: the complex field leaving every lit wave window, each wave marched by itself. A wave's
+        power is its share of what its source emits."""
+        from camera_designer.studio_wave_slides import _across
+        from camera_designer.wave_film import WaveFieldRecord
+        job, feed, found = self.job, self.job['feed'], {}
+        placed = [(slide, name, center) for slide in job['slides'] for name, center in slide.windows()]
+        for window, source, frequency, rows, modes in () if feed is None else feed.every():
+            lane = int(np.argmin(np.abs(np.asarray(job['wavelengths']) - 299792458e6 / frequency)))
+            tracer, scene, wavelengths, (lenses, prisms, graph) = self._wave_tracer(lane)
+            trace_native_studio_beams(
+                scene, wavelengths, job['spheres'], rows, bounds_m=job['bounds'], placed_lenses=lenses,
+                placed_prisms=prisms, aperture_graph=graph, participating_medium=job['medium'],
+                wave_slides=job['slides'], max_bounces=2, top_k_per_bounce=1, source_groups=job['native_to_laser'],
+                seed=0, tracer=tracer, gpu=self.gpu, source_modes=(feed.block, modes))
+            arenas = tracer.wave_arena_stats()
+            arena = arenas[len(arenas) - len(placed) + window]
+            planes = []
+            for component in (0, 1):
+                shot = tracer.wave_arena_field_snapshot(arena['arena_id'], 0, component, 0)
+                planes.append(np.asarray(shot['re'], np.float64) + 1j * np.asarray(shot['im'], np.float64))
+            found.setdefault((window, source), []).append((lane, float(arena['sample_pitch_m']), np.stack(planes),
+                                                           float(arena['field_power'])))
+        records = []
+        for (window, source), waves in found.items():
+            slide, name, center = placed[window]
+            lanes, pitches, fields, powers = zip(*waves)
+            # The snapshot's own units become power: the march knows what power its field carries.
+            fields = [f * np.sqrt(p / (np.square(np.abs(f)).sum() * pitch ** 2)) if p > 0 else f
+                      for f, p, pitch in zip(fields, powers, pitches)]
+            side, up = _across(slide.axis)
+            records.append(WaveFieldRecord(f'{slide.part}-{name}', source, np.stack(fields).astype(np.complex64),
+                                           np.array(lanes), np.asarray(job['wavelengths'])[list(lanes)] * 1e-6,
+                                           pitches[0], center + slide.half_depth_m * slide.axis, side, up,
+                                           np.asarray(slide.axis)))
+        return records
+
+    def _wave_tracer(self, lane):
+        """The open tracer of one lane with the slides' T4 windows, made when first needed."""
+        if lane not in self.waves:
+            from camera_designer.studio_t5_scene import create_native_t5_tracer
+            job, wavelengths = self.job, (self.job['wavelengths'][lane],)
+            lenses, prisms, graph, _ = _optics(job['fixture'].get('optical_elements') or (), wavelengths)
+            table = np.asarray(job['scene'][2], np.float32).reshape(-1, 32, 12)
+            narrow = np.zeros_like(table)
+            narrow[:, 0] = table[:, lane]
+            scene = (*job['scene'][:2], narrow.reshape(-1, 12), *job['scene'][3:])
+            tracer = create_native_t5_tracer(scene, wavelengths, job['spheres'], placed_lenses=lenses,
+                                             placed_prisms=prisms, aperture_graph=graph, wave_slides=job['slides'],
+                                             wave_windows=True)
+            self.waves[lane] = tracer, scene, wavelengths, (lenses, prisms, graph)
+        return self.waves[lane]
 
     def close(self):
-        self.tracer.stop_pipeline()
+        for tracer in (self.tracer, *(kept[0] for kept in self.waves.values())):
+            tracer.stop_pipeline()
 
 
 def main() -> int:

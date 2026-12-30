@@ -36,7 +36,8 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42, 
     Native beta already contains area / count and wavelength compensation.
 
     The native launcher rotates one point set by its seed, so triangles that share a seed fire along the same
-    few directions. `triangle_seeds` draws a seed per triangle from `seed`, and every root gets its own.
+    few directions. `triangle_seeds` draws a seed per triangle from `seed`, and every root gets its own; it also
+    deals the bands among a triangle's roots at random.
     """
     import _spectral_kernels as native
     geom, shade, materials, triangles = scene[:4]
@@ -68,16 +69,17 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42, 
         np.asarray(materials,np.float64),len(table),frequencies,299792458.,np.zeros(bands))
     try:
         tracer.set_tri_ior(0,len(selected),int(native.MAT_FLAG_EMISSIVE))
-        expected = 0
+        launched = []
         # Each emitter launches its declared surface law (ray-bundle contract); a material
         # without a declaration, or a Lambertian one, keeps the cosine launcher.
         launch = {int(m): material_launch_kwargs(int(m), wavelengths_um) for m in np.unique(mat_ids[selected])}
         seeds = (np.random.SeedSequence(int(seed)).generate_state(len(counts)) & 0x7fffffff
                  if triangle_seeds else np.full(len(counts), int(seed)))
         for i, count in enumerate(counts):
-            expected += tracer.submit_emissive_triangles(np.array([i],np.int32),int(count),
+            launched.append(tracer.submit_emissive_triangles(np.array([i],np.int32),int(count),
                 max_bounces=1,min_amplitude=0.,max_children=1,seed=int(seeds[i]),
-                use_gpu_compute=False,gpu_all_stages=False,**launch[int(mat_ids[selected[i]])])
+                use_gpu_compute=False,gpu_all_stages=False,**launch[int(mat_ids[selected[i]])]))
+        expected=sum(launched)
         deadline=time.monotonic()+10.
         while tracer.in_flight_count() and time.monotonic()<deadline:
             time.sleep(.001)
@@ -108,6 +110,13 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42, 
         rows[:,:3]=roots['pos'];rows[:,3]=1.;rows[:,4:7]=roots['dir_out']
         rows[:,7]=selected[roots['tri_id']]+1
         rows[:,8]=spectra['frequency_hz'];rows[:,10]=spectra['beta_re']
+        if triangle_seeds:
+            # The launcher deals bands by sample index, and the index is also what places a sample: with two bands,
+            # each leaves half the face. Where a ray starts and heads does not depend on its band, so deal them anew.
+            deal=np.random.default_rng(int(seed))
+            for start,count in zip(np.cumsum(launched)-launched,launched):
+                order=start+deal.permutation(count)
+                rows[start:start+count,8],rows[start:start+count,10]=rows[order,8],rows[order,10]
         if not np.isfinite(rows).all():
             raise RuntimeError('native emitter produced nonfinite roots')
         return rows

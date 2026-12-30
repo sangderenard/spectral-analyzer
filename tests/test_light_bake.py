@@ -30,7 +30,8 @@ def _bake(folder, chunks=2, rays=40):
                          start_m=(draw.random((rays, 3)) * .5 + .3).astype(np.float32), end_m=end.astype(np.float32),
                          power=draw.random(rays).astype(np.float32), lane=draw.integers(0, 3, rays).astype(np.uint8),
                          source=draw.integers(0, 2, rays).astype(np.uint8), bounce=np.zeros(rays, np.uint8),
-                         hit_triangle=np.zeros(rays, np.int32))
+                         hit_triangle=np.zeros(rays, np.int32), unlinked=0,
+                         phase_rad=draw.uniform(-3., 3., rays).astype(np.float32), path_m=np.ones(rays, np.float32))
     bake = lb.LightBake(folder)
     bake.add_view("top", OverheadPlane((0., 1.), (0., 1.), 60))
     bake.add_view("eye", PerspectiveView((.5, 1.4, 2.2), (.5, .2, .5), 50., 90, 70))
@@ -87,15 +88,47 @@ def test_a_source_can_be_switched_off_after_the_trace(tmp_path):
     assert pic.picture(bake, "eye", film, {}, **dark).max() == 0.
 
 
+def test_ribbons_carry_the_light_of_all_the_rays_to_the_export_and_the_phong_view(tmp_path):
+    from pxr import Usd, UsdGeom
+    bake = _bake(tmp_path, chunks=1, rays=30)
+    with np.load(bake.chunks()[0][2]) as chunk:
+        rays = dict(chunk)
+    length = lambda r: np.linalg.norm(r["end_m"] - r["start_m"], axis=1)
+    ribbons = bake.ribbons(per_source=500)
+    for source in (0, 1):
+        whole, drawn = rays["source"] == source, ribbons["source"] == source
+        assert (ribbons["strength"] * length(ribbons))[drawn].sum() == pytest.approx(
+            (rays["power"] * length(rays))[whole].sum() / 100, rel=1e-5)
+    rows = json.loads(out.write_ribbons(tmp_path / "r.json", bake, segments=500).read_text())["segments"]
+    np.testing.assert_allclose([r["strength"] for r in rows], ribbons["strength"])
+    np.testing.assert_allclose([r["phase_rad"] for r in rows], ribbons["phase_rad"])
+    bodies, surfaces = out.beam_bodies(bake, segments=500)
+    stage = Usd.Stage.Open(out.write_usd(tmp_path / "beams.usdc", bodies, surfaces).as_posix())
+    phase = [np.asarray(UsdGeom.PrimvarsAPI(p).GetPrimvar("phase_rad").Get()) for p in stage.Traverse()
+             if p.IsA(UsdGeom.Mesh)]
+    np.testing.assert_allclose(np.sort(np.concatenate(phase)[::6]), np.sort(ribbons["phase_rad"]))
+
+
 def test_distance_fade_comes_out_of_every_strike():
     paths = np.array([1., 3., 4.])
     faded = np.cumprod(1. / (1. + paths))
     rays = {"ray_tag": np.zeros(3, np.int64), "bounce": np.arange(3), "path_len_m": paths,
             "hit_triangle": np.array([5, 6, 7])}
     np.testing.assert_allclose(faded * lb._without_distance_fade(rays), 1.)
-    rays["bounce"] = np.array([0, 1, 1])
-    with pytest.raises(RuntimeError, match="two paths"):
-        lb._without_distance_fade(rays)
+
+
+def test_two_rays_on_one_tag_are_told_apart_by_their_paths():
+    # two chains, 1 -> 3 and 2 -> 5, interleaved under one tag
+    ends, starts = np.array([1., 2., 5., 3.]), np.array([.5, .5, 2., 1.])
+    rays = {"ray_tag": np.zeros(4, np.int64), "bounce": np.array([0, 0, 1, 1]), "path_len_m": ends,
+            "path_at_seg_m": starts, "hit_triangle": np.arange(4)}
+    np.testing.assert_allclose(lb._without_distance_fade(rays), [2., 3., 3. * 6., 2. * 4.])
+    # two strikes at one path are alike: either parent gives the same answer
+    rays["path_len_m"], rays["path_at_seg_m"] = np.array([2., 2., 5., 3.]), np.array([.5, .5, 2., 2.])
+    np.testing.assert_allclose(lb._without_distance_fade(rays), [3., 3., 18., 12.])
+    # an optic lengthened the second ray's path on the way: its history is not known
+    rays["path_at_seg_m"] = np.array([.5, .5, 2., 2.1])
+    np.testing.assert_allclose(lb._without_distance_fade(rays), [3., 3., 18., 0.])
 
 
 def _volume(points, faces):

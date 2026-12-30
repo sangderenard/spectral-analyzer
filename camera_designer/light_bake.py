@@ -6,6 +6,7 @@
       job/config.json
       bench/document.json       the machine graph the job was built from (optional; for editing and export)
       rays/rays-<seed>-<n>.npz  n bursts of ray segments; a chunk is written once and never changed
+      fields/<window>.npz       the complex wave leaving a T4 window, per wavelength and polarization
       views/<view>/view.json    a camera
       views/<view>/film.npz     its light sums per channel, and the chunks already in them
       pictures/                 finished pictures, each beside the exposures that made it
@@ -27,8 +28,13 @@ from pathlib import Path
 
 import numpy as np
 
-SCHEMA = "light-bake-v1"
-RAY_FIELDS = ("start_m", "end_m", "power", "lane", "source", "bounce", "hit_triangle")
+SCHEMA = "light-bake-v2"
+#: v1 kept no phase and counted every drawn ray alike, whatever its lane's share of the source: light() puts that right
+OLD_SCHEMA = "light-bake-v1"
+DRAWN_FIELDS = ("start_m", "end_m", "power", "lane", "source", "bounce", "hit_triangle")
+#: phase_rad: the wave's phase at end_m, modulo a turn; d metres before it, in air, it is 2 pi d / wavelength less.
+#: path_m: the light's optical path from its source to end_m
+RAY_FIELDS = (*DRAWN_FIELDS, "phase_rad", "path_m")
 #: what each segment's 1/(1 + path) from the native tracer's acoustic T1 law becomes in the bake
 DISTANCE_FADE = ("divided-out", "kept")
 
@@ -53,23 +59,43 @@ def _sha256(path: Path):
 
 
 def _without_distance_fade(rays):
-    """Divide out 1/(1 + path) at every strike up to each segment, so a ray keeps its power until a surface takes
-    some. A burst's whole ray history must be in `rays`."""
+    """What undoes 1/(1 + path) at every strike up to each segment, so a ray keeps its power until a surface takes
+    some. A burst's whole ray history must be in `rays`. A wave window fades nothing itself. The rays it sends out share
+    a tag, so there a segment is known by the path it sets out at, which is exactly the path its parent struck at. One
+    that met an optic in between does not match: it gets 0 and ends there."""
     strike = rays["hit_triangle"] >= 0
-    tags, bounces = rays["ray_tag"].astype(np.int64), rays["bounce"].astype(np.int64)
+    tags = np.unique(rays["ray_tag"].astype(np.int64), return_inverse=True)[1]
+    bounces, ends = rays["bounce"].astype(np.int64), rays["path_len_m"]
+    pair, count = np.unique(np.stack([tags[strike], bounces[strike]], 1), axis=0, return_counts=True)
+    shared = np.isin(tags, pair[count > 1, 0])
     factor = np.ones((int(tags.max()) + 1, int(bounces.max()) + 1))
-    factor[tags[strike], bounces[strike]] = 1. + rays["path_len_m"][strike]
-    if not np.array_equal(factor[tags[strike], bounces[strike]], 1. + rays["path_len_m"][strike]):
-        raise RuntimeError("One ray tag has two paths at one bounce; its distance fade is not known")
-    return np.cumprod(factor, 1)[tags, bounces]
+    factor[tags[strike], bounces[strike]] = 1. + ends[strike]
+    undo = np.cumprod(factor, 1)[tags, bounces]
+    rows = np.flatnonzero(shared)
+    first = {}
+    for tag, bounce in zip(tags[rows], bounces[rows]):
+        first[tag] = min(first.get(tag, bounce), bounce)
+    struck = {}
+    for row in rows[np.argsort(bounces[rows], kind="stable")]:
+        tag, bounce = tags[row], bounces[row]
+        sets_out = float(rays["path_at_seg_m"][row] if strike[row] else ends[row])
+        before = 1. if bounce == first[tag] else struck.get((tag, bounce - 1, sets_out), 0.)
+        undo[row] = before * (1. + ends[row]) if strike[row] else before
+        if strike[row]:
+            key = (tag, bounce, float(ends[row]))
+            # Two strikes at one path are alike unless their histories differ.
+            undo_here = undo[row] if struck.get(key, undo[row]) == undo[row] else 0.
+            struck[key] = undo_here
+    return undo
 
 
 class LightBake:
     def __init__(self, folder):
         self.folder = Path(folder)
         self.meta = json.loads((self.folder / "bake.json").read_text(encoding="utf-8"))
-        if self.meta.get("schema") != SCHEMA:
+        if self.meta.get("schema") not in (SCHEMA, OLD_SCHEMA):
             raise ValueError(f"{self.folder} is not a {SCHEMA} folder")
+        self._lane_weight = None
 
     # ---- save -------------------------------------------------------------------------------------------------
 
@@ -101,7 +127,7 @@ class LightBake:
             "sources": _group_names(job["native_to_laser"]),
             "lanes_um": [float(v) for v in job["wavelengths"]], "bounds_m": job["bounds"],
             "contract": {"distance_fade": distance_fade, "thinning": thinning,
-                         "power": "share of the root's emitted power"},
+                         "power": "in mean drawn rays of its source"},
             "notes": notes or {}, "sha256": {name: _sha256(folder / name) for name in files}})
         return cls(folder)
 
@@ -138,13 +164,15 @@ class LightBake:
         enough apart that no two bursts share a seed."""
         from camera_designer.studio_beam_preview_worker import BeamBursts
         self.verify()
+        if self.meta["schema"] != SCHEMA:
+            raise ValueError(f"{self.folder} is a {OLD_SCHEMA} bake: it can be drawn, not added to")
         seed = self.next_seed() if first_seed is None else int(first_seed)
         thin = self.meta["contract"]["thinning"]
         bursts = BeamBursts(self.folder / "job/subject.npz", self.folder / "job/config.json", gpu=gpu)
         traced, stop = 0, time.monotonic() + seconds
         try:
             while time.monotonic() < stop:
-                kept, roots, count = [], 0, 0
+                kept, roots, count, self._unlinked = [], 0, 0, 0
                 while count < chunk_bursts and time.monotonic() < stop:
                     batches = []
                     roots += bursts.burst(seed + count, ray_budget, batches.append)
@@ -155,7 +183,7 @@ class LightBake:
                 if any(first < seed + count and seed < first + n for first, n, _ in self.chunks()):
                     raise ValueError(f"Seeds {seed}..{seed + count - 1} are already in this bake")
                 _write_arrays(self.folder / f"rays/rays-{seed:012d}-{count:05d}.npz", roots=roots,
-                              ray_budget=ray_budget,
+                              ray_budget=ray_budget, unlinked=self._unlinked,
                               **{key: np.concatenate([part[key] for part in kept]) for key in RAY_FIELDS})
                 seed, traced = seed + count, traced + roots
                 if report:
@@ -167,8 +195,10 @@ class LightBake:
     def _columns(self, rays, thin, seed):
         power = np.square(rays["bands"])
         if self.meta["contract"]["distance_fade"] == "divided-out":
-            power = np.square(rays["bands"] * _without_distance_fade(rays)[:, None])
-        power /= rays["source_beta"][:, None]
+            unfaded = _without_distance_fade(rays)
+            self._unlinked += int((unfaded == 0.).sum())
+            power = np.square(rays["bands"] * unfaded[:, None])
+        power /= rays["source_mean_beta"][:, None]
         if thin:
             low, high = np.asarray(thin["inside_m"], np.float64)
             inside = rays["source_group"] == self.meta["sources"].index(thin["source"])
@@ -181,7 +211,69 @@ class LightBake:
         return {"start_m": rays["start_m"][row].astype(np.float32), "end_m": rays["end_m"][row].astype(np.float32),
                 "power": power[row, lane].astype(np.float32), "lane": lane.astype(np.uint8),
                 "source": rays["source_group"][row].astype(np.uint8), "bounce": rays["bounce"][row].astype(np.uint8),
-                "hit_triangle": rays["hit_triangle"][row].astype(np.int32)}
+                "hit_triangle": rays["hit_triangle"][row].astype(np.int32),
+                "phase_rad": rays["phase_rad"][row, lane].astype(np.float32),
+                "path_m": rays["path_at_end_m"][row].astype(np.float32)}
+
+    def lane_weight(self):
+        """(sources, lanes) factors for the powers of an old bake: each lane's share of its source, over the even
+        share its rays were counted with. Ones for a new bake."""
+        if self._lane_weight is None:
+            weight = np.ones((len(self.meta["sources"]), len(self.meta["lanes_um"])))
+            if self.meta["schema"] == OLD_SCHEMA:
+                from camera_designer.studio_beam_preview_worker import _prepare, _roots
+                job = _prepare(self.folder / "job/subject.npz", self.folder / "job/config.json", None)
+                roots, _ = _roots(job, 0, 4096, None, triangle_seeds=True)
+                lane = np.argmin(np.abs(roots[:, 8, None] - 299792458. / (np.asarray(job["wavelengths"]) * 1e-6)), 1)
+                source = np.array([self.meta["sources"].index(job["native_to_laser"][int(t) - 1])
+                                   for t in roots[:, 7]])
+                power, count = np.zeros_like(weight), np.zeros_like(weight)
+                np.add.at(power, (source, lane), roots[:, 10])
+                np.add.at(count, (source, lane), 1.)
+                with np.errstate(invalid="ignore"):
+                    weight = np.where(count > 0, power / count, 0.) / (power.sum(1) / count.sum(1))[:, None]
+            self._lane_weight = weight
+        return self._lane_weight
+
+    def save_wave_fields(self, *, gpu=True):
+        """March every wave window once and keep its complex field: fields/<window>.npz (wave_film.WaveFieldRecord)."""
+        from camera_designer.studio_beam_preview_worker import BeamBursts
+        self.verify()
+        bursts = BeamBursts(self.folder / "job/subject.npz", self.folder / "job/config.json", gpu=gpu)
+        try:
+            records = bursts.wave_fields()
+        finally:
+            bursts.close()
+        for record in records:
+            record.save(self.folder / f"fields/{record.window}.npz")
+        return records
+
+    def wave_fields(self):
+        from camera_designer.wave_film import WaveFieldRecord
+        return [WaveFieldRecord.load(path) for path in sorted((self.folder / "fields").glob("*.npz"))]
+
+    def ribbons(self, *, per_source=1500, seed=0):
+        """{column: array}: a fair sample of the bake's ray segments, the same one the export and the Phong view draw.
+        Segments are drawn by power times length, so each stands for an equal share of its source's light; `strength`
+        is that share per metre, per ray traced, and drawing every ribbon that bright adds up to the whole film."""
+        chunks = self.chunks()
+        if not chunks:
+            return {}
+        with np.load(chunks[0][2]) as chunk:
+            rays = {key: chunk[key] for key in chunk.files if chunk[key].ndim}
+            roots = int(chunk["roots"])
+        length = np.linalg.norm(rays["end_m"].astype(np.float64) - rays["start_m"], axis=1)
+        light = rays["power"].astype(np.float64) * self.lane_weight()[rays["source"], rays["lane"]] * length
+        draw, rows, strength = np.random.default_rng(seed), [], []
+        for source in range(len(self.meta["sources"])):
+            its = np.flatnonzero((rays["source"] == source) & (length > 1e-6) & (light > 0.))
+            if len(its):
+                total = light[its].sum()
+                chosen, times = np.unique(draw.choice(its, per_source, p=light[its] / total), return_counts=True)
+                rows.append(chosen)
+                strength.append(total * times / (per_source * roots * length[chosen]))
+        rows = np.concatenate(rows)
+        return {**{key: value[rows] for key, value in rays.items()}, "strength": np.concatenate(strength)}
 
     # ---- views ------------------------------------------------------------------------------------------------
 
@@ -236,7 +328,7 @@ class LightBake:
         roots, drawn = 0, []
         for _, _, path in (self.chunks() if chunks is None else chunks):
             with np.load(path) as chunk:
-                rays = {key: chunk[key] for key in RAY_FIELDS}
+                rays = {key: chunk[key] for key in DRAWN_FIELDS}
                 roots += int(chunk["roots"])
             channel = rays["source"].astype(np.int64) * lanes + rays["lane"]
             for first in range(0, len(channel), 20000):
@@ -296,12 +388,12 @@ class LightBake:
     def light(self, film, layer="air"):
         """{source: (height, width, 3) linear sRGB} of a film: its sums over the rays traced, in lane colours."""
         from camera_designer.beam_diagram import lane_colours
-        colours, out = lane_colours(self.meta["lanes_um"]), {}
+        colours, weights, out = lane_colours(self.meta["lanes_um"]), self.lane_weight(), {}
         for key, value in film.items():
             if key.startswith(layer + "/"):
                 source, lane = map(int, key.split("/")[1:])
                 image = out.setdefault(self.meta["sources"][source], np.zeros((*value.shape, 3), np.float32))
-                image += value[..., None] * (colours[lane] / float(film["roots"])).astype(np.float32)
+                image += value[..., None] * (colours[lane] * weights[source, lane] / float(film["roots"])).astype(np.float32)
         return out
 
 

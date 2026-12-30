@@ -87,7 +87,8 @@ def beam_diagram_equations():
 class _Laws:
     """Each law compiled once per batch through Turing's native law kernels (SymPy -> AbstractTensor -> LLVM)."""
 
-    def __init__(self):
+    def __init__(self, equations, name):
+        self._equations, self._name = equations, name
         self._compiled, self._kernels = {}, {}
 
     def __call__(self, law, batch, **columns):
@@ -95,19 +96,19 @@ class _Laws:
         from src.compiler.symbolic_equation_compiler import compile_sympy_equations
 
         if law not in self._compiled:
-            self._compiled[law] = compile_sympy_equations(beam_diagram_equations()[law],
-                                                          name=f"beam_diagram_{law}", dtype="float64")
+            self._compiled[law] = compile_sympy_equations(self._equations()[law],
+                                                          name=f"{self._name}_{law}", dtype="float64")
         key = (law, batch)
         if key not in self._kernels:
-            self._kernels[key] = law_kernel(self._compiled[law], f"beam_diagram_{law}", batch, "llvm")
+            self._kernels[key] = law_kernel(self._compiled[law], f"{self._name}_{law}", batch, "llvm")
         kernel = self._kernels[key]
         return kernel({name: np.ascontiguousarray(columns[name], np.float64) for name in kernel.argument_names})
 
 
-LAWS = _Laws()
+LAWS = _Laws(beam_diagram_equations, "beam_diagram")
 
 
-def _chunked(law, batch, **columns):
+def _chunked(law, batch, laws=LAWS, **columns):
     """Run a law over columns of any length in fixed batches; the last batch is padded with its first row."""
     length = len(next(iter(columns.values())))
     outputs = {}
@@ -116,7 +117,7 @@ def _chunked(law, batch, **columns):
         used = len(next(iter(part.values())))
         if used < batch:
             part = {name: np.concatenate([c, np.repeat(c[:1], batch - used)]) for name, c in part.items()}
-        for name, value in LAWS(law, batch, **part).items():
+        for name, value in laws(law, batch, **part).items():
             outputs.setdefault(name, []).append(np.asarray(value)[:used])
     return {name: np.concatenate(values) for name, values in outputs.items()}
 

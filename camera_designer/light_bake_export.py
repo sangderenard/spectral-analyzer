@@ -3,6 +3,7 @@
     export/scene.usda    open this in Blender, Houdini or usdview: bench + beams + cameras
     export/bench.usdc    every part as its own named mesh, with its material
     export/beams.usdc    ray segments as thin glowing tubes, one mesh per source and wavelength lane
+    export/ribbons.json  the same segments for the Studio's Phong view, with colour, phase and path
     export/scene.glb     the same meshes in one file for glTF viewers
     export/<view>-<source>.tif   a view's film, 32-bit linear sRGB, one file per source
 
@@ -14,7 +15,7 @@ from __future__ import annotations
 import json
 import re
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +40,7 @@ class Body:
     faces: np.ndarray    # (F, 3)
     surface: str
     identity: str = ""
+    data: dict = field(default_factory=dict)    # {name: one float per face}
 
 
 def _name(text):
@@ -110,6 +112,11 @@ def optic_bodies(optic):
                 faces += [(a, b + 3, b), (a, a + 3, b + 3)]
             halves.append((name, optic["glass"], np.concatenate([base, base + 2 * up]), np.asarray(faces, np.int64)))
         return halves
+    if form == "phase-slit-slide":
+        from camera_designer.studio_wave_slides import slide_solids
+        # The same closed boxes the tracer's wave marches through.
+        return [(name, optic["foil_material"] if kind == "metal" else optic["film_glass"], tri.reshape(-1, 3),
+                 np.arange(len(tri) * 3).reshape(-1, 3)) for name, kind, _, tri in slide_solids(optic)]
     heights = np.linspace(0., .5 * optic["diameter_m"], 25)
     if form == "plano-convex":
         # the curved face's vertex, and the axis along which light leaves it: the flat lies the other way or along it
@@ -170,24 +177,17 @@ def bench_bodies(document):
 
 
 def beam_bodies(bake, *, segments=1500, radius_m=1.5e-4, seed=0):
-    """([Body], {name: Surface}): up to `segments` ray segments of each source, drawn at random by power times
-    length, as three-sided tubes."""
+    """([Body], {name: Surface}): the bake's ribbons, `segments` drawn per source, as three-sided tubes."""
     from camera_designer.beam_diagram import lane_colours
 
-    chunks = bake.chunks()
-    if not chunks:
+    rays = bake.ribbons(per_source=segments, seed=seed)
+    if not rays:
         return [], {}
-    with np.load(chunks[0][2]) as chunk:
-        rays = {key: chunk[key] for key in ("start_m", "end_m", "power", "lane", "source")}
-    colours, draw = lane_colours(bake.meta["lanes_um"]), np.random.default_rng(seed)
+    colours = lane_colours(bake.meta["lanes_um"])
     length = np.linalg.norm(rays["end_m"] - rays["start_m"], axis=1)
     bodies, surfaces = [], {}
     for index, source in enumerate(bake.meta["sources"]):
-        rows = np.flatnonzero((rays["source"] == index) & (length > 1e-6))
-        if not len(rows):
-            continue
-        share = (rays["power"] * length)[rows].astype(np.float64)
-        rows = draw.choice(rows, min(segments, len(rows)), replace=False, p=share / share.sum())
+        rows = np.flatnonzero(rays["source"] == index)
         for lane in np.unique(rays["lane"][rows]):
             chosen = rows[rays["lane"][rows] == lane]
             a, b = rays["start_m"][chosen].astype(np.float64), rays["end_m"][chosen].astype(np.float64)
@@ -202,8 +202,27 @@ def beam_bodies(bake, *, segments=1500, radius_m=1.5e-4, seed=0):
             faces = (np.arange(len(chosen))[:, None, None] * 6 + tube).reshape(-1, 3)
             name = f"{source}_{bake.meta['lanes_um'][lane] * 1000:.0f}nm"
             surfaces[name] = Surface(name, (0., 0., 0.), 1., opacity=.35, emission=tuple(colours[lane]))
-            bodies.append(Body(("beams", source, name), points, faces, name, name))
+            wave = {"wavelength_um": np.full(len(chosen), bake.meta["lanes_um"][lane])}
+            wave.update({key: rays[key][chosen] for key in ("strength", "phase_rad", "path_m") if key in rays})
+            bodies.append(Body(("beams", source, name), points, faces, name, name,
+                               {key: np.repeat(value, len(tube)) for key, value in wave.items()}))
     return bodies, surfaces
+
+
+def write_ribbons(path, bake, *, segments=1500, seed=0):
+    """The ribbons as the Studio's Phong view reads them (marble_laser_ribbons.js)."""
+    from camera_designer.beam_diagram import lane_colours
+    rays = bake.ribbons(per_source=segments, seed=seed)
+    colours = lane_colours(bake.meta["lanes_um"])
+    rows = [{"laser_id": bake.meta["sources"][int(rays["source"][i])], "start_m": rays["start_m"][i].tolist(),
+             "end_m": rays["end_m"][i].tolist(), "strength": float(rays["strength"][i]), "source_beta": 1.,
+             "color_rgb": colours[rays["lane"][i]].tolist(),
+             "wavelength_um": bake.meta["lanes_um"][int(rays["lane"][i])],
+             **{key: float(rays[key][i]) for key in ("phase_rad", "path_m") if key in rays}}
+            for i in range(len(rays.get("lane", ())))]
+    Path(path).write_text(json.dumps({"schema": "light-bake-ribbons-v1", "unit": "m", "segments": rows}),
+                          encoding="utf-8")
+    return Path(path)
 
 
 # ---- writers ------------------------------------------------------------------------------------------------------
@@ -256,6 +275,9 @@ def write_usd(path, bodies, surfaces, cameras=()):
         mesh.CreateDoubleSidedAttr(True)
         mesh.CreateExtentAttr(Vt.Vec3fArray([Gf.Vec3f(*map(float, body.points.min(0))),
                                              Gf.Vec3f(*map(float, body.points.max(0)))]))
+        for key, value in body.data.items():
+            UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(key, Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.uniform).Set(
+                Vt.FloatArray.FromNumpy(np.ascontiguousarray(value, np.float32)))
         for key, value in (("identity", body.identity), ("material", body.surface)):
             mesh.GetPrim().CreateAttribute(f"userProperties:{key}", Sdf.ValueTypeNames.String).Set(value)
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(bound[body.surface])
@@ -359,6 +381,7 @@ def export(bake, *, segments=1500):
         UsdGeom.Xform.Define(stage, f"/light_bake/{layer.stem}").GetPrim().GetReferences().AddReference("./" + layer.name)
     stage.GetRootLayer().Save()
     written.append(scene)
+    written.append(write_ribbons(folder / "ribbons.json", bake, segments=segments))
     written.append(write_glb(folder / "scene.glb", bench + beams, {**bench_surfaces, **beam_surfaces}))
     import tifffile
     for name, _ in views:

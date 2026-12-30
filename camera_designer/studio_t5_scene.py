@@ -93,8 +93,8 @@ def native_t5_scene_inputs(scene: tuple, wavelengths_um, spheres=None) -> dict:
 
 
 def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
-                            placed_lenses=(), placed_prisms=(), aperture_graph=None,
-                            camera=None, sensor_resolution=None, aperture_samples=1,
+                            placed_lenses=(), placed_prisms=(), aperture_graph=None, wave_slides=(),
+                            wave_windows=False, camera=None, sensor_resolution=None, aperture_samples=1,
                             record_t5_connections=False, film_response=None):
     """Install the verified Studio scene on the existing native T1–T5 tracer.
 
@@ -105,6 +105,8 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
     from bdpt_integrator import CAMERA_MODE_THIN_LENS_GEOMETRIC
     from .studio_optical_elements import scene_with_lens_proxies
 
+    from .studio_wave_slides import install_wave_slides, scene_with_wave_slides
+    scene, slide_triangles = scene_with_wave_slides(scene, wave_slides, wavelengths_um)
     placed_t2 = (*placed_lenses, *placed_prisms)
     proxy_start = len(scene[3])
     native_scene = scene_with_lens_proxies(scene, placed_t2)
@@ -215,6 +217,8 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
                 exact_t2_registered=bool(placed_t2),
                 clear_existing_scale_contexts=False,
             )
+        if wave_windows:
+            install_wave_slides(tracer, wave_slides, slide_triangles)
         if sensor_ids is not None:
             tracer.register_tri_group(
                 native.TRI_GROUP_ROLE_EMISSIVE, native.TRI_GROUP_SAMPLE_AREA,
@@ -248,9 +252,13 @@ def _group_names(source_groups):
     return [''] if source_groups is None else sorted(set(source_groups.values()))
 
 
-def _visible_segments(records, active, bounds, max_bounces, source_groups):
+def _visible_segments(records, active, bounds, max_bounces, source_groups, wavelengths_um, mean_beta):
     """One drained batch's strikes and misses, clipped to the display bounds: one array per field, one row per
-    segment, in record order. `hit_triangle` is -1 for a miss; `source_group` indexes `_group_names`."""
+    segment, in record order. `hit_triangle` is -1 for a miss; `source_group` indexes `_group_names`.
+
+    `phase_rad` is the native amplitude's phase per lane at the segment's drawn end, where it lands, and
+    `path_at_end_m` the light's optical path there; d metres before it, in air, the phase is 2 pi d / wavelength less.
+    Positions are 32-bit and know a wavelength only near the origin: take phase from here, not from distances."""
     from .studio_scattering_segments import clip_rays
 
     kind = np.asarray(records['kind'])
@@ -273,13 +281,14 @@ def _visible_segments(records, active, bounds, max_bounces, source_groups):
     kept = (strength > 0) & (bounce >= 0) & (bounce < max_bounces)
     rows, strike, start, ray, first, last, bands, strength, bounce = (
         value[kept] for value in (rows, strike, start, ray, first, last, bands, strength, bounce))
+    phase, path_at_end = _segment_phase(records, rows, strike, ray, last, wavelengths_um)
     source = np.asarray(records['src_id'], np.int64)[rows]
     if ((source < 0) | (source >= len(active))).any():
         raise RuntimeError('native Studio beam source identity is invalid')
     triangle = active[source, 7].astype(np.int64) - 1
     group = np.zeros(len(rows), np.int64)
+    names = _group_names(source_groups)
     if source_groups is not None:
-        names = _group_names(source_groups)
         placed, where = np.unique(triangle, return_inverse=True)
         if any(int(value) not in source_groups for value in placed):
             raise RuntimeError('native Studio beam source has no placed laser identity')
@@ -288,9 +297,25 @@ def _visible_segments(records, active, bounds, max_bounces, source_groups):
             'bands': bands, 'strength': strength, 'bounce': bounce,
             'ray_tag': np.asarray(records['tag'])[rows], 'source_id': source, 'source_triangle': triangle,
             'source_group': group, 'source_beta': active[source, 10].astype(np.float64),
+            'source_mean_beta': np.array([mean_beta.get(name, np.nan) for name in names])[group],
+            'path_id': np.asarray(records['path_id'], np.int64)[rows],
+            'phase_rad': phase, 'path_at_end_m': path_at_end,
             'hit_triangle': np.where(strike, np.asarray(records['hit_tri'], np.int64)[rows], -1),
             'path_at_seg_m': np.asarray(records['path_at_seg'], np.float64)[rows],
             'path_len_m': np.asarray(records['path_len'], np.float64)[rows]}
+
+
+def _segment_phase(records, rows, strike, ray, last, wavelengths_um):
+    """(phase per lane, optical path) at each drawn end, from the native complex amplitude at the record's own
+    point: a strike's amplitude stands at its end, a miss's at its start."""
+    path_end = np.asarray(records['path_len'], np.float64)[rows]     # at the record's own point, strike or miss
+    path_seg = np.where(strike, np.asarray(records['path_at_seg'], np.float64)[rows], path_end)
+    run = path_end - path_seg
+    drawn = last * np.where(strike, run, np.linalg.norm(ray, axis=1))
+    turns = (drawn - run)[:, None] / (np.asarray(wavelengths_um, np.float64) * 1e-6)
+    at_record = np.arctan2(np.asarray(records['amp_im'], np.float64)[rows],
+                           np.asarray(records['amp_re'], np.float64)[rows])
+    return np.remainder(at_record + 2. * np.pi * np.remainder(turns, 1.), 2. * np.pi), path_seg + drawn
 
 
 def _segment_row(batch, row):
@@ -307,7 +332,8 @@ def _segment_row(batch, row):
 
 def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                               bounds_m, placed_lenses=(), placed_prisms=(),
-                              aperture_graph=None, participating_medium=None,
+                              aperture_graph=None, participating_medium=None, wave_slides=(), source_modes=None,
+                              source_mean_beta=None,
                               max_bounces=8, top_k_per_bounce=32,
                               source_groups=None, seed=42, timeout_s=20.,
                               archive_output_root=None, archive_receipt=None,
@@ -322,6 +348,9 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     the trace leaves it running and its owner stops it.
     `gpu`: run the tracer's compute stages on the card.
     `segment_sink` gets each drained batch as the arrays of `_visible_segments`.
+    `wave_slides`: placed slit slides (studio_wave_slides); a tracer made here meets their solid metal and film.
+    `source_modes`: (operator state block, mode per root) of roots that are one coherent field per mode.
+    `source_mean_beta`: {source: power of one of its mean drawn roots}, for roots that are not an ordinary draw.
     """
     import heapq
     import time
@@ -360,6 +389,12 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     if not len(active):
         return {'segments': [], 'roots': 0, 'records': 0,
                 'selection': 'native T5 amplitude top-k per bounce'}
+    # What one drawn root of a source carries on average: a segment's power is counted in these.
+    mean_beta = dict(source_mean_beta or {})
+    for name in _group_names(source_groups):
+        own = [source_groups is None or source_groups[int(t) - 1] == name for t in active[:, 7]]
+        if any(own) and name not in mean_beta:
+            mean_beta[name] = float(active[own, 10].astype(np.float64).mean())
     frequency = 299792458. / (wavelengths * 1e-6)
     if pdf is None:
         lane = np.argmin(np.abs(active[:, 8, None] - frequency[None, :]), axis=1)
@@ -383,7 +418,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     if owned:
         tracer = create_native_t5_tracer(
             scene, wavelengths, spheres, placed_lenses=placed_lenses,
-            placed_prisms=placed_prisms, aperture_graph=aperture_graph)
+            placed_prisms=placed_prisms, aperture_graph=aperture_graph, wave_slides=wave_slides)
     elif archive_output_root is not None:
         raise ValueError('a burst session traces without an archive')
     if (archive_output_root is None) != (archive_receipt is None):
@@ -429,6 +464,10 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
         resolved = (dict(resolved_frequencies_hz=np.where(pdf > 0., active[:, 8], 0.).astype(np.float64),
                          resolved_pdfs_hz=pdf)
                     if pdf is not None else {})
+        if source_modes is not None:
+            from camera_software.complex_optical_operators import install_source_mode_block
+            resolved['tags'] = np.arange(1, len(active) + 1, dtype=np.uint64)
+            install_source_mode_block(tracer, resolved['tags'], source_modes[0], mode_indices=source_modes[1])
         tracer.submit_rays(native_replay_origins(active),
                            active[:, 4:7].astype(np.float64), amplitudes,
                            max_bounces=max_bounces, min_amplitude=1e-12,
@@ -442,7 +481,8 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
             if writer: writer.write(records, transitions, boundary_samples)
             records_seen += count
             if count:
-                batch = _visible_segments(records, active, bounds, max_bounces, source_groups)
+                batch = _visible_segments(records, active, bounds, max_bounces, source_groups,
+                                          wavelengths, mean_beta)
                 if segment_sink is not None and len(batch['strength']):
                     # Every clipped segment, before the top-k display selection.
                     segment_sink(batch)

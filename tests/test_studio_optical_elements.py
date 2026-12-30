@@ -595,3 +595,20 @@ def test_canonical_prism_t2_refracts_three_lanes_against_snell_oracle():
         assert len({round(float(hits[i][0]), 6) for i in hits}) == 3
     finally:
         tracer.stop_pipeline()
+
+
+def test_light_leaving_a_convex_face_never_crosses_the_lens_trigger_again():
+    from camera_designer.compound_optics import CompoundLens, ConicSurface, FlatSurface
+    from camera_designer.studio_optical_elements import PlacedStudioLens
+
+    aperture, radius, conic = .0127, .02584, -2.30068
+    lens = CompoundLens()
+    lens.add(FlatSurface(-.00235, 1., 1.5168, aperture))
+    lens.add(ConicSurface(.00235, -radius, 1.5168, 1., aperture, conic_k=conic))
+    placed = PlacedStudioLens("p", "b", lens, (0., 0., 0.), tuple(map(tuple, np.eye(3))),
+                              (0., 0., 0.), .02, np.zeros(1, np.float32))
+    planes = np.unique(placed.proxy_triangles_m()[..., 0])
+    height = np.linspace(0., aperture, 50)
+    face = .00235 - height ** 2 / (radius * (1. + np.sqrt(1. - (1. + conic) * (height / radius) ** 2)))
+    assert planes[0] == -.00235 and len(planes) == 2
+    np.testing.assert_allclose(planes[1], face.min(), rtol=1e-12)

@@ -399,6 +399,35 @@ def test_full_studio_native_bridge_installs_placed_lens_context():
     assert wave_diagnostics['wave_state_bytes'] <= 64*1024*1024
 
 
+@pytest.mark.parametrize("tilt", [0., 80.])
+def test_placed_iris_edges_follow_body_roll(tilt):
+    from camera_designer.studio_optical_elements import placed_circular_apertures
+
+    aperture = dict(pattern='iris', blade_count=8, radius_m=.005, depth_m=.001,
+                    center_m=[0., 0., 0.], axis=[0., 0., 1.], rotation_rad=.13)
+    body = dict(identity='stop', material='blackened_steel', apertures=[aperture],
+                context_spheres=[dict(kind='wave', center_m=[0., 0., 0.], radius_m=.02)])
+    triangles = dict(body=[0], vertices_m=[[.01, 0., 0.], [0., .01, 0.], [.01, 0., .001]])
+    catalogue = {'iris': dict(bodies=[body], triangles=triangles)}
+
+    def centres(rotation):
+        frame = dict(origin_m=[0., 0., 0.], rotation=rotation.tolist())
+        records = [dict(part='p', catalogue='iris', body='stop', kind=kind,
+                        frame=frame, declaration=body[kind])
+                   for kind in ('apertures', 'context_spheres')]
+        item, = placed_circular_apertures(records, catalogue)
+        ex, ey, _ = item.aperture.frame(item.axis_world)
+        return item.aperture.edge_segments().mean(axis=1) @ np.stack((ex, ey))
+
+    roll, pitch = np.deg2rad([18., tilt])
+    c, s = np.cos(roll), np.sin(roll)
+    turn = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+    c, s = np.cos(pitch), np.sin(pitch)
+    rotation = np.array([[1., 0., 0.], [0., c, -s], [0., s, c]]) @ turn
+    np.testing.assert_allclose(centres(rotation), centres(np.eye(3)) @ rotation.T,
+                               rtol=0., atol=1e-12)
+
+
 def test_canonical_machine_apertures_lower_to_live_t4_materials():
     from engine_toy import studio_parts
     from camera_designer.studio_optical_elements import placed_circular_apertures

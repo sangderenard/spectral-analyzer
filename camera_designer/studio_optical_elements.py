@@ -405,14 +405,21 @@ def placed_circular_apertures(
                         and np.allclose(sphere['center_m'], local_center, atol=1e-9)]
             if len(matching) != 1:
                 raise ValueError('placed aperture needs one wave context at its opening')
+            world_axis = rotation @ local_axis
             if aperture['pattern'] == 'iris':
+                # The axis alone loses roll. Express the rotated local x direction
+                # in the same transverse frame used by the mask and blade patches.
+                local_x, _, _ = LivePhysicalAperture.frame(local_axis)
+                ex, ey, _ = LivePhysicalAperture.frame(world_axis)
+                placed_x = rotation @ local_x
+                roll = math.atan2(placed_x @ ey, placed_x @ ex)
                 physical = LivePhysicalAperture.iris(
                     f'{part}/{body_id}/{index}',
                     blade_count=int(aperture['blade_count']),
                     opening_radius_m=float(aperture['radius_m']),
                     assembly_radius_m=assembly_radius,
                     thickness_m=float(aperture['depth_m']),
-                    rotation_rad=float(aperture['rotation_rad']),
+                    rotation_rad=float(aperture['rotation_rad']) + roll,
                     material_name=str(body['material']),
                 )
             else:
@@ -424,7 +431,6 @@ def placed_circular_apertures(
                     material_name=str(body['material']),
                 )
             world_center = placement + rotation @ local_center
-            world_axis = rotation @ local_axis
             sphere = matching[0]
             world_sphere = placement + rotation @ np.asarray(sphere['center_m'], np.float64)
             result.append(PlacedStudioAperture(

@@ -61,9 +61,16 @@ class Plate:
         at = p[down] - (p[down, 1] / d[down, 1])[:, None] * d[down]
         on = np.hypot(at[:, 0], at[:, 2]) < self.radius
         at = at[on]
+        return down[on], at, np.tile([0., 1., 0.], (len(at), 1)), np.full((len(at), 3), self.albedo), self._cell(at)
+
+    def _cell(self, at):
         row, column = (np.clip(((at[:, i] + self.radius) / (2 * self.radius) * self.across).astype(int), 0, self.across - 1)
                        for i in (2, 0))
-        return down[on], at, np.tile([0., 1., 0.], (len(at), 1)), np.full((len(at), 3), self.albedo), row * self.across + column
+        return row * self.across + column
+
+    def soften(self, at, normal, cell, draw):
+        """The cell to read at a point: of a place drawn within half a cell of it, so that looks blend the cells."""
+        return self._cell(at + draw.uniform(-.5, .5, at.shape) * 2 * self.radius / self.across)
 
     def shadows(self, p, to, far):
         """Which straight ways of length `far` this ground blocks."""
@@ -301,6 +308,7 @@ class Stage:
         strayed = got["ending"] == vm.STRAYED if self.cloudy else np.zeros(len(p), bool)
         keep = ~strayed[on]
         on, at, normal, albedo, cell = (value[keep] for value in (on, at, normal, albedo, cell))
+        cell = self.ground.soften(at, normal, cell, np.random.default_rng([seed % 2 ** 32, 6]))
         low, part = self._bin(wavelength[on])
         kept = cell >= 0        # elsewhere only the lamps' own light is known
         landed = kept * (self.light_map[low, cell] * (1 - part) + self.light_map[low + 1, cell] * part)

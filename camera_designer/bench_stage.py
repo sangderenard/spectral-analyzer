@@ -89,9 +89,20 @@ class Bench:
         on = np.flatnonzero(face >= 0)
         at, normal = p[on] + far[on, None] * d[on], self.mesh.normals[face[on]]
         normal = np.where((normal * d[on]).sum(1, keepdims=True) > 0, -normal, normal)
+        return on, at, normal, self.colour[face[on]], self._cell(at, normal)
+
+    def _cell(self, at, normal):
         code = self._code(at, normal)
         cell = np.searchsorted(self._codes, code).clip(0, self.cells - 1)
-        return on, at, normal, self.colour[face[on]], np.where(self._codes[cell] == code, cell, -1)
+        return np.where(self._codes[cell] == code, cell, -1)
+
+    def soften(self, at, normal, cell, draw):
+        """The cell to read at a point: of a place drawn within half a cell of it along the surface, so that looks
+        blend the cells; its own where that place holds no surface."""
+        step = draw.uniform(-.5, .5, at.shape) * self.size
+        step -= (step * normal).sum(1, keepdims=True) * normal
+        other = self._cell(at + step, normal)
+        return np.where(other >= 0, other, cell)
 
     def shadows(self, p, to, far):
         return self.mesh.nearest(p, to)[1] < far * (1 - 1e-9)

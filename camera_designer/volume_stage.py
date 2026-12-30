@@ -1,12 +1,15 @@
-"""A body on a round matte plate under lamps, photographed: the volume march in a small scene of its own.
+"""A body on some ground under lamps, photographed: the volume march in a scene.
 
-Light goes both ways. Photons leave the lamps, march through the body and land on the plate, which keeps what lands
+The ground is a round matte plate here; bench_stage.py has one that is a whole light table.
+
+Light goes both ways. Photons leave the lamps, march through the body and land on the ground, which keeps what lands
 (its light map: the body's shadow, its caustics and the glow of a cloudy one) and passes it on. Then camera rays march
-the same way backward and read the lamps and the plate where they come out. Every ray has its own wavelength; only the
-plate's light map is binned, tent-weighted between neighbouring wavelengths.
+the same way backward and read the lamps and the ground where they come out. Every ray has its own wavelength; only the
+ground's light map is binned, tent-weighted between neighbouring wavelengths.
 
-Two things keep the grain down without an approximation. Light that has met no glass is the same at every wavelength,
-so it is kept, and seen, as white. And light inside a cloudy body is kept on a grid as its fluence tensor
+Three things keep the grain down without an approximation. Lamp light that reaches the ground unhindered is not stored:
+each look at the ground asks the lamps for it. Light that has met no glass is the same at every wavelength, so it is
+kept, and seen, as white. And light inside a cloudy body is kept on a grid as its fluence tensor
 M = (integral of L w w^T over directions w), whose trace is the fluence: Rayleigh's phase function 3/(16 pi)(1 + (d.w)^2)
 needs nothing more, so where a camera ray looking along d first scatters it reads 3/(16 pi)(tr M + d.M d). What is
 approximate is the size of the cells.
@@ -44,16 +47,49 @@ class Matte:
     albedo: float
 
 
-class Stage:
-    """The plate's top is y = 0; the body stands on it."""
+class Plate:
+    """A round matte plate; its top is y = 0 and the body stands on it, so nothing of it is ever before the body."""
+    before_body = False
 
-    def __init__(self, body, material, lamps, *, plate_radius_m=.14, plate_albedo=.7, cells=560, bins=13,
-                 voxel_m=1e-3):
+    def __init__(self, radius_m=.14, albedo=.7, cells=560):
+        self.radius, self.albedo, self.across = radius_m, albedo, cells
+        self.cells, self.cell_area = cells ** 2, (2 * radius_m / cells) ** 2
+
+    def land(self, p, d):
+        """(which rays land here, where, the normal there, how much of each colour it returns, the light map's cell)."""
+        down = np.flatnonzero(d[:, 1] < 0)
+        at = p[down] - (p[down, 1] / d[down, 1])[:, None] * d[down]
+        on = np.hypot(at[:, 0], at[:, 2]) < self.radius
+        at = at[on]
+        row, column = (np.clip(((at[:, i] + self.radius) / (2 * self.radius) * self.across).astype(int), 0, self.across - 1)
+                       for i in (2, 0))
+        return down[on], at, np.tile([0., 1., 0.], (len(at), 1)), np.full((len(at), 3), self.albedo), row * self.across + column
+
+    def shadows(self, p, to, far):
+        """Which straight ways of length `far` this ground blocks."""
+        return np.zeros(len(p), bool)
+
+    def aim(self, body, lamp):
+        """(centre, radius) of the level disc that lamp rays must be aimed at to light all of the plate and the body."""
+        u, v, _ = lamp.axes()
+        corners, far = body.triangles_m.reshape(-1, 3), self.radius
+        for turn in np.linspace(0, 2 * np.pi, 16, endpoint=False):
+            source = np.asarray(lamp.center_m) + lamp.radius_m * (np.cos(turn) * u + np.sin(turn) * v)
+            if source[1] <= corners[:, 1].max():
+                raise ValueError("A lamp has to stand higher than the body")
+            along = source[1] / (source[1] - corners[:, 1])
+            at = source + along[:, None] * (corners - source)
+            far = max(far, np.hypot(at[:, 0], at[:, 2]).max())
+        return np.zeros(3), 1.01 * far
+
+
+class Stage:
+    def __init__(self, body, material, lamps, ground=None, *, bins=13, voxel_m=1e-3):
         self.body, self.material, self.lamps = body, material, lamps
-        self.plate, self.albedo, self.cells = plate_radius_m, plate_albedo, cells
+        self.ground = ground or Plate()
         self.bins_m = np.linspace(*VISIBLE_M, bins)
-        self.light_map = np.zeros((bins, cells, cells))     # W/m^2 per unit of spectral radiance
-        self.white_map = np.zeros((cells, cells))           # the same, of light that is alike at every wavelength
+        #: W/m^2 in each cell of the ground, per unit of spectral radiance: by wavelength, and of light alike at all
+        self.light_map, self.white_map = np.zeros((bins, self.ground.cells)), np.zeros(self.ground.cells)
         self.cloudy = not isinstance(material, Matte) and material.scattering is not None
         if self.cloudy:
             if material.phase != ("rayleigh",) or material.absorption is not None:
@@ -82,8 +118,8 @@ class Stage:
                      np.tile(np.eye(3)[axis], (rays, 1)), 550e-9, sink=sink)
         return total * across ** 2 / (3 * rays)
 
-    def _lit(self, p, n, away, draw):
-        """The radiance a matte body sends from points on it by the lamps' own light: one point on each lamp."""
+    def _lit(self, p, n, away, draw, albedo):
+        """The radiance a matte surface sends from points on it by the lamps' own light: one point on each lamp."""
         seen = np.zeros(len(p))
         for lamp in self.lamps:
             u, v, facing = lamp.axes()
@@ -93,8 +129,9 @@ class Stage:
             gain = np.clip((to * n).sum(1), 0, None) * np.clip(-to @ facing, 0, None) / far ** 2
             some = np.flatnonzero(gain)
             clear = self.body.nearest(p[some], to[some], away[some])[1] > far[some]
-            seen[some] += clear * gain[some] * lamp.radiance * lamp.radius_m ** 2 * self.material.albedo
-        return seen
+            clear &= ~self.ground.shadows(p[some] + away[some], to[some], far[some])
+            seen[some] += clear * gain[some] * lamp.radiance * lamp.radius_m ** 2
+        return seen * albedo
 
     def _through(self, p, d, wavelength, seed, lit=False, **more):
         """March the rays; `coloured` says which of them met glass."""
@@ -111,23 +148,44 @@ class Stage:
             p[live] += np.maximum(distance[hit], 0.)[:, None] * d[live]
             away[live] = 2e-7 * self.body.radius_m * n
             if lit:
-                glow[live] += power[live] * self._lit(p[live], n, away[live], draw)
+                glow[live] += power[live] * self._lit(p[live], n, away[live], draw, self.material.albedo)
             power[live] *= self.material.albedo
             touched[live] = True
             d[live] = _lambert(n, draw)
         return {"position_m": p, "direction": d, "power": power, "coloured": np.zeros(len(p), bool),
                 "glow": glow, "touched": touched}
 
-    def _landing(self, p, d):
-        """(which rays land on the plate, where)."""
-        down = np.flatnonzero(d[:, 1] < 0)
-        at = p[down] - (p[down, 1] / d[down, 1])[:, None] * d[down]
-        on = np.hypot(at[:, 0], at[:, 2]) < self.plate
-        return down[on], at[on]
-
-    def _cell(self, at):
-        return tuple(np.clip(((at[:, i] + self.plate) / (2 * self.plate) * self.cells).astype(int), 0, self.cells - 1)
-                     for i in (2, 0))
+    def _follow(self, p, d, wavelength, seed, **more):
+        """Through the body, as often as the way leads there before the ground. Returns _through's record and what
+        ground.land says of each ray's end."""
+        got = self._through(p, d, wavelength, seed, **more) if not self.ground.before_body else None
+        if got is None:
+            got = {"position_m": p.copy(), "direction": d.copy(), "power": np.ones(len(p)),
+                   "coloured": np.zeros(len(p), bool), "ending": np.full(len(p), vm.MISSED),
+                   "glow": np.zeros(len(p)), "touched": np.zeros(len(p), bool)}
+            live = np.arange(len(p))
+            for again in range(4):
+                near = self.body.nearest(got["position_m"][live], got["direction"][live])[1]
+                live = live[near < self.ground.distance(got["position_m"][live], got["direction"][live])]
+                if not len(live):
+                    break
+                kept = more
+                if "sink" in more:
+                    rows, tell, held = live, more["sink"], got["power"].copy()
+                    kept = {**more, "sink": lambda row, a, b, power, within: tell(rows[row], a, b, power * held[rows[row]], within)}
+                part = self._through(got["position_m"][live], got["direction"][live], wavelength[live], seed + again, **kept)
+                if "glow" in part:
+                    got["glow"][live] += got["power"][live] * part["glow"]
+                    got["touched"][live] |= part["touched"]
+                got["power"][live] *= part["power"]
+                for key in ("position_m", "direction"):
+                    got[key][live] = part[key]
+                got["coloured"][live] |= part["coloured"]
+                if "ending" in part:
+                    got["ending"][live] = part["ending"]
+                    live = live[part["ending"] == vm.LEFT]
+                got["position_m"][live] += 4e-7 * self.body.radius_m * got["direction"][live]
+        return got, self.ground.land(got["position_m"], got["direction"])
 
     def _bin(self, wavelength):
         x = (wavelength - self.bins_m[0]) / (self.bins_m[1] - self.bins_m[0])
@@ -135,105 +193,137 @@ class Stage:
         return low, x - low
 
     def light(self, photons, *, seed=0, bounces=4, batch=60000):
-        """Fill the light map. Returns the power (sent, taken in by the plate, left for the room, taken by the body),
-        each per unit of spectral radiance, averaged over wavelength."""
-        draw = np.random.default_rng([seed, 1])
-        area = (2 * self.plate / self.cells) ** 2
+        """Fill the light map, and a cloudy body's inside. Photons go out in two kinds: three of four are aimed at the
+        body and followed if they meet it, the rest at the plate and followed if they do not meet the body first.
+        Returns the power (sent, taken in by the plate, left for the room, taken by the body, landed on the plate
+        straight from a lamp), each per unit of spectral radiance, averaged over wavelength."""
+        draw, ledger = np.random.default_rng([seed, 1]), np.zeros(5)
+        for lamp in self.lamps:
+            for at_body in (True, False):
+                each = photons * (3 if at_body else 1) // (4 * len(self.lamps))
+                for first in range(0, each, batch):
+                    self._shine(lamp, at_body, min(batch, each - first), each, draw, bounces, ledger)
+        return ledger
+
+    def _shine(self, lamp, at_body, count, each, draw, bounces, ledger):
+        u, v, n = lamp.axes()
+        p = np.asarray(lamp.center_m) + _disc(draw, count, lamp.radius_m) @ np.stack([u, v])
+        if at_body:     # through the disc, square to the way there from each lamp point, that just holds the body
+            m = self.body.center_m - p
+            far = np.linalg.norm(m, axis=1)
+            if far.min() <= self.body.radius_m:
+                raise ValueError("A lamp stands in the body's sphere")
+            m /= far[:, None]
+            a = np.cross(m, np.eye(3)[np.abs(m).argmin(1)])
+            a /= np.linalg.norm(a, axis=1, keepdims=True)
+            reach = self.body.radius_m / np.sqrt(1 - (self.body.radius_m / far) ** 2)
+            on = _disc(draw, count, 1.) * reach[:, None]
+            aim = self.body.center_m + on[:, :1] * a + on[:, 1:] * np.cross(m, a)
+        else:
+            (center, reach), m = self.ground.aim(self.body, lamp), np.array([[0., -1., 0.]])
+            aim = center + _disc(draw, count, reach) @ np.array([[1., 0., 0.], [0., 0., 1.]])
+        d = aim - p
+        far = np.linalg.norm(d, axis=1)
+        d /= far[:, None]
+        power = (lamp.radiance * np.clip(d @ n, 0, None) * (d * m).sum(1) / far ** 2
+                 * np.pi * lamp.radius_m ** 2 * np.pi * reach ** 2 / each)
+        near = self.body.nearest(p, d)[1]
+        meets = np.isfinite(near) & ~self.ground.shadows(p, d, near)
+        kept = meets == at_body
+        p, d, power = p[kept], d[kept], power[kept]
+        self._fly(p, d, power, draw.uniform(*VISIBLE_M, len(p)), draw, bounces, ledger, stored=at_body)
+
+    def _fly(self, p, d, power, wavelength, draw, bounces, ledger, *, stored=True, coloured=False, see=None):
+        """Follow photons over the ground and through the body. Their first landing is kept only if `stored`. `see(a, b,
+        power, wavelength)` gets the straight ways through the air."""
         # a bin's share of evenly drawn wavelengths
         share = np.full(len(self.bins_m), 1. / (len(self.bins_m) - 1))
         share[[0, -1]] /= 2
-        ledger, each = np.zeros(4), photons // len(self.lamps)
-        for lamp in self.lamps:
-            u, v, n = lamp.axes()
-            reach = self._reach(lamp)
-            for first in range(0, each, batch):
-                count = min(batch, each - first)
-                p = np.asarray(lamp.center_m) + _disc(draw, count, lamp.radius_m) @ np.stack([u, v])
-                aim = (_disc(draw, count, reach) @ np.array([[1., 0., 0.], [0., 0., 1.]]))
-                d = aim - p
-                far = np.linalg.norm(d, axis=1)
-                d /= far[:, None]
-                power = (lamp.radiance * np.clip(d @ n, 0, None) * np.clip(-d[:, 1], 0, None) / far ** 2
-                         * np.pi * lamp.radius_m ** 2 * np.pi * reach ** 2 / each)
-                wavelength = draw.uniform(*VISIBLE_M, count)
-                ledger[0] += power.sum()
-                coloured = np.zeros(count, bool)
+        coloured = np.full(len(p), coloured)
+        ledger[0] += power.sum()
 
-                def sink(row, start, end, _, within):
-                    row, a, b = row[within], start[within], end[within]
-                    way = b - a
-                    length = np.maximum(np.linalg.norm(way, axis=1), 1e-300)
-                    way /= length[:, None]
-                    voxel, (low, part) = self._voxel(a + draw.random((len(a), 1)) * (b - a)), self._bin(wavelength[row])
-                    moments = way[:, [0, 1, 2, 0, 0, 1]] * way[:, [0, 1, 2, 1, 2, 2]] * (power[row] * length)[:, None]
-                    for step, weight in ((0, 1 - part), (1, part)):
-                        np.add.at(self.inside, (low + step, voxel), moments * (weight / share[low + step])[:, None])
+        def sink(row, start, end, now, within):
+            if see:
+                see(start[~within], end[~within], (power[row] * now)[~within], wavelength[row[~within]])
+            if not self.cloudy:
+                return
+            row, a, b = row[within], start[within], end[within]
+            way = b - a
+            length = np.maximum(np.linalg.norm(way, axis=1), 1e-300)
+            way /= length[:, None]
+            held = power[row] * now[within]
+            voxel, (low, part) = self._voxel(a + draw.random((len(a), 1)) * (b - a)), self._bin(wavelength[row])
+            moments = way[:, [0, 1, 2, 0, 0, 1]] * way[:, [0, 1, 2, 1, 2, 2]] * (held * length)[:, None]
+            for step, weight in ((0, 1 - part), (1, part)):
+                np.add.at(self.inside, (low + step, voxel), moments * (weight / share[low + step])[:, None])
 
-                for _ in range(bounces + 1):
-                    got = self._through(p, d, wavelength, draw.integers(2 ** 62), **({"sink": sink} if self.cloudy else {}))
-                    coloured |= got["coloured"]
-                    ledger[3] += (power * (1 - got["power"])).sum()
-                    power = power * got["power"]
-                    on, at = self._landing(got["position_m"], got["direction"])
-                    ledger[2] += power.sum() - power[on].sum()
-                    power, wavelength, coloured = power[on], wavelength[on], coloured[on]
-                    np.add.at(self.white_map, self._cell(at[~coloured]), power[~coloured] / area)
-                    low, part = self._bin(wavelength[coloured])
-                    for step, weight in ((0, 1 - part), (1, part)):
-                        np.add.at(self.light_map, (low + step, *self._cell(at[coloured])),
-                                  power[coloured] * weight / share[low + step] / area)
-                    ledger[1] += power.sum() * (1 - self.albedo)
-                    power, p = power * self.albedo, at
-                    d = _lambert(np.tile([0., 1., 0.], (len(p), 1)), draw)
-                    if not len(p):
-                        break
-                ledger[2] += power.sum()        # what still flew after the last bounce
-        return ledger
+        for leg in range(bounces + 1):
+            if not len(p):
+                break
+            got, (on, at, normal, colour, cell) = self._follow(
+                p, d, wavelength, int(draw.integers(2 ** 62)), **({"sink": sink} if self.cloudy or see else {}))
+            coloured |= got["coloured"]
+            ledger[3] += (power * (1 - got["power"])).sum()
+            power = power * got["power"]
+            if see:
+                see(got["position_m"][on], at, power[on], wavelength[on])
+            ledger[2] += power.sum() - power[on].sum()
+            power, wavelength, coloured = power[on], wavelength[on], coloured[on]
+            if leg or stored:
+                self._keep(self.white_map, cell[~coloured], power[~coloured])
+                low, part = self._bin(wavelength[coloured])
+                for step, weight in ((0, 1 - part), (1, part)):
+                    self._keep(self.light_map, cell[coloured], power[coloured] * weight / share[low + step], low + step)
+            else:
+                ledger[4] += power.sum()
+            back = colour.mean(1)
+            ledger[1] += (power * (1 - back)).sum()
+            power, p, d = power * back, at, _lambert(normal, draw)
+            if self.ground.before_body:
+                p = p + 4e-7 * self.body.radius_m * normal
+        ledger[2] += power.sum()        # what still flew after the last bounce
 
-    def _reach(self, lamp):
-        """The radius on the table that lamp rays must be aimed within to light all of the plate and the body."""
-        u, v, _ = lamp.axes()
-        corners, far = self.body.triangles_m.reshape(-1, 3), self.plate
-        for turn in np.linspace(0, 2 * np.pi, 16, endpoint=False):
-            source = np.asarray(lamp.center_m) + lamp.radius_m * (np.cos(turn) * u + np.sin(turn) * v)
-            if source[1] <= corners[:, 1].max():
-                raise ValueError("A lamp has to stand higher than the body")
-            along = source[1] / (source[1] - corners[:, 1])
-            at = source + along[:, None] * (corners - source)
-            far = max(far, np.hypot(at[:, 0], at[:, 2]).max())
-        return 1.01 * far
+    def _keep(self, light, cell, power, low=None):
+        """Add landed power to a map; light in a cell the ground does not keep (-1) is let go."""
+        some = cell >= 0
+        area = self.ground.cell_area if np.isscalar(self.ground.cell_area) else self.ground.cell_area[cell[some]]
+        np.add.at(light, cell[some] if low is None else (low[some], cell[some]), power[some] / area)
 
     def look(self, p, d, wavelength, seed, colour, white):
         """The colour of the light that comes in along each ray from p, looking along d. `colour(wavelengths)` gives
         rows of three; `white` is its mean, for light that is alike at every wavelength."""
         matte = isinstance(self.material, Matte)
-        got = self._through(p, d, wavelength, seed, **({"to_first_scattering": True} if self.cloudy else
-                                                       {"lit": True} if matte else {}))
+        got, (on, at, normal, albedo, cell) = self._follow(
+            p, d, wavelength, seed, **({"to_first_scattering": True} if self.cloudy else {"lit": True} if matte else {}))
         # rays whose lamps are already counted: in the light inside a cloudy body, or by a matte one's _lit
         counted = got["touched"] if matte else got["ending"] == vm.STRAYED
-        p, d, seen = got["position_m"], got["direction"], np.zeros(len(p))
+        p, d, seen = got["position_m"], got["direction"], np.zeros((len(p), 3))
         strayed = got["ending"] == vm.STRAYED if self.cloudy else np.zeros(len(p), bool)
-        on, at = self._landing(p, d)
-        on, at = on[~strayed[on]], at[~strayed[on]]
-        row, column = self._cell(at)
+        keep = ~strayed[on]
+        on, at, normal, albedo, cell = (value[keep] for value in (on, at, normal, albedo, cell))
         low, part = self._bin(wavelength[on])
-        landed = self.light_map[low, row, column] * (1 - part) + self.light_map[low + 1, row, column] * part
-        seen[on] = self.albedo / np.pi * (self.white_map[row, column] + landed)
+        kept = cell >= 0        # elsewhere only the lamps' own light is known
+        landed = kept * (self.light_map[low, cell] * (1 - part) + self.light_map[low + 1, cell] * part)
+        straight = self._lit(at, normal, 2e-7 * self.body.radius_m * normal, np.random.default_rng([seed % 2 ** 32, 4]), 1.)
+        white_seen = straight + kept * self.white_map[cell] / np.pi
+        seen[on] = albedo * (white_seen + landed / np.pi)[:, None]
         for lamp in self.lamps:
             n = lamp.axes()[2]
             facing = d @ n
             with np.errstate(divide="ignore", invalid="ignore"):
                 far = ((np.asarray(lamp.center_m) - p) @ n) / facing
                 off = np.linalg.norm(p + far[:, None] * d - lamp.center_m, axis=1)
-            seen += np.where((facing < 0) & (far > 0) & (off < lamp.radius_m) & ~counted, lamp.radiance, 0.)
+            free = np.ones(len(p), bool)
+            free[on] = False
+            seen += np.where((facing < 0) & (far > 0) & (off < lamp.radius_m) & ~counted & free, lamp.radiance, 0.)[:, None]
         if strayed.any():
-            seen[strayed] = self._glow(p[strayed], d[strayed], wavelength[strayed], seed)
-        out = (seen * got["power"])[:, None] * np.where(got["coloured"][:, None], colour(wavelength), white)
-        # a bare look at the plate sees all of the light map's wavelengths at once
+            seen[strayed] = self._glow(p[strayed], d[strayed], wavelength[strayed], seed)[:, None]
+        out = seen * got["power"][:, None] * np.where(got["coloured"][:, None], colour(wavelength), white)
+        # a bare look at the ground sees all of the light map's wavelengths at once
         plain = ~got["coloured"][on]
-        full = np.einsum("bk,bc->kc", self.light_map[:, row[plain], column[plain]], self._bin_colour(colour))
-        out[on[plain]] = (self.albedo / np.pi * got["power"][on[plain]])[:, None] * (
-            self.white_map[row[plain], column[plain]][:, None] * white + full)
+        full = np.einsum("bk,bc->kc", self.light_map[:, cell[plain]], self._bin_colour(colour)) * kept[plain][:, None]
+        out[on[plain]] = (got["power"][on[plain]][:, None] * albedo[plain]
+                          * (white_seen[plain][:, None] * white + full / np.pi))
         return out + got["glow"][:, None] * white if matte else out
 
     def _bin_colour(self, colour):

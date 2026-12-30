@@ -126,27 +126,21 @@ def library_medium(key):
 
 # ------------------------------------------------------------------------------------------------ the body
 class Body:
-    """A closed mesh, in metres. Close it to stop its tracer."""
+    """A mesh, in metres: closed, with every face looking out, unless `closed` is false; then it can be searched but not
+    marched into. Call close() to stop its tracer."""
 
     #: the size the mesh is traced at. The tracer's own shortest step is a fixed length, tiny beside this
     TRACED_RADIUS = 100.
 
-    def __init__(self, triangles_m):
+    def __init__(self, triangles_m, closed=True):
         import _spectral_kernels as native
         from mat_flags import MAX_SPECTRAL_BANDS
         t = np.asarray(triangles_m, np.float64).reshape(-1, 3, 3)
         across = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
         area = np.linalg.norm(across, axis=1)
         t, across, area = t[area > 0], across[area > 0], area[area > 0]
-        corners, index = np.unique(t.reshape(-1, 3), axis=0, return_inverse=True)
-        face = index.reshape(-1, 3)
-        edges = np.concatenate([face[:, [0, 1]], face[:, [1, 2]], face[:, [2, 0]]])
-        code = edges[:, 0].astype(np.int64) * len(corners) + edges[:, 1]
-        back = edges[:, 1].astype(np.int64) * len(corners) + edges[:, 0]
-        if len(np.unique(code)) != len(code) or not np.array_equal(np.sort(code), np.sort(back)):
-            raise ValueError("The mesh is not closed with every face turned the same way")
-        if (t[:, 0] * np.cross(t[:, 1], t[:, 2])).sum() < 0:
-            raise ValueError("The mesh's faces look inward")
+        if closed:
+            _check_closed(t)
         self.triangles_m, self.normals, self.areas_m2 = t, across / area[:, None], area / 2
         low, high = t.reshape(-1, 3).min(0), t.reshape(-1, 3).max(0)
         self.center_m, self.radius_m = (low + high) / 2, float(np.linalg.norm(high - low) / 2)
@@ -191,6 +185,18 @@ class Body:
 
     def close(self):
         self._tracer.stop_pipeline()
+
+
+def _check_closed(t):
+    corners, index = np.unique(t.reshape(-1, 3), axis=0, return_inverse=True)
+    face = index.reshape(-1, 3)
+    edges = np.concatenate([face[:, [0, 1]], face[:, [1, 2]], face[:, [2, 0]]])
+    code = edges[:, 0].astype(np.int64) * len(corners) + edges[:, 1]
+    back = edges[:, 1].astype(np.int64) * len(corners) + edges[:, 0]
+    if len(np.unique(code)) != len(code) or not np.array_equal(np.sort(code), np.sort(back)):
+        raise ValueError("The mesh is not closed with every face turned the same way")
+    if (t[:, 0] * np.cross(t[:, 1], t[:, 2])).sum() < 0:
+        raise ValueError("The mesh's faces look inward")
 
 
 def obj_triangles(path):

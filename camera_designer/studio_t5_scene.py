@@ -474,6 +474,8 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                            max_children=2, seed=seed, **resolved, **stages)
         deadline = time.monotonic() + timeout_s
         while True:
+            # asked before the drain: a ray that ends after it would otherwise be missed
+            idle = not tracer.in_flight_count()
             records = tracer.drain_records(65536)
             transitions = tracer.drain_studio_transitions(65536) if writer else ()
             boundary_samples = tracer.drain_boundary_samples(65536) if writer and writer.native_boundary else None
@@ -499,7 +501,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                         elif strength > heap[0][0]:
                             heapq.heapreplace(heap, item)
                 sequence += len(batch['strength'])
-            if (not tracer.in_flight_count() and not count and not len(transitions)
+            if (idle and not count and not len(transitions)
                     and (boundary_samples is None or not len(boundary_samples))):
                 break
             if time.monotonic() >= deadline:

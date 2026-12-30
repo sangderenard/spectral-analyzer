@@ -1,0 +1,31 @@
+name: opal_glass
+domain: em_optical
+description: Opal glass. SCHOTT N-BK7 holding air voids far smaller than a wavelength, so it scatters blue light most and lets red through.
+pbr:
+  albedo: [0.9, 0.93, 1.0]
+  roughness: 0.0
+  metallic: 0.0
+  transmission: 1.0
+  ior: 1.5168
+  opacity: 0.0
+  emission_rgb: [0.0, 0.0, 0.0]
+volume:
+  schema: rayleigh-inclusions-v1
+  host_glass: N-BK7
+  inclusion_index: 1.0
+  inclusion_radius_m: 2.0e-08
+  inclusion_volume_fraction: 0.002
+  provenance:
+    - property: host_glass
+      grade: tabulated
+      note: Sellmeier coefficients of the glass catalogue camera_designer.optical_material reads. Absorption of N-BK7 is not included; over this rabbit's few centimetres it is under a percent across the visible.
+    - property: inclusion_index
+      grade: definition
+      note: An empty void, index 1.
+    - property: inclusion_radius_m
+      grade: declared
+      note: A design choice of this workspace, not a measured product. At 20 nm the size parameter 2 pi n r / wavelength is 0.48 at 400 nm and 0.27 at 700 nm, small enough for Rayleigh's law as an approximation.
+    - property: inclusion_volume_fraction
+      grade: declared
+      note: A design choice. Dilute, so the voids scatter independently and leave the host's index alone.
+notes: The pbr block is the preview's; the march reads only volume.

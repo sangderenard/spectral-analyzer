@@ -27,13 +27,16 @@ def sampling_settings(config):
     return dict(value)
 
 
-def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42):
+def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42, triangle_seeds=False):
     """Return SourceRec12 rows; reserved dir_kind.w is scene triangle ID + 1.
 
     A minimum complete spectral cycle is allocated per emitting triangle.
     All counts are multiples of the band count. Requested budget is a target;
     the returned count is explicit and is not used as a radiometric gain.
     Native beta already contains area / count and wavelength compensation.
+
+    The native launcher rotates one point set by its seed, so triangles that share a seed fire along the same
+    few directions. `triangle_seeds` draws a seed per triangle from `seed`, and every root gets its own.
     """
     import _spectral_kernels as native
     geom, shade, materials, triangles = scene[:4]
@@ -69,9 +72,11 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42):
         # Each emitter launches its declared surface law (ray-bundle contract); a material
         # without a declaration, or a Lambertian one, keeps the cosine launcher.
         launch = {int(m): material_launch_kwargs(int(m), wavelengths_um) for m in np.unique(mat_ids[selected])}
+        seeds = (np.random.SeedSequence(int(seed)).generate_state(len(counts)) & 0x7fffffff
+                 if triangle_seeds else np.full(len(counts), int(seed)))
         for i, count in enumerate(counts):
             expected += tracer.submit_emissive_triangles(np.array([i],np.int32),int(count),
-                max_bounces=1,min_amplitude=0.,max_children=1,seed=int(seed),
+                max_bounces=1,min_amplitude=0.,max_children=1,seed=int(seeds[i]),
                 use_gpu_compute=False,gpu_all_stages=False,**launch[int(mat_ids[selected[i]])])
         deadline=time.monotonic()+10.
         while tracer.in_flight_count() and time.monotonic()<deadline:

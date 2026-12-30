@@ -106,10 +106,11 @@ def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
                 bounds=[np.asarray(low).tolist(), np.asarray(high).tolist()])
 
 
-def _roots(job, seed, ray_budget, archive_root):
+def _roots(job, seed, ray_budget, archive_root, triangle_seeds=False):
     """Emitter roots drawn from the placed sources' own profiles with this seed."""
     from camera_designer.studio_native_emitters import native_emissive_sources
-    roots = native_emissive_sources(job['launch_scene'], job['wavelengths'], ray_budget=ray_budget, seed=seed)
+    roots = native_emissive_sources(job['launch_scene'], job['wavelengths'], ray_budget=ray_budget, seed=seed,
+                                    triangle_seeds=triangle_seeds)
     root_pdf_hz = None
     if archive_root is not None and len(roots):
         from camera_designer.studio_native_emitters import continuous_root_frequencies
@@ -218,7 +219,7 @@ class BeamBursts:
     def burst(self, seed: int, ray_budget: int, segment_sink, *, timeout_s: float = 60.) -> int:
         """Trace one burst; returns its root count."""
         job = self.job
-        roots, _ = _roots(job, seed, ray_budget, None)
+        roots, _ = _roots(job, seed, ray_budget, None, triangle_seeds=True)
         result = trace_native_studio_beams(
             job['scene'], job['wavelengths'], job['spheres'], roots, bounds_m=job['bounds'],
             placed_lenses=job['lenses'], placed_prisms=job['prisms'], aperture_graph=job['aperture_graph'],

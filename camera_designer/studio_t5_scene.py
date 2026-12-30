@@ -250,13 +250,15 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                               max_bounces=8, top_k_per_bounce=32,
                               source_groups=None, seed=42, timeout_s=20.,
                               archive_output_root=None, archive_receipt=None,
-                              root_pdf_hz=None):
+                              root_pdf_hz=None, segment_sink=None, tracer=None):
     """Select visible paths from actual native Studio T5 emitter transport.
 
     The caller supplies roots from native_emissive_sources, filtered to its
     placed laser triangles. The native tracer owns hits, branching, media,
     amplitudes and path lengths. This readout only clips completed segments
     to the authored display bounds and keeps the strongest at each bounce.
+    `tracer`: an open tracer on this scene (create_native_t5_tracer) that a burst session keeps between traces;
+    the trace leaves it running and its owner stops it.
     """
     import heapq
     import time
@@ -267,7 +269,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
     bounds = np.asarray(bounds_m, np.float64)
     if (roots.ndim != 2 or roots.shape[1] != 12 or not np.isfinite(roots).all()
-            or wavelengths.ndim != 1 or len(wavelengths) not in (1, 3, 4, 8)
+            or wavelengths.ndim != 1 or not 1 <= len(wavelengths) <= 32
             or not np.isfinite(wavelengths).all() or np.any(wavelengths <= 0)
             or bounds.shape != (2, 3) or not np.isfinite(bounds).all()
             or np.any(bounds[1] <= bounds[0])
@@ -315,9 +317,13 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     amplitudes = np.zeros((len(active), len(wavelengths)), np.complex128)
     # SourceRec12 beta is power. Native photon amplitudes square to that power.
     amplitudes[np.arange(len(active)), lane] = np.sqrt(active[:, 10].astype(np.float64))
-    tracer = create_native_t5_tracer(
-        scene, wavelengths, spheres, placed_lenses=placed_lenses,
-        placed_prisms=placed_prisms, aperture_graph=aperture_graph)
+    owned = tracer is None
+    if owned:
+        tracer = create_native_t5_tracer(
+            scene, wavelengths, spheres, placed_lenses=placed_lenses,
+            placed_prisms=placed_prisms, aperture_graph=aperture_graph)
+    elif archive_output_root is not None:
+        raise ValueError('a burst session traces without an archive')
     if (archive_output_root is None) != (archive_receipt is None):
         raise ValueError('native Studio archive needs output root and receipt together')
     writer = None
@@ -407,6 +413,9 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                            'hit_triangle': int(records['hit_tri'][i]) if kind == 0 else None,
                            'kind': 'strike' if kind == 0 else 'miss',
                            'path_at_seg_m': float(records['path_at_seg'][i])}
+                if segment_sink is not None:
+                    # Every clipped segment, before the top-k display selection.
+                    segment_sink(group, segment)
                 heap = heaps.setdefault((group, bounce), [])
                 item = (strength, sequence, segment)
                 sequence += 1
@@ -429,7 +438,8 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                              else 'native T5 amplitude top-k per bounce',
                 **({'archive_run': archive.name, 'archive_counts': writer.counts} if archive else {})}
     finally:
-        tracer.stop_pipeline()
+        if owned:
+            tracer.stop_pipeline()
         if writer: writer.abort()
 
 def render_native_t5_sensor(scene: tuple, wavelengths_um, spheres, roots, **settings):

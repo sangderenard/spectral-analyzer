@@ -183,10 +183,15 @@ void studio_manifold_light(vec3 hp, vec3 n, vec3 wo, Tri receiver,
 """
 
 
-def with_manifold_nee(source):
+def with_manifold_nee(source, mode="parallel-slab"):
     from .studio_opaque_pbr import _once
 
-    source = _once(source, "void main() {", GLSL + "\nvoid main() {")
+    faceted = mode == "faceted-two-interface"
+    helpers = GLSL
+    if faceted:
+        from .studio_faceted_manifold import GLSL as facet_glsl
+        helpers = SHARED_GLSL + facet_glsl
+    source = _once(source, "void main() {", helpers + "\nvoid main() {")
     source = _once(source, "        bool emission_via_bsdf = true;", r"""
         bool emission_via_bsdf = true;
         int studio_manifold_events = 0;
@@ -196,9 +201,16 @@ def with_manifold_nee(source):
     start = source.index("            if(uNEEAreaSources != 0 &&", source.index("void main() {"))
     end = source.index("            if(studio_boundary(tri)) {", start)
     emitter = source[start:end]
-    emitter = _once(emitter, "if(dot(rd,tri.normal.xyz)<0.0 &&",
-                    "if((studio_manifold_events != 3 || dot(studio_manifold_first_normal,tri.normal.xyz) < 0.9999)"
-                    " && dot(rd,tri.normal.xyz)<0.0 &&")
+    if faceted:
+        emitter = _once(emitter, "                        lum[i]+=throughput[i]*studio_emitter_radiance", r"""
+                        if (studio_manifold_events == 3 && throughput[i] > 0.0
+                            && studio_facet_owns_path(studio_manifold_origin, studio_manifold_direction,
+                                                     hp, tri.normal.xyz, hit_id, f)) continue;
+                        lum[i]+=throughput[i]*studio_emitter_radiance""")
+    else:
+        emitter = _once(emitter, "if(dot(rd,tri.normal.xyz)<0.0 &&",
+                        "if((studio_manifold_events != 3 || dot(studio_manifold_first_normal,tri.normal.xyz) < 0.9999)"
+                        " && dot(rd,tri.normal.xyz)<0.0 &&")
     source = source[:start] + emitter + source[end:]
     source = _once(source,
         "                if(!studio_boundary_step(tri,rd,frequency,rand01(rng),currentMedium,factor)) break;", r"""
@@ -220,5 +232,17 @@ def with_manifold_nee(source):
                     for (int i = 0; i < 3; ++i) lum[i] += throughput[i] * manifold[i];
                 }""")
     state = "                studio_manifold_events = !delta && currentMedium < 0 && bounce + 3 <= uMaxBounces ? 1 : 0;\n"
+    if faceted:
+        source = _once(source, "        vec3 studio_manifold_first_normal = vec3(0.0);",
+                       "        vec3 studio_manifold_first_normal = vec3(0.0);\n"
+                       "        vec3 studio_manifold_origin = vec3(0.0), studio_manifold_direction = vec3(0.0);")
+        source = _once(source,
+                      "else if (studio_manifold_events == 2 && incident_medium >= 0 && currentMedium < 0\n"
+                      "                           && dot(studio_manifold_first_normal, tri.normal.xyz) <= -0.9999)",
+                      "else if (studio_manifold_events == 2 && incident_medium >= 0 && currentMedium < 0)")
+        source = _once(source, "if (uNEEAreaSources != 0 && currentMedium < 0 && bounce + 3 <= uMaxBounces) {",
+                       "if (uNEEAreaSources != 0 && currentMedium < 0 && bounce == 0 && bounce + 3 < uMaxBounces) {")
+        state = state.replace("bounce + 3 <= uMaxBounces", "bounce == 0 && bounce + 3 < uMaxBounces")
+        state += "                studio_manifold_origin = hp; studio_manifold_direction = outgoing;\n"
     return _once(source, "                rd=outgoing;ro=hp+rd*(studio_media_enabled()?1e-6:1e-5);",
                  state + "                rd=outgoing;ro=hp+rd*(studio_media_enabled()?1e-6:1e-5);")

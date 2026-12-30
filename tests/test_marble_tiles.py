@@ -2,7 +2,9 @@ import json
 import numpy as np
 import pytest
 from PIL import Image
-from camera_designer.marble_tiles import tile_plan, tile_windows, TileAssembly, require_tile_disk
+from camera_designer.marble_tiles import (
+    TileAssembly, allocate_tile_samples, require_tile_disk, tile_plan, tile_sample_target, tile_windows,
+)
 from camera_designer.marble_color_profile import sensor_to_linear_srgb, render_linear_srgb
 
 
@@ -45,6 +47,37 @@ def test_uniform_output_sample_target(factor,passes,effective):
 def test_invalid_uniform_sample_targets(value):
     with pytest.raises(ValueError,match='samples_per_output_pixel'):
         tile_plan(config(samples_per_output_pixel=value))
+
+
+def test_selective_tiles_keep_their_own_complete_pass_targets(tmp_path):
+    plan = tile_plan(config(256, 256, tile_sample_targets=[3, 7, 4, 6], tile_sample_pass_offset=128))
+    assert plan['requested_exposure_seconds'] is None
+    assert plan['sample_pass_offset'] == 128
+    assert [tile_sample_target(plan, i) for i in range(4)] == [3, 7, 4, 6]
+    assembly = TileAssembly(tmp_path, plan)
+    first = next(tile_windows(plan))
+    hdr = tmp_path / 'first.npz'
+    np.savez(hdr, linear_rgb_exposure=np.full((128, 128, 3), 6, dtype=np.float32))
+    try:
+        with pytest.raises(ValueError, match='sample target'):
+            assembly.add(first, hdr, 5)
+        assembly.add(first, hdr, 3)
+        np.testing.assert_array_equal(assembly.raw[:128, :128], 2)
+    finally:
+        assembly.close()
+    with pytest.raises(ValueError, match='one positive complete-pass target per tile'):
+        tile_plan(config(256, 256, tile_sample_targets=[3, 7, 4]))
+
+
+def test_allocation_preserves_the_camera_budget_and_a_floor():
+    plan = tile_plan(config(256, 256))
+    a = np.ones((256, 256, 3))
+    b = a.copy()
+    priority = np.ones(a.shape[:2])
+    assert allocate_tile_samples(plan, a, b, priority, 8, 4)[0] == [8] * 4
+    b[:128, 128:] = 2.0
+    counts, _ = allocate_tile_samples(plan, a, b, priority, 8, 4)
+    assert counts == [4, 20, 4, 4]
 
 
 def test_uniform_assembly_rejects_undersampled_tile(tmp_path):

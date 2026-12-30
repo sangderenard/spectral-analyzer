@@ -10463,7 +10463,8 @@ class SensorAccumulator:
                  volume_extinction=None,surface_transport=None,camera_interval_observer=None,field_continuation=False,light_field_information=None,
                  compound_lens_spec=None, projection="rectilinear", caustic_photons=None, wave_route=None,
                  bare_sensor_payload=None, pixel_interest=None, sky_environment=None,
-                 direct_lighting_mis=False, manifold_nee=False):
+                 spectral_camera_experiment=None, direct_lighting_mis=False,
+                 manifold_nee=False, manifold_facet_bounds=None):
         (self._w, self._h), self._full_sensor_size, self._sensor_origin = _sensor_tile_coordinates(
             sensor_w, sensor_h, full_sensor_size, sensor_origin)
         # Borrow the prebuilt field; its owner outlives every camera accumulator.
@@ -10547,7 +10548,10 @@ class SensorAccumulator:
         if sky_environment is not None:
             from camera_designer.studio_sky_boundary import with_sky_boundary
             sensor_shader_source = with_sky_boundary(sensor_shader_source)
+        self._packet_stats = 0
         self._manifold_stats = 0
+        self._manifold_facet_bounds = manifold_facet_bounds
+        self._packet_film_scale = None
         self._direct_lighting_mis = direct_lighting_mis
         self._nee_pdf_word = 0
         if direct_lighting_mis:
@@ -10555,7 +10559,10 @@ class SensorAccumulator:
             sensor_shader_source = with_direct_mis(sensor_shader_source)
         if manifold_nee:
             from camera_designer.studio_manifold_nee import with_manifold_nee
-            sensor_shader_source = with_manifold_nee(sensor_shader_source)
+            sensor_shader_source = with_manifold_nee(sensor_shader_source, manifold_nee)
+        if spectral_camera_experiment is not None:
+            from camera_designer.studio_spectral_packet import configure_camera_shader
+            sensor_shader_source = configure_camera_shader(sensor_shader_source, spectral_camera_experiment)
         self._sensor_shader_source = sensor_shader_source
         self._tile_sampling = full_sensor_size is not None
         import math
@@ -10721,6 +10728,12 @@ class SensorAccumulator:
             self._active = False
         else:
             print(f"  [SensorAccumulator] compute shader linked OK  {self._w}x{self._h}  rows_per_frame={self._rows_per_frame}", flush=True)
+        if self._active and spectral_camera_experiment == "continuous-packet-8":
+            from OpenGL.GL import glGenBuffers, glBindBuffer, glBufferData, GL_SHADER_STORAGE_BUFFER, GL_DYNAMIC_DRAW
+            self._packet_stats = int(glGenBuffers(1))
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, self._packet_stats)
+            glBufferData(GL_SHADER_STORAGE_BUFFER, 20, np.zeros(5, np.uint32), GL_DYNAMIC_DRAW)
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
         if self._active and manifold_nee:
             from OpenGL.GL import glGenBuffers, glBindBuffer, glBufferData, GL_SHADER_STORAGE_BUFFER, GL_DYNAMIC_DRAW
             self._manifold_stats = int(glGenBuffers(1))
@@ -11160,7 +11173,7 @@ class SensorAccumulator:
         if self._tile_sampling:
             if self._sprinkle:
                 raise ValueError("full-image tile sampling requires row dispatches")
-            return 314159 + self._pass * 65537
+            return 314159 + (self._pass + getattr(self, '_tile_sample_pass_offset', 0)) * 65537
         return 314159 + self._row_off * 1009 + self._pass * 65537 + self._frame * 1000003
 
     def _dispatch_once(self, *, _loan_phase=0):
@@ -11205,8 +11218,18 @@ class SensorAccumulator:
                 raise OverflowError("sample evidence count requires reset")
             self._sample_evidence.bind_sensor()
         glUseProgram(self._prog)
+        if self._packet_stats:
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 20, self._packet_stats)
+            if self._packet_film_scale is None:
+                from camera_designer.studio_spectral_packet import film_quadrature_scale
+                self._packet_film_scale = film_quadrature_scale(self.film.layer_specs())
+            glUniform3f(glGetUniformLocation(self._prog, b'uPacketFilmScale'), *self._packet_film_scale)
         if self._manifold_stats:
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 20, self._manifold_stats)
+            if self._manifold_facet_bounds is not None:
+                center, radius = self._manifold_facet_bounds
+                glUniform3f(glGetUniformLocation(self._prog, b'uStudioFacetCenter'), *center)
+                glUniform3f(glGetUniformLocation(self._prog, b'uStudioFacetRadius'), *radius)
         if self._volume_extinction is not None:
             from camera_designer.studio_volume_extinction import bind as bind_volume
             bind_volume(self._volume_extinction, self._prog)
@@ -11441,11 +11464,28 @@ class SensorAccumulator:
         # state, so the blit must not double-multiply by a compounded factor.
         self._decay_total = 1.0
 
+    def spectral_packet_stats(self):
+        if not self._packet_stats:
+            return None
+        from OpenGL.GL import glBindBuffer, glGetBufferSubData, GL_SHADER_STORAGE_BUFFER
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, self._packet_stats)
+        counts = np.frombuffer(glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 20), np.uint32)
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
+        return {key: int(value) for key, value in zip(
+            ("sampled_packets", "shared_intersection_queries", "split_packets",
+             "continued_wavelengths", "split_intersection_queries"), counts)}
+
     def manifold_connection_stats(self):
         from OpenGL.GL import glBindBuffer, glGetBufferSubData, GL_SHADER_STORAGE_BUFFER
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, self._manifold_stats)
         counts = np.frombuffer(glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 56), np.uint32)
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0)
+        if self._manifold_facet_bounds is not None:
+            return {key: int(value) for key, value in zip(
+                ("receivers", "entry_seeds", "paired_seeds", "initial_endpoints",
+                 "plane_solutions", "visible", "entry_facet_changed", "exit_facet_changed",
+                 "no_facet_hit", "medium_rejected", "back_of_emitter", "endpoint_miss",
+                 "emitter_occluded", "verified_path"), counts)}
         return {key: int(value) for key, value in zip(
             ("receivers", "entered", "two_planes", "transmitted", "converged", "visible",
              "missed_interface", "untagged_hit", "nonparallel_hit", "medium_mismatch",
@@ -11473,6 +11513,9 @@ class SensorAccumulator:
         if self._sky_texture:
             glDeleteTextures([self._sky_texture])
             self._sky_texture = 0
+        if self._packet_stats:
+            glDeleteBuffers(1, [self._packet_stats])
+            self._packet_stats = 0
         if self._manifold_stats:
             glDeleteBuffers(1, [self._manifold_stats])
             self._manifold_stats = 0

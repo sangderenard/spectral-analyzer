@@ -106,10 +106,11 @@ def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
                 bounds=[np.asarray(low).tolist(), np.asarray(high).tolist()])
 
 
-def _roots(job, seed, ray_budget, archive_root):
+def _roots(job, seed, ray_budget, archive_root, triangle_seeds=False):
     """Emitter roots drawn from the placed sources' own profiles with this seed."""
     from camera_designer.studio_native_emitters import native_emissive_sources
-    roots = native_emissive_sources(job['launch_scene'], job['wavelengths'], ray_budget=ray_budget, seed=seed)
+    roots = native_emissive_sources(job['launch_scene'], job['wavelengths'], ray_budget=ray_budget, seed=seed,
+                                    triangle_seeds=triangle_seeds)
     root_pdf_hz = None
     if archive_root is not None and len(roots):
         from camera_designer.studio_native_emitters import continuous_root_frequencies
@@ -195,16 +196,18 @@ class BeamBursts:
     """One prepared beam job and one open native tracer, traced a burst at a time.
 
     The scene, its lanes, its sources and its optics are prepared once. Each burst draws fresh roots from the
-    placed sources with its own seed and traces them on the kept tracer; `segment_sink` gets every clipped segment.
+    placed sources with its own seed and traces them on the kept tracer; `segment_sink` gets every clipped segment,
+    a batch of arrays at a time (studio_t5_scene._visible_segments).
     Close it to stop the tracer's pipeline.
     """
 
-    def __init__(self, payload: Path, config_path: Path):
+    def __init__(self, payload: Path, config_path: Path, *, gpu: bool = False):
         from camera_designer.studio_t5_scene import create_native_t5_tracer
         self.job = _prepare(payload, config_path, None)
         if self.job is None:
             raise ValueError('a beam burst session needs a placed source')
         job = self.job
+        self.gpu = gpu
         self.tracer = create_native_t5_tracer(job['scene'], job['wavelengths'], job['spheres'],
                                               placed_lenses=job['lenses'], placed_prisms=job['prisms'],
                                               aperture_graph=job['aperture_graph'])
@@ -216,13 +219,13 @@ class BeamBursts:
     def burst(self, seed: int, ray_budget: int, segment_sink, *, timeout_s: float = 60.) -> int:
         """Trace one burst; returns its root count."""
         job = self.job
-        roots, _ = _roots(job, seed, ray_budget, None)
+        roots, _ = _roots(job, seed, ray_budget, None, triangle_seeds=True)
         result = trace_native_studio_beams(
             job['scene'], job['wavelengths'], job['spheres'], roots, bounds_m=job['bounds'],
             placed_lenses=job['lenses'], placed_prisms=job['prisms'], aperture_graph=job['aperture_graph'],
             participating_medium=job['medium'], max_bounces=int(job['config'].get('max_bounces', 8)),
             top_k_per_bounce=1, source_groups=job['native_to_laser'], seed=seed, timeout_s=timeout_s,
-            segment_sink=segment_sink, tracer=self.tracer)
+            segment_sink=segment_sink, tracer=self.tracer, gpu=self.gpu)
         return result['roots']
 
     def close(self):

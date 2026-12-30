@@ -9983,6 +9983,7 @@ public:
     std::vector<float>     stg_cbuf;          /* child intent readback (nc*CHILD_STRIDE)     */
     std::vector<float>     stg_tbuf;          /* terminal readback (nt_term*TERMINAL_STRIDE) */
     std::vector<float>     stg_hbuf;          /* hit readback (n_hits*HIT_STRIDE)            */
+    std::vector<float>     stg_miss;          /* miss readback (n_miss*HIT_STRIDE)            */
     std::vector<float>     stg_bdpt_verts;    /* BdptVertexRecord readback                   */
     std::vector<float>     stg_bdpt_spectral; /* BdptSpectralWeightRecord readback           */
     std::vector<float>     stg_bdpt_pdfs;     /* BdptPdfRecord readback                      */
@@ -13598,14 +13599,15 @@ public:
                         (GLsizeiptr)(ng * sizeof(int)));
 
             /* Build neural payload offset table and measure total size.
-             * Both MLP (kind=4) and PARAMETRIC_LENS (kind=5) share NeuralPayBuf
+             * MLP (4), PARAMETRIC_LENS (5) and PARAMETRIC_PRISM (6) share NeuralPayBuf
              * so the GPU shader can read either via the same offset mechanism. */
             std::vector<int> neural_pay_off(static_cast<size_t>(ng), -1);
             size_t total_nf = 0;
             for (int gi = 0; gi < ng; ++gi) {
                 const int k = st.tri_group_parametric_kind[static_cast<size_t>(gi)];
                 if (k == TRI_PARAM_SURFACE_NEURAL_ASSEMBLY ||
-                    k == TRI_PARAM_SURFACE_PARAMETRIC_LENS) {
+                    k == TRI_PARAM_SURFACE_PARAMETRIC_LENS ||
+                    k == TRI_PARAM_SURFACE_PARAMETRIC_PRISM) {
                     const auto& pb = st.tri_group_parametric_payload[static_cast<size_t>(gi)];
                     if (!pb.empty()) {
                         neural_pay_off[static_cast<size_t>(gi)] = static_cast<int>(total_nf);
@@ -13621,7 +13623,8 @@ public:
                 for (int gi = 0; gi < ng; ++gi) {
                     const int k = st.tri_group_parametric_kind[static_cast<size_t>(gi)];
                     if (k == TRI_PARAM_SURFACE_NEURAL_ASSEMBLY ||
-                        k == TRI_PARAM_SURFACE_PARAMETRIC_LENS) {
+                        k == TRI_PARAM_SURFACE_PARAMETRIC_LENS ||
+                        k == TRI_PARAM_SURFACE_PARAMETRIC_PRISM) {
                         const auto& pb = st.tri_group_parametric_payload[static_cast<size_t>(gi)];
                         if (!pb.empty()) {
                             const float* src = reinterpret_cast<const float*>(pb.data());
@@ -13652,7 +13655,8 @@ public:
                 } else if (kind == TRI_PARAM_SURFACE_SDF_SPHERE && pb.size() >= sizeof(double)) {
                     dst[0] = (float)(*reinterpret_cast<const double*>(pb.data()));
                 } else if (kind == TRI_PARAM_SURFACE_NEURAL_ASSEMBLY ||
-                           kind == TRI_PARAM_SURFACE_PARAMETRIC_LENS) {
+                           kind == TRI_PARAM_SURFACE_PARAMETRIC_LENS ||
+                           kind == TRI_PARAM_SURFACE_PARAMETRIC_PRISM) {
                     int off = neural_pay_off[static_cast<size_t>(gi)];
                     std::memcpy(dst, &off, sizeof(int));
                 }
@@ -14405,6 +14409,47 @@ public:
         return (uint64_t)tex_uv_pages[(size_t)uv_active_slot];
     }
 
+    /* MISS records, as the CPU T1 stage reports them. T1 writes them down from the
+     * last hit row; the caller has flipped the hit buffers, so read the previous. */
+    void push_miss_records(RayPipelineState& ps, int n_miss, int nb, int hit_stride) {
+        if (n_miss <= 0) return;
+        stg_miss.resize((size_t)n_miss * hit_stride);
+        glc_BindBuffer(GL_SHADER_STORAGE_BUFFER, prev_hit_ssbo());
+        glc_GetBufferSubData(GL_SHADER_STORAGE_BUFFER,
+                             (GLintptr)((size_t)(cap_hits - n_miss) * hit_stride * sizeof(float)),
+                             (GLsizeiptr)(stg_miss.size() * sizeof(float)), stg_miss.data());
+        glc_BindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        const int bands = std::min(nb, MAX_SPECTRAL_BANDS);
+        std::vector<RayRecord> misses(static_cast<size_t>(n_miss));
+        for (int i = 0; i < n_miss; ++i) {
+            const float* row = stg_miss.data() + (size_t)i * hit_stride;
+            RayRecord& rec = misses[static_cast<size_t>(i)];
+            rec.kind = RayRecordKind::MISS;
+            uint32_t tlo, thi, cflag;
+            memcpy(&tlo, row + 21, 4); memcpy(&thi, row + 22, 4);
+            memcpy(&cflag, row + 16, 4);
+            rec.tag = (uint64_t)tlo | ((uint64_t)thi << 32);
+            memcpy(&rec.src_id, row + 20, 4);
+            memcpy(&rec.bounce, row + 17, 4);
+            memcpy(&rec.segment_medium_mat_idx, row + 25, 4);
+            for (int k = 0; k < 3; ++k) {
+                rec.pos[k] = row[k];
+                rec.dir[k] = row[6 + k];
+                rec.seg_start[k] = row[9 + k];
+            }
+            rec.path_len = row[12];
+            rec.color_flag = (uint8_t)cflag;
+            rec.sensor_origin_y = row[23];
+            rec.sensor_origin_z = row[24];
+            rec.n_bands = bands;
+            for (int b = 0; b < bands; ++b) {
+                rec.amp_re[b] = row[28 + b];
+                rec.amp_im[b] = row[28 + MAX_SPECTRAL_BANDS + b];
+            }
+        }
+        ps.Q_out.push_many_bounded(misses, ps.cfg.caller_queue_bound);
+    }
+
     /* ── dispatch_t1_t2_t3: run one GPU batch through T1→T2→T3 ──────────── */
     int dispatch_t1_t2_t3(RayPipelineState& ps,
                            const std::vector<RayIntent>& batch,
@@ -14966,6 +15011,9 @@ public:
         if (!use_gpu_resident) {
             readback_ssbo(ssbo_counter, counters, 8 * sizeof(uint32_t));
             n_hits = std::min((int)counters[0], cap_hits);
+            /* Read before the no-hits exit below: a batch may be all misses. */
+            if (!ps.cfg.gpu_skip_record_readback)
+                push_miss_records(ps, (int)counters[1], nb, HIT_STRIDE);
         }
 
         ps.stats[0].record_gpu(n, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -22504,20 +22552,6 @@ RayPipelineState* ray_pipeline_create(
             delete ps;
             return nullptr;
         }
-        for (const auto& bytes : st->tri_group_parametric_payload) {
-            if (bytes.size() < 21 * sizeof(float)
-                || bytes.size() % sizeof(float) != 0)
-                continue;
-            const float* payload = reinterpret_cast<const float*>(bytes.data());
-            const size_t count = bytes.size() / sizeof(float);
-            if (payload[0] == 14949.0f
-                && payload[count - 13] == PLENS_FRAME_MAGIC) {
-                fprintf(stderr,
-                    "[T2] framed exact conic transport requires CPU stages\n");
-                delete ps;
-                return nullptr;
-            }
-        }
     }
 
     for (int i = 0; i < (int)st->scale_contexts.size(); ++i) {
@@ -22526,7 +22560,7 @@ RayPipelineState* ray_pipeline_create(
             || ctx.context_kind == SCALE_CONTEXT_KIND_PARAMETRIC_PRISM) {
             const bool prism =
                 ctx.context_kind == SCALE_CONTEXT_KIND_PARAMETRIC_PRISM;
-            if (ps->cfg.use_gpu_compute || ctx.scale_type != RT_SCALE_GEOMETRIC
+            if (ctx.scale_type != RT_SCALE_GEOMETRIC
                 || !(ctx.radius > 0.0) || !ctx.payload
                 || ctx.payload_size_bytes < (prism ? 23 : 8) * (int)sizeof(float)) {
                 fprintf(stderr, "[T2] invalid embedded exact-lens context\n");

@@ -28,11 +28,19 @@ class PlacedStudioLens:
     payload_f32: np.ndarray
 
     def proxy_triangles_m(self) -> np.ndarray:
-        """Trigger T2 from either end surface; the conics remain exact."""
+        """Trigger T2 from either end surface; the conics remain exact.
+
+        Each trigger plane stands at its face's innermost point (a convex face's
+        rim, a concave face's vertex), so light leaving the glass never crosses it
+        and enters the lens again. An arriving ray rolls back to the exact conic."""
         local = []
-        for face in (self.lens.elements[0], self.lens.elements[-1]):
+        for face, inward in ((self.lens.elements[0], 1.), (self.lens.elements[-1], -1.)):
             x = float(face.x_pos)
             r = float(face.aperture_r)
+            curvature = 1. / float(face.R_curvature) if getattr(face, "R_curvature", None) else 0.
+            conic = float(getattr(face, "conic_k", 0.))
+            rim = curvature * r * r / (1. + np.sqrt(1. - (1. + conic) * (curvature * r) ** 2))
+            x += inward * max(0., inward * rim)
             local.extend((
                 [[x, -r, -r], [x, r, -r], [x, r, r]],
                 [[x, -r, -r], [x, r, r], [x, -r, r]],
@@ -122,10 +130,11 @@ def placed_plano_convex_lenses(
         vertex_x = float(np.dot(vertex - midpoint, (0., 0., 1.)))
         flat_x = float(np.dot(flat - midpoint, (0., 0., 1.)))
         radius = float(optic["radius_of_curvature_m"])
+        conic_k = float(optic.get("conic_constant", 0.))  # 0 is a sphere
         aperture = .5 * float(optic["diameter_m"])
         center_thickness = float(optic["center_thickness_m"])
         axial_direction = np.dot(curved_axis, (0., 0., 1.))
-        if not (radius > aperture > 0 and center_thickness > 0
+        if not (radius > aperture > 0 and center_thickness > 0 and np.isfinite(conic_k)
                 and abs(abs(flat_x - vertex_x) - center_thickness) < 2e-6
                 and abs(abs(axial_direction) - 1.) < 1e-6
                 and np.allclose(curved_axis, (0., 0., axial_direction), atol=1e-6)
@@ -136,7 +145,7 @@ def placed_plano_convex_lenses(
         if vertex_x < flat_x:
             surfaces = (
                 ConicSurface(vertex_x, radius, 1., reference, aperture,
-                             n_after_spectral=index),
+                             conic_k=conic_k, n_after_spectral=index),
                 FlatSurface(flat_x, reference, 1., aperture,
                             n_before_spectral=index),
             )
@@ -145,7 +154,7 @@ def placed_plano_convex_lenses(
                 FlatSurface(flat_x, 1., reference, aperture,
                             n_after_spectral=index),
                 ConicSurface(vertex_x, -radius, reference, 1., aperture,
-                             n_before_spectral=index),
+                             conic_k=conic_k, n_before_spectral=index),
             )
         lens = CompoundLens()
         for surface in surfaces:

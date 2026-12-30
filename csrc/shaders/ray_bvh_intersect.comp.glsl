@@ -270,6 +270,34 @@ float mat_field_at_frequency(int mat, int lane, float frequency_hz, int field) {
     return mix(mat_bands[a + field], mat_bands[b + field], t);
 }
 
+/* A ray that reached nothing, for the host's MISS records. Every intent has one outcome, so miss rows fill the
+ * hit buffer down from its last row and never meet the hit rows growing up from the first. The later stages read
+ * counters[0] rows only. */
+void write_miss(int ib, vec3 dir)
+{
+    uint miss_idx = atomicAdd(counters[1], 1u);
+    int ob = (wave_capacity - 1 - int(miss_idx)) * HIT_STRIDE;
+    for (int i = 0; i < 3; ++i) {
+        hit_wf(ob, i,     intent_f(ib, i));
+        hit_wf(ob, 6 + i, dir[i]);
+        hit_wf(ob, 9 + i, intent_f(ib, i));
+    }
+    hit_wf(ob, 12, intent_f(ib, 6));
+    hit_wi(ob, 14, -1);
+    hit_wu(ob, 16, intent_u(ib, 15));
+    hit_wi(ob, 17, intent_i(ib, 10));
+    hit_wi(ob, 20, intent_i(ib, 9));
+    hit_wu(ob, 21, intent_u(ib, 13));
+    hit_wu(ob, 22, intent_u(ib, 14));
+    hit_wf(ob, 23, intent_f(ib, 17));
+    hit_wf(ob, 24, intent_f(ib, 18));
+    hit_wi(ob, 25, intent_i(ib, 7));
+    for (int b = 0; b < n_bands; ++b) {
+        hit_wf(ob, 28 + b,                 intent_f(ib, 22 + b));
+        hit_wf(ob, 28 + MAX_GPU_BANDS + b, intent_f(ib, 22 + MAX_GPU_BANDS + b));
+    }
+}
+
 /* ── Main ───────────────────────────────────────────────────────────────── */
 
 void main() {
@@ -313,7 +341,7 @@ void main() {
     /* Normalise direction defensively */
     float dir_len = length(dir);
     if (dir_len < 1e-9) {
-        atomicAdd(counters[1], 1u);
+        write_miss(ib, dir);
         return;
     }
     dir = dir / dir_len;
@@ -388,7 +416,7 @@ void main() {
 
     /* ── Miss ───────────────────────────────────────────────────────────── */
     if (hit_tri < 0 && wave_arena_id < 0) {
-        atomicAdd(counters[1], 1u);
+        write_miss(ib, dir);
         return;
     }
 

@@ -22504,20 +22504,6 @@ RayPipelineState* ray_pipeline_create(
             delete ps;
             return nullptr;
         }
-        for (const auto& bytes : st->tri_group_parametric_payload) {
-            if (bytes.size() < 21 * sizeof(float)
-                || bytes.size() % sizeof(float) != 0)
-                continue;
-            const float* payload = reinterpret_cast<const float*>(bytes.data());
-            const size_t count = bytes.size() / sizeof(float);
-            if (payload[0] == 14949.0f
-                && payload[count - 13] == PLENS_FRAME_MAGIC) {
-                fprintf(stderr,
-                    "[T2] framed exact conic transport requires CPU stages\n");
-                delete ps;
-                return nullptr;
-            }
-        }
     }
 
     for (int i = 0; i < (int)st->scale_contexts.size(); ++i) {
@@ -22526,7 +22512,8 @@ RayPipelineState* ray_pipeline_create(
             || ctx.context_kind == SCALE_CONTEXT_KIND_PARAMETRIC_PRISM) {
             const bool prism =
                 ctx.context_kind == SCALE_CONTEXT_KIND_PARAMETRIC_PRISM;
-            if (ps->cfg.use_gpu_compute || ctx.scale_type != RT_SCALE_GEOMETRIC
+            if ((prism && ps->cfg.use_gpu_compute)
+                || ctx.scale_type != RT_SCALE_GEOMETRIC
                 || !(ctx.radius > 0.0) || !ctx.payload
                 || ctx.payload_size_bytes < (prism ? 23 : 8) * (int)sizeof(float)) {
                 fprintf(stderr, "[T2] invalid embedded exact-lens context\n");

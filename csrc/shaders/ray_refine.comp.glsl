@@ -77,6 +77,8 @@ layout(local_size_x = 64) in;
 #define PLENS_HEADER      8    /* floats before first surface record */
 #define PLENS_SURF_STRIDE 8
 #define PLENS_MAX_SURF    24   /* max surfaces supported in shader */
+#define PLENS_FRAME_MAGIC 14953.0  /* rigid-frame trailer after the last table:
+                                    * magic, origin xyz, lens X, Y, Z in world */
 
 /* Per-surface record field offsets within PLENS_SURF_STRIDE */
 #define PLENS_S_XPOS   0
@@ -155,6 +157,12 @@ float fresnel_R(float cos_i, float cos_t, float n1, float n2)
     return clamp(0.5 * (rs*rs + rp*rp), 0.0, 1.0);
 }
 
+/* The placed lens's frame. The conics are solved in the lens's own frame (axis +X
+ * through y = z = 0); records leave this stage in world space. An unframed
+ * payload keeps the identity. */
+vec3 plens_origin = vec3(0.0);
+mat3 plens_world  = mat3(1.0);
+
 void emit_bdpt_optical(int hb, uint reason, uint element_index, uint flags,
                        vec3 pos, vec3 nrm, vec3 dir_in, vec3 dir_out,
                        float cos_i, float cos_t, float eta_i, float eta_t,
@@ -175,6 +183,11 @@ void emit_bdpt_optical(int hb, uint reason, uint element_index, uint flags,
     uint packed_rf = (reason & 0xFFu) | ((stream & 0xFFu) << 8) | ((flags & 0xFFFFu) << 16);
 
     uint ob = uint(bdpt_optical_base) + slot * uint(BDPT_OPTICAL_STRIDE);
+    pos = plens_origin + plens_world * pos;
+    nrm = plens_world * nrm;
+    dir_in = plens_world * dir_in;
+    dir_out = plens_world * dir_out;
+
     bdpt_out[ob +  0] = uintBitsToFloat(sid);
     bdpt_out[ob +  1] = uintBitsToFloat(packed_ve);
     bdpt_out[ob +  2] = uintBitsToFloat(packed_rf);
@@ -362,6 +375,18 @@ void parametric_lens_teleport(int hb, int pay_off)
 
     vec3 ray_pos = vec3(hit_f(hb, 0), hit_f(hb, 1), hit_f(hb, 2));
     vec3 ray_dir = normalize(vec3(hit_f(hb, 6), hit_f(hb, 7), hit_f(hb, 8)));
+    int payload_end = pay_off + (npay[pay_off + PLENS_N_SPECTRAL] > 0.0
+        ? int(npay[pay_off + PLENS_SPEC_OFFSET]) + n_surf * int(npay[pay_off + PLENS_SPEC_STRIDE])
+        : PLENS_HEADER + n_surf * PLENS_SURF_STRIDE);
+    if (payload_end + 13 <= npay.length() && npay[payload_end] == PLENS_FRAME_MAGIC) {
+        plens_origin = vec3(npay[payload_end + 1], npay[payload_end + 2], npay[payload_end + 3]);
+        plens_world = mat3(
+            npay[payload_end +  4], npay[payload_end +  5], npay[payload_end +  6],
+            npay[payload_end +  7], npay[payload_end +  8], npay[payload_end +  9],
+            npay[payload_end + 10], npay[payload_end + 11], npay[payload_end + 12]);
+        ray_pos = (ray_pos - plens_origin) * plens_world;
+        ray_dir = ray_dir * plens_world;
+    }
     /* Bit 0 is a sensor/BDPT path. Bit 6 requests reciprocal optical
      * traversal for a physical forward source such as the projector back. */
     bool is_backward = ((hit_u(hb, 16) & (1u | 64u)) != 0u);
@@ -595,6 +620,8 @@ void parametric_lens_teleport(int hb, int pay_off)
     }
 
     /* ── Write exit state and set bit 4 (teleport) ───────────────────────── */
+    ray_pos = plens_origin + plens_world * ray_pos;
+    ray_dir = plens_world * ray_dir;
     vec3 exit_pos = ray_pos + ray_dir * 2.0e-7;
     hit_wf(hb, 0, exit_pos.x); hit_wf(hb, 1, exit_pos.y); hit_wf(hb, 2, exit_pos.z);
     hit_wf(hb, 3, ray_dir.x);  hit_wf(hb, 4, ray_dir.y);  hit_wf(hb, 5, ray_dir.z);

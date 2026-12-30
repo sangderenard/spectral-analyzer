@@ -96,6 +96,8 @@ class LightBake:
         if self.meta.get("schema") not in (SCHEMA, OLD_SCHEMA):
             raise ValueError(f"{self.folder} is not a {SCHEMA} folder")
         self._lane_weight = None
+        self._unlinked = 0
+        self._seen = {}         # the surfaces of the last view drawn
 
     # ---- save -------------------------------------------------------------------------------------------------
 
@@ -171,7 +173,6 @@ class LightBake:
         if self.meta["schema"] != SCHEMA:
             raise ValueError(f"{self.folder} is a {OLD_SCHEMA} bake: it can be drawn, not added to")
         seed = self.next_seed() if first_seed is None else int(first_seed)
-        thin = self.meta["contract"]["thinning"]
         bursts = BeamBursts(self.folder / "job/subject.npz", self.folder / "job/config.json", gpu=gpu)
         traced, stop = 0, None if seconds is None else time.monotonic() + seconds
         more = lambda roots: traced + roots < rays if stop is None else time.monotonic() < stop    # noqa: E731
@@ -179,11 +180,10 @@ class LightBake:
             while more(0):
                 kept, roots, count, self._unlinked = [], 0, 0, 0
                 while count < chunk_bursts and more(roots):
-                    batches = []
-                    roots += bursts.burst(seed + count, ray_budget, batches.append)
-                    if batches:
-                        rays = {key: np.concatenate([b[key] for b in batches]) for key in batches[0]}
-                        kept.append(self._columns(rays, thin, seed + count))
+                    drawn, columns = self.burst(bursts, seed + count, ray_budget)
+                    roots += drawn
+                    if columns:
+                        kept.append(columns)
                     count += 1
                 if any(first < seed + count and seed < first + n for first, n, _ in self.chunks()):
                     raise ValueError(f"Seeds {seed}..{seed + count - 1} are already in this bake")
@@ -196,6 +196,15 @@ class LightBake:
         finally:
             bursts.close()
         return traced
+
+    def burst(self, bursts, seed, ray_budget):
+        """(roots, columns) of one burst on open tracers, its rays as a chunk keeps them; None when none was seen."""
+        batches = []
+        roots = bursts.burst(seed, ray_budget, batches.append)
+        if not batches:
+            return roots, None
+        rays = {key: np.concatenate([b[key] for b in batches]) for key in batches[0]}
+        return roots, self._columns(rays, self.meta["contract"]["thinning"], seed)
 
     def _columns(self, rays, thin, seed):
         power = np.square(rays["bands"])
@@ -292,6 +301,7 @@ class LightBake:
         if (folder / "view.json").exists() and self.view(name) != camera:
             for drawn in ("film.npz", "surfaces.npz"):
                 (folder / drawn).unlink(missing_ok=True)
+            self._seen.pop(name, None)
         _write_json(self.folder / f"views/{name}/view.json", {"kind": kind, **asdict(camera)})
 
     def view(self, name):
@@ -300,11 +310,14 @@ class LightBake:
     def surfaces(self, name):
         """What the view sees of the traced scene: depth_m along the view (infinite where nothing is), normal,
         albedo and material per pixel. Drawn once per view and kept beside its film."""
+        if name in self._seen:
+            return self._seen[name]
         path = self.folder / f"views/{name}/surfaces.npz"
         camera = self.view(name)
         if path.exists():
             with np.load(path) as saved:
-                return {key: saved[key] for key in saved.files}
+                self._seen = {name: {key: saved[key] for key in saved.files}}
+            return self._seen[name]
         fixture = json.loads((self.folder / "job/config.json").read_text(encoding="utf-8"))["fixtures"]
         triangles = np.asarray(fixture["vertices"], np.float64).reshape(-1, 3, 3)
         seen = _raster(camera, triangles)
@@ -314,53 +327,57 @@ class LightBake:
         seen["material"] = np.where(index >= 0, material[index], -1).astype(np.int32)
         seen["albedo"] = np.where(index[..., None] >= 0, pbr[material[index], :3], 0.).astype(np.float32)
         _write_arrays(path, **seen)
+        self._seen = {name: seen}
         return seen
 
     def draw(self, name, *, chunks=None):
         """This view's film of the given chunks (all by default): {"roots", "chunks", "<layer>/<source>/<lane>":
         (height, width) light sums}, one layer entry per source and lane that has light. The air layer is light
         scattered by haze along the beams; a perspective view also has surface, light landing on what it sees."""
-        from camera_designer.beam_diagram import OverheadPlane, burst_deposit, view_deposit
-        camera, lanes, film = self.view(name), len(self.meta["lanes_um"]), {}
-        overhead = isinstance(camera, OverheadPlane)
-        if not overhead:
-            seen = self.surfaces(name)
-            depth, facing = seen["depth_m"], seen["normal"]
-
-        def add(layer, channel, pixel, weight):
-            for which in np.unique(channel):
-                key = f"{layer}/{which // lanes}/{which % lanes}"
-                if key not in film:
-                    film[key] = np.zeros(camera.height * camera.width, np.float32)
-                chosen = channel == which
-                np.add.at(film[key], pixel[chosen], weight[chosen].astype(np.float32))
-
+        camera, film = self.view(name), {}
         roots, drawn = 0, []
         for _, _, path in (self.chunks() if chunks is None else chunks):
             with np.load(path) as chunk:
                 rays = {key: chunk[key] for key in DRAWN_FIELDS}
                 roots += int(chunk["roots"])
-            channel = rays["source"].astype(np.int64) * lanes + rays["lane"]
-            for first in range(0, len(channel), 20000):
-                part = slice(first, first + 20000)
-                if overhead:
-                    for which in np.unique(channel[part]):
-                        rows = np.flatnonzero(channel[part] == which) + first
-                        pixel, weight = burst_deposit(camera, rays["start_m"][rows], rays["end_m"][rows],
-                                                      rays["power"][rows], np.ones(len(rows)), 1.)
-                        add("air", np.full(len(pixel), which), pixel, weight)
-                    continue
-                row, pixel, weight = view_deposit(camera, depth, rays["start_m"][part], rays["end_m"][part],
-                                                  rays["power"][part])
-                add("air", channel[part][row], pixel, weight)
-            if not overhead:
-                hit = rays["hit_triangle"] >= 0
-                pixel, weight, kept = _landing(camera, depth, facing, rays["start_m"][hit], rays["end_m"][hit],
-                                               rays["power"][hit])
-                add("surface", channel[hit][kept], pixel, weight)
+            for key, pixel, weight in self.deposits(name, rays):
+                if key not in film:
+                    film[key] = np.zeros(camera.height * camera.width, np.float32)
+                np.add.at(film[key], pixel, weight.astype(np.float32))
             drawn.append(path.name)
         return {**{key: value.reshape(camera.height, camera.width) for key, value in film.items()},
                 "roots": roots, "chunks": drawn}
+
+    def deposits(self, name, rays):
+        """What these rays add to the view's film: ("<layer>/<source>/<lane>", pixels, light) a piece at a time."""
+        from camera_designer.beam_diagram import OverheadPlane, burst_deposit, view_deposit
+        camera, lanes = self.view(name), len(self.meta["lanes_um"])
+        channel = rays["source"].astype(np.int64) * lanes + rays["lane"]
+
+        def split(layer, which, pixel, weight):
+            for one in np.unique(which):
+                chosen = which == one
+                yield f"{layer}/{one // lanes}/{one % lanes}", pixel[chosen], weight[chosen]
+
+        if isinstance(camera, OverheadPlane):
+            for first in range(0, len(channel), 20000):
+                for one in np.unique(channel[first:first + 20000]):
+                    rows = np.flatnonzero(channel[first:first + 20000] == one) + first
+                    pixel, weight = burst_deposit(camera, rays["start_m"][rows], rays["end_m"][rows],
+                                                  rays["power"][rows], np.ones(len(rows)), 1.)
+                    yield f"air/{one // lanes}/{one % lanes}", pixel, weight
+            return
+        seen = self.surfaces(name)
+        depth, facing = seen["depth_m"], seen["normal"]
+        for first in range(0, len(channel), 20000):
+            part = slice(first, first + 20000)
+            row, pixel, weight = view_deposit(camera, depth, rays["start_m"][part], rays["end_m"][part],
+                                              rays["power"][part])
+            yield from split("air", channel[part][row], pixel, weight)
+        hit = rays["hit_triangle"] >= 0
+        pixel, weight, kept = _landing(camera, depth, facing, rays["start_m"][hit], rays["end_m"][hit],
+                                       rays["power"][hit])
+        yield from split("surface", channel[hit][kept], pixel, weight)
 
     def develop(self, name, workers=1):
         """Bring this view's saved film up to date with the bake's rays and return it."""

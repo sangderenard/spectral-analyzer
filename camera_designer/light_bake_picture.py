@@ -77,6 +77,24 @@ def exposures(bake, film, brightness):
     return gains
 
 
+def exposed(bake, film, gains, layer="air"):
+    """(height, width, 3) linear sRGB of a film's layer, each source at its gain: LightBake.light, summed, in one
+    product over the channels."""
+    from camera_designer.beam_diagram import lane_colours
+    colours, weights, rows, sums, shape = lane_colours(bake.meta["lanes_um"]), bake.lane_weight(), [], [], None
+    for key, value in film.items():
+        if isinstance(value, np.ndarray) and value.ndim == 2:
+            shape = value.shape
+            name, source, lane = key.split("/")
+            gain = gains.get(bake.meta["sources"][int(source)], 0.)
+            if name == layer and gain:
+                rows.append(colours[int(lane)] * weights[int(source), int(lane)] * gain / float(film["roots"]))
+                sums.append(value.reshape(-1))
+    if not rows:
+        return np.zeros((*shape, 3), np.float32)
+    return (np.asarray(rows, np.float32).T @ np.stack(sums)).T.reshape(*shape, 3)
+
+
 def picture(bake, view, film, gains, *, fill=.1, surface=.03, smooth_px=2., bloom=.12, outlines=True):
     """(height, width, 3) linear sRGB. `gains` is each source's exposure of the haze; `surface` is the exposure of
     landed light beside it."""
@@ -91,12 +109,8 @@ def picture(bake, view, film, gains, *, fill=.1, surface=.03, smooth_px=2., bloo
     look /= np.linalg.norm(look, axis=-1, keepdims=True)
     facing = np.clip(-(look * seen["normal"]).sum(-1), 0., 1.)
 
-    def exposed(layer):
-        return sum((image * gains.get(source, 0.) for source, image in bake.light(film, layer).items()),
-                   np.zeros((height, width, 3)))
-
-    light = exposed("air") + (_smoothed(exposed("surface"), seen, smooth_px) * facing[..., None]
-                              * seen["albedo"] * surface)
+    light = exposed(bake, film, gains) + (_smoothed(exposed(bake, film, gains, "surface"), seen, smooth_px)
+                                          * facing[..., None] * seen["albedo"] * surface)
     room = fill * seen["albedo"] * (.25 + .75 * np.clip(seen["normal"] @ KEY_LIGHT, 0., 1.))[..., None] * FILL_TINT
     room = room + (fill * .35 * (1. - facing) ** 3 * np.isfinite(seen["depth_m"]))[..., None] * FILL_TINT
     if outlines and fill:
@@ -112,8 +126,7 @@ def overhead_picture(bake, view, film, gains, *, bloom=.06, parts=0.):
     from scipy.ndimage import gaussian_filter
 
     plane = bake.view(view)
-    beams = _shoulder(sum((image * gains.get(source, 0.) for source, image in bake.light(film).items()),
-                          np.zeros((plane.height, plane.width, 3))))
+    beams = _shoulder(exposed(bake, film, gains))
     halo = np.stack([gaussian_filter(beams[..., band], plane.width / 256.) for band in range(3)], -1)
     beams = np.clip(beams + bloom * halo, 0., 1.)
     if not parts:
@@ -135,6 +148,14 @@ def overhead_picture(bake, view, film, gains, *, bloom=.06, parts=0.):
     return 1. - (1. - beams) * (1. - np.clip(parts * bench, 0., 1.))
 
 
+def drawn(bake, view, film, gains, **look):
+    """(height, width, 3) of 8 bit sRGB: the view's film at these gains, by its camera's own picture."""
+    from camera_designer.beam_diagram import OverheadPlane
+
+    draw = overhead_picture if isinstance(bake.view(view), OverheadPlane) else picture
+    return (srgb(draw(bake, view, film, gains, **look)) * 255 + .5).astype(np.uint8)
+
+
 def save_picture(bake, view, name, *, brightness, workers=1, **look):
     """Develop `view`, expose it and write pictures/<name>.png with its exposures in pictures/<name>.json."""
     from PIL import Image
@@ -143,10 +164,7 @@ def save_picture(bake, view, name, *, brightness, workers=1, **look):
     gains = exposures(bake, film, brightness)
     folder = bake.folder / "pictures"
     folder.mkdir(exist_ok=True)
-    from camera_designer.beam_diagram import OverheadPlane
-    draw = overhead_picture if isinstance(bake.view(view), OverheadPlane) else picture
-    image = draw(bake, view, film, gains, **look)
-    Image.fromarray((srgb(image) * 255 + .5).astype(np.uint8)).save(folder / f"{name}.png")
+    Image.fromarray(drawn(bake, view, film, gains, **look)).save(folder / f"{name}.png")
     (folder / f"{name}.json").write_text(json.dumps(
         {"view": view, "rays": int(film["roots"]), "gains": gains, "look": look}, indent=1), encoding="utf-8")
     return folder / f"{name}.png"

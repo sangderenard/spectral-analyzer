@@ -312,9 +312,19 @@ class LightBake:
     def view(self, name):
         return _camera(json.loads((self.folder / f"views/{name}/view.json").read_text(encoding="utf-8")))
 
+    def fixtures(self):
+        """(the job's fixtures, their triangles, which of them belong to a volume body)."""
+        fixture = json.loads((self.folder / "job/config.json").read_text(encoding="utf-8"))["fixtures"]
+        triangles = np.asarray(fixture["vertices"], np.float64).reshape(-1, 3, 3)
+        body = np.zeros(len(triangles), bool)
+        for row in fixture.get("volume_bodies") or ():
+            body[int(row["start"]):int(row["start"]) + int(row["count"])] = True
+        return fixture, triangles, body
+
     def surfaces(self, name):
         """What the view sees of the traced scene: depth_m along the view (infinite where nothing is), normal,
-        albedo and material per pixel. Drawn once per view and kept beside its film."""
+        albedo and material per pixel. Drawn once per view and kept beside its film. A volume body is seen through, as
+        lenses and prisms are: the light inside it is drawn where it flies, not bent on its way to the eye."""
         if name in self._seen:
             return self._seen[name]
         path = self.folder / f"views/{name}/surfaces.npz"
@@ -323,11 +333,10 @@ class LightBake:
             with np.load(path) as saved:
                 self._seen = {name: {key: saved[key] for key in saved.files}}
             return self._seen[name]
-        fixture = json.loads((self.folder / "job/config.json").read_text(encoding="utf-8"))["fixtures"]
-        triangles = np.asarray(fixture["vertices"], np.float64).reshape(-1, 3, 3)
-        seen = _raster(camera, triangles)
+        fixture, triangles, body = self.fixtures()
+        seen = _raster(camera, triangles[~body])
         pbr = np.asarray(fixture["pbr"], np.float32).reshape(-1, 16)
-        material = np.asarray(fixture["material_ids"], np.int64)
+        material = np.asarray(fixture["material_ids"], np.int64)[~body]
         index = seen.pop("triangle")
         seen["material"] = np.where(index >= 0, material[index], -1).astype(np.int32)
         seen["albedo"] = np.where(index[..., None] >= 0, pbr[material[index], :3], 0.).astype(np.float32)
@@ -374,9 +383,6 @@ class LightBake:
             return
         seen = self.surfaces(name)
         depth, facing = seen["depth_m"], seen["normal"]
-        # light inside a body is no haze in the air: what a camera sees of it comes out through the body's faces
-        air = rays["hit_triangle"] != INSIDE
-        rays, channel = {key: value[air] for key, value in rays.items()}, channel[air]
         for first in range(0, len(channel), 20000):
             part = slice(first, first + 20000)
             row, pixel, weight = view_deposit(camera, depth, rays["start_m"][part], rays["end_m"][part],

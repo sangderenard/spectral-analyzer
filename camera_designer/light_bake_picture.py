@@ -43,20 +43,23 @@ def _smoothed(image, seen, sigma_px):
 
 
 def glass_outlines(bake, view):
-    """(height, width, 3) edges and a faint body of the bench's glass where nothing stands before it."""
+    """(height, width, 3) edges and a faint body of the bench's glass where nothing stands before it. A volume body has
+    only its silhouette: its light is drawn inside it."""
     from scipy.ndimage import gaussian_filter
     from camera_designer.light_bake import _raster
     from camera_designer.light_bake_export import bench_bodies
 
     seen, source = bake.surfaces(view), bake.folder / "bench/document.json"
-    if not source.exists():
-        return 0.
-    bodies, surfaces = bench_bodies(json.loads(source.read_text(encoding="utf-8")))
-    solid = [body.points[body.faces] for body in bodies if surfaces[body.surface].transmission > 0]
+    _, triangles, volume = bake.fixtures()
+    solid = [triangles[volume]] if volume.any() else []
+    if source.exists():
+        bodies, surfaces = bench_bodies(json.loads(source.read_text(encoding="utf-8")))
+        solid += [body.points[body.faces] for body in bodies if surfaces[body.surface].transmission > 0]
     if not solid:
         return 0.
     drawn = _raster(bake.view(view), np.concatenate(solid))
     on = np.isfinite(drawn["depth_m"]) & (drawn["depth_m"] < seen["depth_m"])
+    drawn["normal"][(drawn["triangle"] >= 0) & (drawn["triangle"] < volume.sum())] = 0.
     edge = np.zeros(on.shape)
     for axis in (0, 1):
         change = (np.abs(np.diff(drawn["normal"], axis=axis)).sum(-1) > .25) | np.diff(on, axis=axis)

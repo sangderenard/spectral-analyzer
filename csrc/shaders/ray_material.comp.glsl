@@ -685,6 +685,13 @@ void main() {
         write_intent(islot, pos, in_dir, path_len, medium, 0u,
                      src_id, bounce + 1, max(0, bleft - 1), min_amp,
                      tag_lo, tag_hi, cflag & ~4u, 1.0, soy, soz, bdpt_sid, cf_re, cf_im);
+        /* Launch from the exact exit point, not RAY_ORIGIN_EPS past it: that
+         * step would be missing from the optical path and phase. T1's T_SELF
+         * guards the restart. */
+        uint ibase = islot * uint(INTENT_STRIDE);
+        out_buf[ibase + 0] = pos.x;
+        out_buf[ibase + 1] = pos.y;
+        out_buf[ibase + 2] = pos.z;
         return;
     }
 

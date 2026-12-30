@@ -199,12 +199,13 @@ class BeamBursts:
     Close it to stop the tracer's pipeline.
     """
 
-    def __init__(self, payload: Path, config_path: Path):
+    def __init__(self, payload: Path, config_path: Path, *, gpu: bool = False):
         from camera_designer.studio_t5_scene import create_native_t5_tracer
         self.job = _prepare(payload, config_path, None)
         if self.job is None:
             raise ValueError('a beam burst session needs a placed source')
         job = self.job
+        self.gpu = gpu
         self.tracer = create_native_t5_tracer(job['scene'], job['wavelengths'], job['spheres'],
                                               placed_lenses=job['lenses'], placed_prisms=job['prisms'],
                                               aperture_graph=job['aperture_graph'])
@@ -222,7 +223,7 @@ class BeamBursts:
             placed_lenses=job['lenses'], placed_prisms=job['prisms'], aperture_graph=job['aperture_graph'],
             participating_medium=job['medium'], max_bounces=int(job['config'].get('max_bounces', 8)),
             top_k_per_bounce=1, source_groups=job['native_to_laser'], seed=seed, timeout_s=timeout_s,
-            segment_sink=segment_sink, tracer=self.tracer)
+            segment_sink=segment_sink, tracer=self.tracer, gpu=self.gpu)
         return result['roots']
 
     def close(self):

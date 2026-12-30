@@ -250,7 +250,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                               max_bounces=8, top_k_per_bounce=32,
                               source_groups=None, seed=42, timeout_s=20.,
                               archive_output_root=None, archive_receipt=None,
-                              root_pdf_hz=None, segment_sink=None, tracer=None):
+                              root_pdf_hz=None, segment_sink=None, tracer=None, gpu=False):
     """Select visible paths from actual native Studio T5 emitter transport.
 
     The caller supplies roots from native_emissive_sources, filtered to its
@@ -259,6 +259,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     to the authored display bounds and keeps the strongest at each bounce.
     `tracer`: an open tracer on this scene (create_native_t5_tracer) that a burst session keeps between traces;
     the trace leaves it running and its owner stops it.
+    `gpu`: run the tracer's compute stages on the card.
     """
     import heapq
     import time
@@ -343,6 +344,16 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     sequence = 0
     try:
         tracer.set_force_cpu_t5(True)
+        stages = {}
+        if gpu:
+            if participating_medium is not None or archive_output_root is not None:
+                raise ValueError('the GPU stages carry neither an authored medium nor a transport archive')
+            from pathlib import Path
+            stages = dict(use_gpu_compute=True, gpu_all_stages=True,
+                          shader_dir=str(Path(__file__).parents[1] / 'csrc' / 'shaders'))
+            # This readout takes hit records, never connection records: ask for the smallest buffer, because
+            # a burst's fixed time grows with it.
+            tracer.set_bdpt_record_float_budget(1)
         if participating_medium is not None:
             from .studio_volume_extinction import ParticipatingMedium
             if not isinstance(participating_medium, ParticipatingMedium):
@@ -352,14 +363,14 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                 participating_medium.extinction.bounds_m)
         tracer.ensure_pipeline(max_children=2, min_amplitude=1e-12,
                                wave_cohort_lanes=len(wavelengths), seed=seed,
-                               caller_queue_bound=65536)
+                               caller_queue_bound=65536, **stages)
         resolved = (dict(resolved_frequencies_hz=np.where(pdf > 0., active[:, 8], 0.).astype(np.float64),
                          resolved_pdfs_hz=pdf)
                     if pdf is not None else {})
         tracer.submit_rays(native_replay_origins(active),
                            active[:, 4:7].astype(np.float64), amplitudes,
                            max_bounces=max_bounces, min_amplitude=1e-12,
-                           max_children=2, seed=seed, **resolved)
+                           max_children=2, seed=seed, **resolved, **stages)
         deadline = time.monotonic() + timeout_s
         while True:
             records = tracer.drain_records(65536)

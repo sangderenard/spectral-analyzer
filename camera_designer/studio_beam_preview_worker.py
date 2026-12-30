@@ -195,7 +195,8 @@ class BeamBursts:
     """One prepared beam job and one open native tracer, traced a burst at a time.
 
     The scene, its lanes, its sources and its optics are prepared once. Each burst draws fresh roots from the
-    placed sources with its own seed and traces them on the kept tracer; `segment_sink` gets every clipped segment.
+    placed sources with its own seed and traces them on the kept tracer; `segment_sink` gets every clipped segment,
+    a batch of arrays at a time (studio_t5_scene._visible_segments).
     Close it to stop the tracer's pipeline.
     """
 

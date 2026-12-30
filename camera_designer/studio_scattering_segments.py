@@ -68,6 +68,18 @@ def _clip(origin, direction, low, high, limit):
     return near, far
 
 
+def clip_rays(origins, directions, low, high, limits):
+    """`_clip` for a batch: (near, far, inside), with near and far in units of each direction."""
+    origins, directions = np.asarray(origins, np.float64), np.asarray(directions, np.float64)
+    still = directions == 0.
+    step = np.where(still, 1., directions)
+    a, b = (low - origins) / step, (high - origins) / step
+    near = np.maximum(0., np.where(still, -np.inf, np.minimum(a, b)).max(axis=1))
+    far = np.minimum(limits, np.where(still, np.inf, np.maximum(a, b)).min(axis=1))
+    between = (~still | ((low <= origins) & (origins <= high))).all(axis=1)
+    return near, far, between & (far > near)
+
+
 def exterior_history_segments(records, medium: ParticipatingMedium, *,
                               native_field_applied=False):
     """Clip actual STRIKE and MISS records to the medium's world AABB.

@@ -244,6 +244,66 @@ def create_native_t5_tracer(scene: tuple, wavelengths_um, spheres=None, *,
 
 
 
+def _group_names(source_groups):
+    return [''] if source_groups is None else sorted(set(source_groups.values()))
+
+
+def _visible_segments(records, active, bounds, max_bounces, source_groups):
+    """One drained batch's strikes and misses, clipped to the display bounds: one array per field, one row per
+    segment, in record order. `hit_triangle` is -1 for a miss; `source_group` indexes `_group_names`."""
+    from .studio_scattering_segments import clip_rays
+
+    kind = np.asarray(records['kind'])
+    rows = np.flatnonzero(((kind == 0) | (kind == 2)) & ~np.asarray(records['is_sensor'], bool))
+    strike = kind[rows] == 0
+    start = np.asarray(records['seg_start'], np.float64)[rows]
+    ray = np.where(strike[:, None], np.asarray(records['pos'], np.float64)[rows] - start,
+                   np.asarray(records['dir'], np.float64)[rows])
+    # Only a finite ray with a length and a stretch inside the bounds is drawn.
+    usable = np.isfinite(ray).all(axis=1)
+    usable[usable] = np.linalg.norm(ray[usable], axis=1) > 1e-12
+    rows, strike, start, ray = rows[usable], strike[usable], start[usable], ray[usable]
+    first, last, inside = clip_rays(start, ray, bounds[0], bounds[1], np.where(strike, 1., np.inf))
+    rows, strike, start, ray, first, last = (value[inside] for value in (rows, strike, start, ray, first, last))
+    bands = np.hypot(np.asarray(records['amp_re'], np.float64)[rows], np.asarray(records['amp_im'], np.float64)[rows])
+    if not np.isfinite(bands).all():
+        raise RuntimeError('native Studio beam amplitude is nonfinite')
+    strength = np.linalg.norm(bands, axis=1)
+    bounce = np.asarray(records['bounce'], np.int64)[rows]
+    kept = (strength > 0) & (bounce >= 0) & (bounce < max_bounces)
+    rows, strike, start, ray, first, last, bands, strength, bounce = (
+        value[kept] for value in (rows, strike, start, ray, first, last, bands, strength, bounce))
+    source = np.asarray(records['src_id'], np.int64)[rows]
+    if ((source < 0) | (source >= len(active))).any():
+        raise RuntimeError('native Studio beam source identity is invalid')
+    triangle = active[source, 7].astype(np.int64) - 1
+    group = np.zeros(len(rows), np.int64)
+    if source_groups is not None:
+        names = _group_names(source_groups)
+        placed, where = np.unique(triangle, return_inverse=True)
+        if any(int(value) not in source_groups for value in placed):
+            raise RuntimeError('native Studio beam source has no placed laser identity')
+        group = np.asarray([names.index(source_groups[int(value)]) for value in placed], np.int64)[where]
+    return {'start_m': start + first[:, None] * ray, 'end_m': start + last[:, None] * ray,
+            'bands': bands, 'strength': strength, 'bounce': bounce,
+            'ray_tag': np.asarray(records['tag'])[rows], 'source_id': source, 'source_triangle': triangle,
+            'source_group': group, 'source_beta': active[source, 10].astype(np.float64),
+            'hit_triangle': np.where(strike, np.asarray(records['hit_tri'], np.int64)[rows], -1),
+            'path_at_seg_m': np.asarray(records['path_at_seg'], np.float64)[rows]}
+
+
+def _segment_row(batch, row):
+    """One chosen segment as the display record."""
+    strike = batch['hit_triangle'][row] >= 0
+    return {'start_m': batch['start_m'][row].tolist(), 'end_m': batch['end_m'][row].tolist(),
+            'bands': batch['bands'][row].tolist(), 'strength': float(batch['strength'][row]),
+            'bounce': int(batch['bounce'][row]), 'ray_tag': int(batch['ray_tag'][row]),
+            'source_id': int(batch['source_id'][row]), 'source_triangle': int(batch['source_triangle'][row]),
+            'source_beta': float(batch['source_beta'][row]),
+            'hit_triangle': int(batch['hit_triangle'][row]) if strike else None,
+            'kind': 'strike' if strike else 'miss', 'path_at_seg_m': float(batch['path_at_seg_m'][row])}
+
+
 def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                               bounds_m, placed_lenses=(), placed_prisms=(),
                               aperture_graph=None, participating_medium=None,
@@ -260,11 +320,11 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
     `tracer`: an open tracer on this scene (create_native_t5_tracer) that a burst session keeps between traces;
     the trace leaves it running and its owner stops it.
     `gpu`: run the tracer's compute stages on the card.
+    `segment_sink` gets each drained batch as the arrays of `_visible_segments`.
     """
     import heapq
     import time
     from .studio_native_emitters import native_replay_origins
-    from .studio_scattering_segments import _clip
 
     roots = np.asarray(roots, np.float32)
     wavelengths = np.asarray(wavelengths_um, np.float64).reshape(-1)
@@ -340,6 +400,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                                   boundary_layout=(tracer.boundary_sample_layout()
                                                    if native_boundary else None))
     heaps = {}
+    groups = _group_names(source_groups)
     records_seen = 0
     sequence = 0
     try:
@@ -379,61 +440,24 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
             count = len(records['kind'])
             if writer: writer.write(records, transitions, boundary_samples)
             records_seen += count
-            for i in range(count):
-                kind = int(records['kind'][i])
-                if kind not in (0, 2) or bool(records['is_sensor'][i]):
-                    continue
-                start = np.asarray(records['seg_start'][i], np.float64)
-                if kind == 0:
-                    ray = np.asarray(records['pos'][i], np.float64) - start
-                    limit = 1.
-                else:
-                    ray = np.asarray(records['dir'][i], np.float64)
-                    limit = np.inf
-                if not np.isfinite(ray).all() or np.linalg.norm(ray) <= 1e-12:
-                    continue
-                clipped = _clip(start, ray, bounds[0], bounds[1], limit)
-                if clipped is None or clipped[1] <= clipped[0]:
-                    continue
-                real = np.asarray(records['amp_re'][i], np.float64)
-                imag = np.asarray(records['amp_im'][i], np.float64)
-                bands = np.hypot(real, imag)
-                if not np.isfinite(bands).all():
-                    raise RuntimeError('native Studio beam amplitude is nonfinite')
-                strength = float(np.linalg.norm(bands))
-                if strength <= 0:
-                    continue
-                bounce = int(records['bounce'][i])
-                if not 0 <= bounce < max_bounces:
-                    continue
-                first, last = clipped
-                source_id = int(records['src_id'][i])
-                if not 0 <= source_id < len(active):
-                    raise RuntimeError('native Studio beam source identity is invalid')
-                source_triangle = int(active[source_id, 7]) - 1
-                group = '' if source_groups is None else source_groups.get(source_triangle)
-                if group is None:
-                    raise RuntimeError('native Studio beam source has no placed laser identity')
-                segment = {'start_m': (start + first * ray).tolist(),
-                           'end_m': (start + last * ray).tolist(),
-                           'bands': bands.tolist(), 'strength': strength,
-                           'bounce': bounce, 'ray_tag': int(records['tag'][i]),
-                           'source_id': source_id,
-                           'source_triangle': source_triangle,
-                           'source_beta': float(active[source_id, 10]),
-                           'hit_triangle': int(records['hit_tri'][i]) if kind == 0 else None,
-                           'kind': 'strike' if kind == 0 else 'miss',
-                           'path_at_seg_m': float(records['path_at_seg'][i])}
-                if segment_sink is not None:
+            if count:
+                batch = _visible_segments(records, active, bounds, max_bounces, source_groups)
+                if segment_sink is not None and len(batch['strength']):
                     # Every clipped segment, before the top-k display selection.
-                    segment_sink(group, segment)
-                heap = heaps.setdefault((group, bounce), [])
-                item = (strength, sequence, segment)
-                sequence += 1
-                if len(heap) < top_k_per_bounce:
-                    heapq.heappush(heap, item)
-                elif strength > heap[0][0]:
-                    heapq.heapreplace(heap, item)
+                    segment_sink(batch)
+                bucket = batch['source_group'] * max_bounces + batch['bounce']
+                for key in np.unique(bucket):
+                    heap = heaps.setdefault((groups[key // max_bounces], int(key % max_bounces)), [])
+                    # A full heap's weakest entry only rises, so rows at or below it now can never enter.
+                    floor = heap[0][0] if len(heap) == top_k_per_bounce else -np.inf
+                    rows = np.flatnonzero((bucket == key) & (batch['strength'] > floor))
+                    for strength, row in zip(batch['strength'][rows].tolist(), rows.tolist()):
+                        item = (strength, sequence + row, batch, row)
+                        if len(heap) < top_k_per_bounce:
+                            heapq.heappush(heap, item)
+                        elif strength > heap[0][0]:
+                            heapq.heapreplace(heap, item)
+                sequence += len(batch['strength'])
             if (not tracer.in_flight_count() and not count and not len(transitions)
                     and (boundary_samples is None or not len(boundary_samples))):
                 break
@@ -441,7 +465,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                 raise TimeoutError('native Studio beam preview exceeded transport deadline')
             if not count:
                 time.sleep(.001)
-        chosen = [item[2] for bucket in sorted(heaps)
+        chosen = [_segment_row(item[2], item[3]) for bucket in sorted(heaps)
                   for item in sorted(heaps[bucket], key=lambda item: (-item[0], item[1]))]
         archive = writer.publish() if writer else None
         return {'segments': chosen, 'roots': len(active), 'records': records_seen,

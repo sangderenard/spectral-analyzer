@@ -64,6 +64,8 @@ layout(local_size_x = 64) in;
 #define PARAM_SDF_SPHERE       3
 #define PARAM_NEURAL_ASSEMBLY  4
 #define PARAM_PARAMETRIC_LENS  5
+#define PARAM_PARAMETRIC_PRISM 6
+#define PPRISM_MAGIC      14954.0
 
 /* Parametric lens payload layout (mirrors CompoundLens.build_gpu_payload) */
 #define PLENS_MAGIC       14949.0
@@ -340,6 +342,52 @@ void neural_assembly_teleport(int hb, int pay_off)
     hit_wf(hb, 16, uintBitsToFloat(cflag_disabled | 8u));
 }
 
+/* The path's own lane: the band that carries its power. */
+int active_lane(int hb)
+{
+    int active_band = 0;
+    float active_power = -1.0;
+    int active_count = min(n_bands, MAX_GPU_BANDS);
+    for (int b = 0; b < active_count; ++b) {
+        float ar = hit_f(hb, 28 + b);
+        float ai = hit_f(hb, 28 + MAX_GPU_BANDS + b);
+        float power = ar*ar + ai*ai;
+        if (power > active_power) {
+            active_power = power;
+            active_band = b;
+        }
+    }
+    return active_band;
+}
+
+/* Leave an exact optic: ray_pos and ray_dir are in the optic's own frame. */
+void leave_exact_optic(int hb, vec3 ray_pos, vec3 ray_dir, float opl)
+{
+    /* ── Apply accumulated OPL phase to all spectral bands ──────────────── */
+    int nb = min(n_bands, MAX_GPU_BANDS);
+    for (int b = 0; b < nb; b++) {
+        float freq = hit_f(hb, 26) > 0.0 ? hit_f(hb, 26) : freq_hz[b];
+        if (freq <= 0.0) continue;
+        float phase = TWO_PI * freq * opl / SPEED_LIGHT;
+        float ph_c  = cos(phase), ph_s = sin(phase);
+        float ar = hit_f(hb, 28 + b);
+        float ai = hit_f(hb, 28 + MAX_GPU_BANDS + b);
+        hit_wf(hb, 28 + b,                ar*ph_c - ai*ph_s);
+        hit_wf(hb, 28 + MAX_GPU_BANDS + b, ar*ph_s + ai*ph_c);
+    }
+
+    /* ── Write exit state and set bit 4 (teleport) ───────────────────────── */
+    ray_pos = plens_origin + plens_world * ray_pos;
+    ray_dir = plens_world * ray_dir;
+    vec3 exit_pos = ray_pos + ray_dir * 2.0e-7;
+    hit_wf(hb, 0, exit_pos.x); hit_wf(hb, 1, exit_pos.y); hit_wf(hb, 2, exit_pos.z);
+    hit_wf(hb, 3, ray_dir.x);  hit_wf(hb, 4, ray_dir.y);  hit_wf(hb, 5, ray_dir.z);
+    hit_wf(hb, 6, ray_dir.x);  hit_wf(hb, 7, ray_dir.y);  hit_wf(hb, 8, ray_dir.z);
+    hit_wf(hb, 12, hit_f(hb, 12) + opl);
+    uint cflag = floatBitsToUint(hit_f(hb, 16));
+    hit_wf(hb, 16, uintBitsToFloat(cflag | 4u));
+}
+
 /* ── Parametric lens exact algebraic teleport ───────────────────────────── */
 /*
  * Evaluates the exact conic intersection + vector Snell's law for every
@@ -398,18 +446,7 @@ void parametric_lens_teleport(int hb, int pay_off)
     /* Native camera and emitter launchers carry one sampled wavelength per
      * path. Find that lane so exact Snell/Fresnel uses n(lambda), while scalar
      * legacy payloads continue to use the reference index. */
-    int active_band = 0;
-    float active_power = -1.0;
-    int active_count = min(n_bands, MAX_GPU_BANDS);
-    for (int b = 0; b < active_count; ++b) {
-        float ar = hit_f(hb, 28 + b);
-        float ai = hit_f(hb, 28 + MAX_GPU_BANDS + b);
-        float power = ar*ar + ai*ai;
-        if (power > active_power) {
-            active_power = power;
-            active_band = b;
-        }
-    }
+    int active_band = active_lane(hb);
 
     /* Lens hood: project to hood opening plane and check radius */
     if (!is_backward && hood_r > 0.0 && abs(ray_dir.x) > EPS) {
@@ -606,35 +643,115 @@ void parametric_lens_teleport(int hb, int pay_off)
                           seg_opl, abs(seg_t), ap_r, r_tr, 0.0, J);
     }
 
-    /* ── Apply accumulated OPL phase to all spectral bands ──────────────── */
-    int nb = min(n_bands, MAX_GPU_BANDS);
-    for (int b = 0; b < nb; b++) {
-        float freq = hit_f(hb, 26) > 0.0 ? hit_f(hb, 26) : freq_hz[b];
-        if (freq <= 0.0) continue;
-        float phase = TWO_PI * freq * opl / SPEED_LIGHT;
-        float ph_c  = cos(phase), ph_s = sin(phase);
-        float ar = hit_f(hb, 28 + b);
-        float ai = hit_f(hb, 28 + MAX_GPU_BANDS + b);
-        hit_wf(hb, 28 + b,                ar*ph_c - ai*ph_s);
-        hit_wf(hb, 28 + MAX_GPU_BANDS + b, ar*ph_s + ai*ph_c);
-    }
-
-    /* ── Write exit state and set bit 4 (teleport) ───────────────────────── */
-    ray_pos = plens_origin + plens_world * ray_pos;
-    ray_dir = plens_world * ray_dir;
-    vec3 exit_pos = ray_pos + ray_dir * 2.0e-7;
-    hit_wf(hb, 0, exit_pos.x); hit_wf(hb, 1, exit_pos.y); hit_wf(hb, 2, exit_pos.z);
-    hit_wf(hb, 3, ray_dir.x);  hit_wf(hb, 4, ray_dir.y);  hit_wf(hb, 5, ray_dir.z);
-    hit_wf(hb, 6, ray_dir.x);  hit_wf(hb, 7, ray_dir.y);  hit_wf(hb, 8, ray_dir.z);
-    hit_wf(hb, 12, hit_f(hb, 12) + opl);
-    uint cflag = floatBitsToUint(hit_f(hb, 16));
-    hit_wf(hb, 16, uintBitsToFloat(cflag | 4u));
+    leave_exact_optic(hb, ray_pos, ray_dir, opl);
     if (is_backward) {
         atomicAdd(counters[19], 1u);
         atomicAdd(counters[20], surfaces_traversed);
         atomicMin(counters[21], surfaces_traversed);
         atomicMax(counters[22], surfaces_traversed);
     }
+}
+
+/* ── Parametric prism exact teleport ────────────────────────────────────── */
+/*
+ * Exact convex prism, mirroring apply_parametric_prism_from_f32: three planar
+ * faces declared by their edge vertices, two end faces, one index per lane.
+ * Payload: magic, version, lanes, height, three (x, z) vertices, the lane
+ * indices, then the frame (origin, X, Y, Z in world).
+ */
+void parametric_prism_teleport(int hb, int pay_off)
+{
+    vec3 ray_pos = vec3(hit_f(hb, 0), hit_f(hb, 1), hit_f(hb, 2));
+    vec3 ray_dir = normalize(vec3(hit_f(hb, 6), hit_f(hb, 7), hit_f(hb, 8)));
+    int lanes = int(npay[pay_off + 2]);
+    int lane = active_lane(hb);
+    float n_glass = lane < lanes ? npay[pay_off + 10 + lane] : 0.0;
+    if (npay[pay_off] != PPRISM_MAGIC || npay[pay_off + 1] != 1.0
+        || lanes != n_bands || !(n_glass > 1.0)) {
+        absorb_with_optical_event(hb, BDPT_OPT_ABSORPTION, 0u, ray_pos, ray_dir,
+                                  1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    int f = pay_off + 10 + lanes;
+    plens_origin = vec3(npay[f], npay[f + 1], npay[f + 2]);
+    plens_world = mat3(npay[f + 3], npay[f +  4], npay[f +  5],
+                       npay[f + 6], npay[f +  7], npay[f +  8],
+                       npay[f + 9], npay[f + 10], npay[f + 11]);
+    ray_pos = (ray_pos - plens_origin) * plens_world;
+    ray_dir = normalize(ray_dir * plens_world);
+
+    vec3 point[5];
+    vec3 outward[5];
+    for (int i = 0; i < 3; ++i)
+        point[i] = vec3(npay[pay_off + 4 + 2*i], 0.0, npay[pay_off + 5 + 2*i]);
+    for (int i = 0; i < 3; ++i) {
+        vec3 edge = point[(i + 1) % 3] - point[i];
+        outward[i] = normalize(vec3(-edge.z, 0.0, edge.x));
+    }
+    point[3] = point[0];
+    outward[3] = vec3(0.0, -1.0, 0.0);
+    point[4] = point[0] + vec3(0.0, npay[pay_off + 3], 0.0);
+    outward[4] = vec3(0.0, 1.0, 0.0);
+
+    int entry = -1;
+    float cos_i = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        float incidence = -dot(ray_dir, outward[i]);
+        if (incidence > cos_i && abs(dot(ray_pos - point[i], outward[i])) < 2e-5) {
+            entry = i;
+            cos_i = incidence;
+        }
+    }
+    if (entry < 0) {
+        absorb_with_optical_event(hb, BDPT_OPT_ABSORPTION, 0u, ray_pos, ray_dir,
+                                  1.0, n_glass, 0.0, 0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    float eta = 1.0 / n_glass;
+    float cos_t = sqrt(1.0 - eta*eta * max(0.0, 1.0 - cos_i*cos_i));
+    vec3 inside = normalize(eta * ray_dir + (eta*cos_i - cos_t) * outward[entry]);
+    float Rf = fresnel_R(cos_i, cos_t, 1.0, n_glass);
+    emit_bdpt_optical(hb, BDPT_OPT_REFRACTION, uint(entry), 0u,
+                      ray_pos, outward[entry], ray_dir, inside,
+                      cos_i, cos_t, 1.0, n_glass, Rf, 1.0 - Rf, 1.0 - Rf,
+                      0.0, 0.0, 0.0, 0.0, 0.0, eta*eta * cos_t / cos_i);
+
+    int leave = -1;
+    float distance_in = 1e30;
+    for (int i = 0; i < 5; ++i) {
+        float denominator = dot(inside, outward[i]);
+        if (denominator <= 1e-12) continue;
+        float candidate = dot(point[i] - ray_pos, outward[i]) / denominator;
+        if (candidate > 1e-7 && candidate < distance_in) {
+            leave = i;
+            distance_in = candidate;
+        }
+    }
+    vec3 exit_pos = ray_pos + distance_in * inside;
+    bool on_glass = leave >= 0;
+    for (int i = 0; on_glass && i < 5; ++i)
+        on_glass = dot(exit_pos - point[i], outward[i]) <= 2e-5;
+    if (!on_glass) {
+        absorb_with_optical_event(hb, BDPT_OPT_ABSORPTION, uint(entry), ray_pos, inside,
+                                  n_glass, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    float opl = n_glass * distance_in;
+    cos_i = dot(inside, outward[leave]);
+    float sin2_t = n_glass*n_glass * max(0.0, 1.0 - cos_i*cos_i);
+    if (sin2_t > 1.0) {
+        absorb_with_optical_event(hb, BDPT_OPT_TIR, uint(leave), exit_pos, inside,
+                                  n_glass, 1.0, opl, distance_in, 0.0, 0.0, 0.0);
+        return;
+    }
+    cos_t = sqrt(1.0 - sin2_t);
+    vec3 exit_dir = normalize(n_glass * inside + (cos_t - n_glass*cos_i) * outward[leave]);
+    Rf = fresnel_R(cos_i, cos_t, n_glass, 1.0);
+    emit_bdpt_optical(hb, BDPT_OPT_REFRACTION, uint(leave), 0u,
+                      exit_pos, -outward[leave], inside, exit_dir,
+                      cos_i, cos_t, n_glass, 1.0, Rf, 1.0 - Rf, 1.0 - Rf,
+                      opl, distance_in, 0.0, 0.0, 0.0, n_glass*n_glass * cos_t / cos_i);
+    leave_exact_optic(hb, exit_pos, exit_dir, opl);
 }
 
 /* ── Main ───────────────────────────────────────────────────────────────── */
@@ -688,11 +805,12 @@ void main() {
         return;
     }
 
-    /* ── PARAMETRIC_LENS: exact algebraic conic teleport ─────────────────── */
-    if (kind == PARAM_PARAMETRIC_LENS) {
+    /* ── PARAMETRIC_LENS / PARAMETRIC_PRISM: exact teleport ─────────────────── */
+    if (kind == PARAM_PARAMETRIC_LENS || kind == PARAM_PARAMETRIC_PRISM) {
         int pay_off = floatBitsToInt(group_payload[pb]);
         if (pay_off >= 0) {
-            parametric_lens_teleport(hb, pay_off);
+            if (kind == PARAM_PARAMETRIC_PRISM) parametric_prism_teleport(hb, pay_off);
+            else parametric_lens_teleport(hb, pay_off);
         }
         {
             uint cflag_pl = floatBitsToUint(hit_f(hb, 16));

@@ -7,7 +7,8 @@ broadband lamp's lanes add to its colour.
 
 A leaky integrator remembers about `history` bursts, each a small trace with its own seed: every burst relaxes
 the picture toward its own estimate, so the expected brightness holds while the noise moves and the diagram stays
-alive. The arithmetic is SymPy laws (beam_diagram_equations) compiled by Turing into native batch kernels; the
+alive. The fade is one number for the whole picture, so the state is a store times a gain: a burst steps the gain
+and touches only the pixels and lanes its segments reach. The arithmetic is SymPy laws (beam_diagram_equations) compiled by Turing into native batch kernels; the
 deposit into pixels is AbstractTensor's summing scatter. The integrator never traces; whoever owns the tick
 hands it a burst from studio_beam_preview_worker.BeamBursts.
 """
@@ -48,9 +49,11 @@ def beam_diagram_equations():
     track_point: the k-th of n samples along a segment from (ax, az) to (bx, bz) in pixels, at the middle of its
         share, and the share's length ds.
     deposit: one sample's contribution to its pixel, per band: the band's power over its root's emitted power
-        times the length the sample stands for, so a full-strength ray adds its length in pixels.
+        times the length the sample stands for, so a full-strength ray adds its length in pixels; times `share`,
+        what the leak makes of one unit deposited now.
     leak: the leaky integrator dI/dt = (E - I)/tau, stepped exactly over one burst dt: E is the burst's deposit
-        over its roots (each full-strength ray 1/N), tau the history in bursts.
+        over its roots (each full-strength ray 1/N), tau the history in bursts. With I = gain * store the step
+        I_next = I keep + E (1 - keep) is gain_next = gain keep and store_next = store + deposit * share.
     """
     import sympy as sp
 
@@ -59,11 +62,12 @@ def beam_diagram_equations():
     track = (sp.Eq(sp.Symbol("u"), ax + (bx - ax) * t, evaluate=False),
              sp.Eq(sp.Symbol("v"), az + (bz - az) * t, evaluate=False),
              sp.Eq(sp.Symbol("ds"), sp.sqrt((bx - ax) ** 2 + (bz - az) ** 2) / n, evaluate=False))
-    power, beta, ds = sp.symbols("power beta ds", real=True)
-    deposit = (sp.Eq(sp.Symbol("weight"), power / beta * ds, evaluate=False),)
-    level, burst, roots, dt, tau = sp.symbols("level burst roots dt tau", real=True)
+    power, beta, ds, share = sp.symbols("power beta ds share", real=True)
+    deposit = (sp.Eq(sp.Symbol("weight"), power / beta * ds * share, evaluate=False),)
+    gain, roots, dt, tau = sp.symbols("gain roots dt tau", real=True)
     keep = sp.exp(-dt / tau)
-    leak = (sp.Eq(sp.Symbol("level_next"), level * keep + burst / roots * (1 - keep), evaluate=False),)
+    leak = (sp.Eq(sp.Symbol("gain_next"), gain * keep, evaluate=False),
+            sp.Eq(sp.Symbol("share"), (1 - keep) / (roots * gain * keep), evaluate=False))
     return {"track_point": track, "deposit": deposit, "leak": leak}
 
 
@@ -110,20 +114,18 @@ SAMPLES_PER_PIXEL = 2
 LAW_BATCH = 65536
 
 
-def burst_deposit(plane, start_m, end_m, band_power, root_power):
-    """(height * width * lanes,) deposit of one burst's segments, in band space: the track_point and deposit
-    laws on every sample, scattered into its pixel's lanes by AbstractTensor's summing scatter."""
-    from src.common.tensors.abstraction import AbstractTensor
-    from src.common.tensors.abstraction_methods.indexing import scatter
-    from src.common.tensors.numpy_backend import NumPyTensorOperations
-
+def burst_deposit(plane, start_m, end_m, band_power, root_power, share):
+    """(index, weight) of one burst's segments in the (height, width, lanes) store: the track_point and deposit laws
+    on every sample of every lane its segment carries. `share` is the leak's, for the burst."""
     W, H = plane.width, plane.height
     start, end = np.asarray(start_m, np.float64).reshape(-1, 3), np.asarray(end_m, np.float64).reshape(-1, 3)
     power = np.asarray(band_power, np.float64).reshape(len(start), -1)
-    lanes = power.shape[1]
+    beta = np.asarray(root_power, np.float64).reshape(-1)
     sx, sz = W / (plane.x_m[1] - plane.x_m[0]), H / (plane.z_m[1] - plane.z_m[0])
-    ax, az = (start[:, 0] - plane.x_m[0]) * sx, (start[:, 2] - plane.z_m[0]) * sz
-    bx, bz = (end[:, 0] - plane.x_m[0]) * sx, (end[:, 2] - plane.z_m[0]) * sz
+    # one row per segment and lane that carries power: a root is one lane, so a segment is rarely more
+    segment, lane = np.nonzero(power)
+    ax, az = (start[segment, 0] - plane.x_m[0]) * sx, (start[segment, 2] - plane.z_m[0]) * sz
+    bx, bz = (end[segment, 0] - plane.x_m[0]) * sx, (end[segment, 2] - plane.z_m[0]) * sz
     n = np.maximum(1, np.ceil(np.hypot(bx - ax, bz - az) * SAMPLES_PER_PIXEL)).astype(np.int64)
     owner = np.repeat(np.arange(len(n)), n)
     k = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
@@ -131,15 +133,13 @@ def burst_deposit(plane, start_m, end_m, band_power, root_power):
                      k=k.astype(np.float64), n=n[owner].astype(np.float64))
     u, v = track["u"], track["v"]
     inside = (u >= 0) & (u < W) & (v >= 0) & (v < H)
-    owner, ds = owner[inside], track["ds"][inside]
+    owner = owner[inside]
+    if not len(owner):
+        return np.zeros(0, np.int64), np.zeros(0)
+    weight = _chunked("deposit", LAW_BATCH, power=power[segment, lane][owner], beta=beta[segment][owner],
+                      ds=track["ds"][inside], share=np.full(len(owner), share))["weight"]
     pixel = np.floor(v[inside]).astype(np.int64) * W + np.floor(u[inside]).astype(np.int64)
-    beta = np.asarray(root_power, np.float64).reshape(-1)
-    weight = _chunked("deposit", LAW_BATCH, power=power[owner].reshape(-1),
-                      beta=np.repeat(beta[owner], lanes), ds=np.repeat(ds, lanes))["weight"]
-    index = (pixel[:, None] * lanes + np.arange(lanes)[None, :]).reshape(-1)
-    T = lambda value: AbstractTensor.get_tensor(value, cls=NumPyTensorOperations)
-    total = scatter(T(np.zeros(H * W * lanes)), T(index), T(weight), 0, reduce="sum")
-    return np.asarray(total.data, np.float64)
+    return pixel * power.shape[1] + lane[owner], weight
 
 
 @dataclass
@@ -147,7 +147,8 @@ class BeamIntegrator:
     """The overhead diagram's state: a leaky integrator over bursts, held in band space (height, width, lanes).
 
     Each burst steps the leak law once: the level relaxes toward the burst's deposit over its roots with a
-    history of `history` bursts. Colour is applied after, per band (`image`)."""
+    history of `history` bursts. The level is `gain` times `store`; every `history` bursts the gain is folded into
+    the store, so neither leaves float64's range. Colour is applied after, per band (`image`)."""
     plane: OverheadPlane
     lanes_um: tuple
     history: float
@@ -156,8 +157,13 @@ class BeamIntegrator:
         if not self.history >= 1:
             raise ValueError("A beam integrator remembers at least one burst")
         self._colours = lane_colours(self.lanes_um)
-        self.level = np.zeros(self.plane.height * self.plane.width * len(self.lanes_um))
+        self.store = np.zeros(self.plane.height * self.plane.width * len(self.lanes_um))
+        self.gain = 1.
         self.bursts = 0
+
+    @property
+    def level(self):
+        return self.store * self.gain
 
     def add(self, start_m, end_m, band_power, root_power, roots):
         """One burst: its segments, each segment's root's emitted power (the native root's beta), its roots."""
@@ -165,16 +171,25 @@ class BeamIntegrator:
             raise ValueError("A burst has at least one root")
         if not (np.asarray(root_power) > 0).all():
             raise ValueError("Every segment's root carries emitted power")
-        deposit = (burst_deposit(self.plane, start_m, end_m, band_power, root_power) if len(start_m)
-                   else np.zeros_like(self.level))
-        size = len(self.level)
-        self.level = _chunked("leak", LAW_BATCH, level=self.level, burst=deposit, roots=np.full(size, float(roots)),
-                              dt=np.ones(size), tau=np.full(size, float(self.history)))["level_next"]
+        from src.common.tensors.abstraction import AbstractTensor
+        from src.common.tensors.abstraction_methods.indexing import scatter
+        from src.common.tensors.numpy_backend import NumPyTensorOperations
+
+        if self.bursts and self.bursts % int(np.ceil(self.history)) == 0:
+            self.store, self.gain = self.level, 1.
+        step = LAWS("leak", 1, gain=np.array([self.gain]), roots=np.array([float(roots)]), dt=np.ones(1),
+                    tau=np.array([float(self.history)]))
+        self.gain = float(np.asarray(step["gain_next"]).reshape(-1)[0])
+        if len(start_m):
+            index, weight = burst_deposit(self.plane, start_m, end_m, band_power, root_power,
+                                          float(np.asarray(step["share"]).reshape(-1)[0]))
+            T = lambda value: AbstractTensor.get_tensor(value, cls=NumPyTensorOperations)
+            self.store = np.asarray(scatter(T(self.store), T(index), T(weight), 0, reduce="sum").data)
         self.bursts += 1
 
     def image(self):
         """(height, width, 3) linear sRGB: each band's level in its lane colour. Early on, the leak has not yet
         filled; the level is divided by its filled share 1 - exp(-bursts / history)."""
         filled = 1. - np.exp(-self.bursts / self.history)
-        bands = self.level.reshape(self.plane.height, self.plane.width, -1) / filled
-        return bands @ self._colours
+        bands = self.store.reshape(self.plane.height, self.plane.width, -1)
+        return bands @ (self._colours * (self.gain / filled))

@@ -75,6 +75,26 @@ def test_a_film_brought_up_to_date_is_the_film_of_all_the_rays(tmp_path, view):
         np.testing.assert_allclose(film[key], whole[key], rtol=1e-4, atol=1e-6 * whole[key].max())
 
 
+def test_a_view_given_another_camera_is_drawn_again(tmp_path):
+    bake = _bake(tmp_path)
+    bake.develop("top")
+    bake.add_view("top", OverheadPlane((0., 1.), (0., 1.), 60))
+    assert (tmp_path / "views/top/film.npz").exists()
+    bake.add_view("top", OverheadPlane((0., 1.), (0., 1.), 30))
+    assert not (tmp_path / "views/top/film.npz").exists()
+
+
+def test_from_straight_above_the_highest_surface_is_seen_the_right_way_round():
+    plane = OverheadPlane((0., 2.), (0., 1.), 40)
+    low = np.array([[0., .1, 0], [2, .1, 0], [0, .1, 1]]), np.array([[2., .1, 0], [2, .1, 1], [0, .1, 1]])
+    high = np.array([[1.5, .4, 0], [2, .6, 0], [2, .6, .5]])        # over the picture's top right corner, sloping
+    seen = lb._raster(plane, np.array([*low, high]))
+    assert (seen["triangle"][-1] < 2).all() and seen["triangle"][0, -1] == 2 and seen["triangle"][0, 0] == 0
+    # height is .4 at x = 1.5 and rises .4 a metre
+    assert -seen["depth_m"][0, -1] == pytest.approx(.4 + .4 * (1.975 - 1.5))
+    assert (seen["normal"][..., 1] > 0).all()
+
+
 def test_a_source_can_be_switched_off_after_the_trace(tmp_path):
     from camera_designer import light_bake_picture as pic
     bake = _bake(tmp_path)

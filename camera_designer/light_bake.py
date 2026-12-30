@@ -159,9 +159,13 @@ class LightBake:
 
     # ---- resume -----------------------------------------------------------------------------------------------
 
-    def trace(self, *, seconds, ray_budget=4096, first_seed=None, chunk_bursts=100, gpu=True, report=None):
-        """Trace for about `seconds` and add the rays. Workers sharing a bake give each its own `first_seed`, far
-        enough apart that no two bursts share a seed."""
+    def trace(self, *, seconds=None, rays=None, ray_budget=4096, first_seed=None, chunk_bursts=100, gpu=True,
+              report=None):
+        """Trace for about `seconds`, or until `rays` more are in (to the burst), and add them. Workers sharing a
+        bake give each its own `first_seed`, far enough apart that no two bursts share a seed. `report(traced, seed)`
+        is called as each chunk is saved; what it raises stops the trace with the saved chunks kept."""
+        if (seconds is None) == (rays is None):
+            raise ValueError("trace takes seconds or rays")
         from camera_designer.studio_beam_preview_worker import BeamBursts
         self.verify()
         if self.meta["schema"] != SCHEMA:
@@ -169,11 +173,12 @@ class LightBake:
         seed = self.next_seed() if first_seed is None else int(first_seed)
         thin = self.meta["contract"]["thinning"]
         bursts = BeamBursts(self.folder / "job/subject.npz", self.folder / "job/config.json", gpu=gpu)
-        traced, stop = 0, time.monotonic() + seconds
+        traced, stop = 0, None if seconds is None else time.monotonic() + seconds
+        more = lambda roots: traced + roots < rays if stop is None else time.monotonic() < stop    # noqa: E731
         try:
-            while time.monotonic() < stop:
+            while more(0):
                 kept, roots, count, self._unlinked = [], 0, 0, 0
-                while count < chunk_bursts and time.monotonic() < stop:
+                while count < chunk_bursts and more(roots):
                     batches = []
                     roots += bursts.burst(seed + count, ray_budget, batches.append)
                     if batches:
@@ -278,10 +283,15 @@ class LightBake:
     # ---- views ------------------------------------------------------------------------------------------------
 
     def add_view(self, name, camera):
-        """An OverheadPlane or a PerspectiveView the bake can be drawn from."""
+        """An OverheadPlane or a PerspectiveView the bake can be drawn from. A name given another camera loses the
+        film and surfaces drawn with the last one."""
         from dataclasses import asdict
         kind = type(camera).__name__
-        _camera({"kind": kind, **asdict(camera)})
+        camera = _camera({"kind": kind, **asdict(camera)})
+        folder = self.folder / f"views/{name}"
+        if (folder / "view.json").exists() and self.view(name) != camera:
+            for drawn in ("film.npz", "surfaces.npz"):
+                (folder / drawn).unlink(missing_ok=True)
         _write_json(self.folder / f"views/{name}/view.json", {"kind": kind, **asdict(camera)})
 
     def view(self, name):
@@ -411,6 +421,32 @@ def _draw_part(folder, name, chunks):
     return LightBake(folder).draw(name, chunks=chunks)
 
 
+def _raster_overhead(plane, triangles_m):
+    W, H = plane.width, plane.height
+    (x0, x1), (z0, z1) = plane.x_m, plane.z_m
+    depth, index = np.full((H, W), np.inf), np.full((H, W), -1, np.int64)
+    corner = np.asarray(triangles_m, np.float64)
+    U, V = (corner[..., 0] - x0) / (x1 - x0) * W, (corner[..., 2] - z0) / (z1 - z0) * H
+    for i, (u, v, y) in enumerate(zip(U, V, corner[..., 1])):
+        left, right = max(int(np.floor(u.min())), 0), min(int(np.ceil(u.max())) + 1, W)
+        top, bottom = max(int(np.floor(v.min())), 0), min(int(np.ceil(v.max())) + 1, H)
+        area = (u[1] - u[0]) * (v[2] - v[0]) - (u[2] - u[0]) * (v[1] - v[0])
+        if right <= left or bottom <= top or abs(area) < 1e-12:
+            continue
+        X, Y = np.meshgrid(np.arange(left, right) + .5, np.arange(top, bottom) + .5)
+        s = ((X - u[0]) * (v[2] - v[0]) - (u[2] - u[0]) * (Y - v[0])) / area
+        t = ((u[1] - u[0]) * (Y - v[0]) - (X - u[0]) * (v[1] - v[0])) / area
+        below = -((1 - s - t) * y[0] + s * y[1] + t * y[2])
+        box = np.s_[top:bottom, left:right]
+        nearer = (s >= 0) & (t >= 0) & (s + t <= 1) & (below < depth[box])
+        depth[box][nearer], index[box][nearer] = below[nearer], i
+    normal = np.cross(corner[:, 1] - corner[:, 0], corner[:, 2] - corner[:, 0])
+    normal /= np.maximum(np.linalg.norm(normal, axis=1), 1e-30)[:, None]
+    normal = np.where(normal[:, 1:2] < 0, -normal, normal)
+    return {"depth_m": depth.astype(np.float32), "triangle": index,
+            "normal": np.where(index[..., None] >= 0, normal[index], 0.).astype(np.float32)}
+
+
 def _landing(camera, depth_m, facing, from_m, points_m, power):
     """(pixel, weight, row) of light landing on surfaces the view sees: power over the picture area it lands in.
     A landing counts when the surface drawn at its pixel is the one it struck, to the depth one pixel spans there,
@@ -434,7 +470,10 @@ def _landing(camera, depth_m, facing, from_m, points_m, power):
 
 
 def _raster(camera, triangles_m):
-    """The nearest triangle per pixel of a perspective view: its depth along the view, normal and index."""
+    """The nearest triangle per pixel of a view: its depth along the view, normal and index. An overhead plane looks
+    straight down, and its depth is the height below y = 0."""
+    if isinstance(camera, _camera_kinds()["OverheadPlane"]):
+        return _raster_overhead(camera, triangles_m)
     space = camera.camera_space(triangles_m.reshape(-1, 3)).reshape(-1, 3, 3)
     normal = np.cross(triangles_m[:, 1] - triangles_m[:, 0], triangles_m[:, 2] - triangles_m[:, 0])
     normal /= np.maximum(np.linalg.norm(normal, axis=1), 1e-30)[:, None]

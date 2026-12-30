@@ -48,6 +48,17 @@ def test_the_kernel_is_the_field_of_a_point_exactly():
     assert screen_exposure(record, at + record.center_m)[0, 0] == pytest.approx((abs(field) ** 2).sum(), rel=1e-6)
 
 
+def test_the_marched_wave_is_the_same_light_the_screen_integral_gives():
+    from camera_designer.wave_figure import SEEN, march
+    record, reach = _slits(-1.), .02
+    beam = march(record, 0, reach, 5)
+    x = (np.arange(SEEN) - SEEN // 2 + .5 * (1 - record.field.shape[-1] % 2)) * record.pitch_m
+    seen = np.arange(SEEN // 2 - 200, SEEN // 2 + 200, 20)
+    points = record.center_m + reach * record.axis + x[seen, None] * record.side
+    light = screen_exposure(record, points)[0]
+    np.testing.assert_allclose(np.abs(beam[-1][seen]) ** 2, light, atol=.02 * light.max())
+
+
 def test_a_record_comes_back_from_disk(tmp_path):
     record = _slits(1j)
     record.save(tmp_path / "fields/slits.npz")

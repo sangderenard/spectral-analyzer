@@ -1,4 +1,4 @@
-"""Develop a light bake's perspective film into a picture.
+"""Develop a light bake's film into a picture.
 
 The traced light is two layers: haze glowing along the beams, and light landed on surfaces times their albedo. A
 faint room fill, a grazing sheen, the glass's outlines and a small bloom are added so the bench can be read; they are
@@ -106,6 +106,35 @@ def picture(bake, view, film, gains, *, fill=.1, surface=.03, smooth_px=2., bloo
     return np.clip(_shoulder(light + room) + bloom * halo, 0., 1.)
 
 
+def overhead_picture(bake, view, film, gains, *, bloom=.06, parts=0.):
+    """(height, width, 3) linear sRGB of an overhead film: the beams alone, or over the bench's parts drawn from
+    straight above at `parts` times their usual faint brightness."""
+    from scipy.ndimage import gaussian_filter
+
+    plane = bake.view(view)
+    beams = _shoulder(sum((image * gains.get(source, 0.) for source, image in bake.light(film).items()),
+                          np.zeros((plane.height, plane.width, 3))))
+    halo = np.stack([gaussian_filter(beams[..., band], plane.width / 256.) for band in range(3)], -1)
+    beams = np.clip(beams + bloom * halo, 0., 1.)
+    if not parts:
+        return beams
+    seen = bake.surfaces(view)
+    there, height = np.isfinite(seen["depth_m"]), -seen["depth_m"]
+    table, top = np.median(height[there]), height[there].max()
+    lifted = np.clip((np.where(there, height, table) - table) / max(top - table, 1e-9), 0., 1.)
+    edge = np.zeros(there.shape)
+    for axis in (0, 1):
+        # a step of 6 mm between neighbouring pixels is drawn as a full edge
+        step = np.clip(np.abs(np.diff(np.where(there, height, table), axis=axis)) / .006, 0., 1.)
+        part = [slice(None)] * 2
+        part[axis] = slice(1, None)
+        edge[tuple(part)] = np.maximum(edge[tuple(part)], step)
+    lit = np.clip(seen["normal"] @ KEY_LIGHT, 0., 1.)
+    bench = ((.006 + .022 * lit * (.5 + lifted))[..., None] * np.array([.75, .85, 1.])
+             + (.035 * edge)[..., None] * np.array([.7, .85, 1.])) * there[..., None]
+    return 1. - (1. - beams) * (1. - np.clip(parts * bench, 0., 1.))
+
+
 def save_picture(bake, view, name, *, brightness, workers=1, **look):
     """Develop `view`, expose it and write pictures/<name>.png with its exposures in pictures/<name>.json."""
     from PIL import Image
@@ -114,7 +143,9 @@ def save_picture(bake, view, name, *, brightness, workers=1, **look):
     gains = exposures(bake, film, brightness)
     folder = bake.folder / "pictures"
     folder.mkdir(exist_ok=True)
-    image = picture(bake, view, film, gains, **look)
+    from camera_designer.beam_diagram import OverheadPlane
+    draw = overhead_picture if isinstance(bake.view(view), OverheadPlane) else picture
+    image = draw(bake, view, film, gains, **look)
     Image.fromarray((srgb(image) * 255 + .5).astype(np.uint8)).save(folder / f"{name}.png")
     (folder / f"{name}.json").write_text(json.dumps(
         {"view": view, "rays": int(film["roots"]), "gains": gains, "look": look}, indent=1), encoding="utf-8")

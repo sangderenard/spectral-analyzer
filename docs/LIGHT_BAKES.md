@@ -27,10 +27,12 @@ again (keep the `view.json` files, which hold the cameras).
 | To | Do |
 |---|---|
 | start | `LightBake.create(folder, arrays, config, document=...)` |
-| trace, or resume later | `LightBake(folder).trace(seconds=...)`; parallel workers each pass their own `first_seed` |
+| trace, or resume later | `LightBake(folder).trace(seconds=...)` or `trace(rays=...)`; parallel workers each pass their own `first_seed` |
 | merge two bakes of one job | copy the `rays/` chunks together; their seed ranges must not overlap |
 | draw | `add_view(name, camera)`, then `develop(name, workers=...)`, which adds only chunks not drawn yet |
-| make a picture | `light_bake_picture.save_picture(bake, view, name, brightness={source: 1.6, ...})`; 0 turns a source off |
+| make a picture | `light_bake_picture.save_picture(bake, view, name, brightness={source: 1.6, ...})`; 0 turns a source off. An overhead view takes `parts=1.` to show the bench under the beams |
+| draw the wave itself | `wave_figure.wave_figure(bake)`: phase and strength behind each T4 window, and its screen |
+| order any of these over REST | engine_toy's `dark_photo_server.py`: named angles, bake settings, an order queue and one worker |
 | change colours yourself | `light(film)` gives each source's picture; weigh and add them |
 | export | `light_bake_export.export(bake)` |
 | keep the waves | `save_wave_fields()`, then `wave_film.screen_exposure(record, points)` and `wave_film.respond(exposure, wavelengths, film)` |

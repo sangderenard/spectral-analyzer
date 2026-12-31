@@ -22,6 +22,12 @@ def tile_plan(config):
     sample_target = config.get("samples_per_output_pixel")
     if "samples_per_output_pixel" in config and (type(sample_target) is not int or not 1 <= sample_target <= 65536):
         raise ValueError("samples_per_output_pixel must be an integer from 1 to 65536")
+    targets = config.get("tile_sample_targets")
+    offset = config.get("tile_sample_pass_offset", 0)
+    if type(offset) is not int or not 0 <= offset <= 30000:
+        raise ValueError("invalid tile sample pass offset")
+    if (targets is not None or offset) and "tiled" not in config:
+        raise ValueError("tile sample controls require a tiled sensor")
     custom = "width" in camera or "height" in camera
     if (config.get("camera_estimator") == "native-t5" and sample_target is None
             and "tiled" not in config and not custom and oversampling == 1):
@@ -39,8 +45,8 @@ def tile_plan(config):
     if not isinstance(value, dict) or set(value) != {"tile_size"}:
         raise ValueError("tiled must contain only tile_size")
     size = value["tile_size"]
-    if type(size) is not int or not 128 <= size <= 4096:
-        raise ValueError("tiled.tile_size must be an integer from 128 to 4096")
+    if type(size) is not int or not 64 <= size <= 4096:
+        raise ValueError("tiled.tile_size must be an integer from 64 to 4096")
     width, height = camera.get("width", resolution), camera.get("height", resolution)
     if any(type(edge) is not int or not 128 <= edge <= 32768 for edge in (width, height)):
         raise ValueError("tiled image dimensions must be integers from 128 to 32768")
@@ -54,11 +60,21 @@ def tile_plan(config):
     count = math.ceil(width / size) * math.ceil(height / size)
     if count > 4096:
         raise ValueError("tiled photo exceeds 4096 tiles; increase tile_size")
+    if targets is not None:
+        if (sample_target is not None or oversampling != 1 or not isinstance(targets, list)
+                or len(targets) != count or any(type(n) is not int or not 1 <= n <= 30000 for n in targets)):
+            raise ValueError("tile_sample_targets needs one positive complete-pass target per tile")
+    if targets is not None or offset:
+        maximum = max(targets) if targets is not None else math.ceil((sample_target or 65536) / oversampling**2)
+        if offset + maximum > 32760:
+            raise ValueError("tile sensor pass namespace exhausted")
     return {"version": 1, "width": width, "height": height,
             "output_width": output_width, "output_height": output_height, "oversampling": oversampling, "tile_size": size,
             "total_tiles": count, "completed_tiles": 0, "active_tile": None,
-            "exposure_seconds_per_tile": None if sample_target is not None else float(config.get("exposure_seconds", 30)),
-            "requested_exposure_seconds": None if sample_target is not None else count * float(config.get("exposure_seconds", 30)),
+            **({"tile_sample_targets": targets} if targets is not None else {}),
+            **({"sample_pass_offset": offset} if offset else {}),
+            "exposure_seconds_per_tile": None if sample_target is not None or targets is not None else float(config.get("exposure_seconds", 30)),
+            "requested_exposure_seconds": None if sample_target is not None or targets is not None else count * float(config.get("exposure_seconds", 30)),
             # The 2048/2x/60s render completed 4..33 passes per tile. Equal
             # wall time therefore created unequal noise, although its means
             # and global tone map were correct. An explicit output-pixel work
@@ -83,6 +99,52 @@ def tile_windows(plan):
         for x in range(0, plan["width"], size):
             yield {"x": x, "y": y, "width": min(size, plan["width"] - x),
                    "height": min(size, plan["height"] - y)}
+
+
+def tile_sample_target(plan, index):
+    targets = plan.get("tile_sample_targets")
+    return targets[index] if targets is not None else plan.get("target_samples_per_pixel")
+
+
+def allocate_tile_samples(plan, pilot_a, pilot_b, priority, uniform_passes, minimum_passes):
+    """Freeze a complete-pass allocation from two independent linear pilots.
+
+    Equal-area windows make camera samples and photon sweeps comparable to a
+    uniform run. The pilot remains outside the production estimate.
+    """
+    import numpy as np
+
+    windows = tuple(tile_windows(plan))
+    shape = (plan['height'], plan['width'])
+    a, b, priority = (np.asarray(value, dtype=np.float64) for value in (pilot_a, pilot_b, priority))
+    if (any((window['width'], window['height']) != (plan['tile_size'], plan['tile_size']) for window in windows)
+            or any(value.shape != (*shape, 3) for value in (a, b)) or priority.shape != shape
+            or any(not np.isfinite(value).all() for value in (a, b, priority)) or np.any(priority < 0)
+            or type(uniform_passes) is not int or type(minimum_passes) is not int
+            or not 1 <= minimum_passes <= uniform_passes <= 30000):
+        raise ValueError('Adaptive allocation needs equal tiles, finite pilots, and a positive pass floor')
+    variance = np.square(a - b).mean(axis=-1) * 0.25
+    scores = []
+    for window in windows:
+        x, y, size = window['x'], window['y'], plan['tile_size']
+        tile = np.s_[y:y + size, x:x + size]
+        values = variance[tile]
+        # Keep a single noisy pilot outlier from owning the next exposure.
+        # This clip is only in the allocation score. Every ray retains its energy.
+        cap = np.quantile(values, .985)
+        scores.append(float(np.sqrt(np.mean(np.minimum(values, cap) * priority[tile]))))
+    weights = np.asarray(scores)
+    if not weights.any():
+        return [uniform_passes] * len(windows), scores
+    extra = (uniform_passes - minimum_passes) * len(windows)
+    shares = extra * weights / weights.sum()
+    whole = np.floor(shares).astype(int)
+    rest = extra - int(whole.sum())
+    whole[np.argsort(-(shares - whole), kind='stable')[:rest]] += 1
+    counts = whole + minimum_passes
+    if max(counts) > 30000:
+        raise ValueError('Adaptive allocation exceeds the per-tile pass range')
+    return counts.tolist(), scores
 
 
 def require_tile_disk(output, plan):
@@ -132,7 +194,10 @@ class TileAssembly:
         import numpy as np
         if samples < 1:
             raise ValueError("A tile must finish at least one complete sensor pass")
-        if "target_samples_per_pixel" in self.plan and samples != self.plan["target_samples_per_pixel"]:
+        target = tile_sample_target(self.plan, self.completed)
+        if target is not None and samples != target:
+            if "tile_sample_targets" in self.plan:
+                raise ValueError("Tile does not meet its sample target")
             raise ValueError("Tile does not meet the uniform sample target")
         expected = next(w for i, w in enumerate(tile_windows(self.plan)) if i == self.completed)
         if window != expected:
@@ -200,9 +265,16 @@ class TileAssembly:
         os.replace(png.with_suffix(".tmp"), png)
         hdr = self.output / "exposure-000000.npz"
         response = normalize_film_response() if response is None else normalize_film_response(response)
+        spectral_axis = {"wavelengths_nm": np.asarray([650, 550, 450], np.float32)}
+        packet = (geometry_stats or {}).get("spectral_camera_experiment", {})
+        if "wavelength_range_nm" in packet:
+            spectral_axis = {"transport_wavelength_range_nm": np.asarray(packet["wavelength_range_nm"])}
+            profile.pop("transport_wavelengths_nm", None)
+            profile["id"] = "studio-continuous-packet-film-v1"
+            profile["limits"] = "Continuous samples integrated through three normalized filters. Display uses the Studio three-line film matrix."
         with hdr.with_suffix(".tmp").open("wb") as stream:
             np.savez_compressed(stream, linear_rgb_exposure=final_raw, linear_srgb_exposure=rgb,
-                wavelengths_nm=np.asarray([650,550,450],np.float32),
+                **spectral_axis,
                 film_response_version=np.asarray(response["version"],np.int32),
                 film_centers_nm=np.asarray(response["centers_nm"],np.float64),
                 film_sigmas_oct=np.asarray(response["sigmas_oct"],np.float64),

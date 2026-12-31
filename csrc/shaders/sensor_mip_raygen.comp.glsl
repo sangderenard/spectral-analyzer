@@ -229,7 +229,12 @@ void main() {
     intents[base + 16u] = node.priority;
     intents[base + 17u] = y;
     intents[base + 18u] = z;
-    uint sampled_band = sample_lineage.sample_index % max(1u, n_bands);
+    uint band_count = max(1u, n_bands);
+    // Nodes start at the same local sample index. Rotate the continuous LUT
+    // cycle per node so a short pass still samples the full set across the film.
+    uint lane_offset = continuous_lut_enabled != 0u
+        ? mix_bits(sample_lineage.node_id) % band_count : 0u;
+    uint sampled_band = (sample_lineage.sample_index + lane_offset) % band_count;
     uint spectral_sample_id = (output_index % 255u) + 1u;
     float resolved_frequency_hz, resolved_pdf;
     resolve_spectral_lut(sampled_band,
@@ -245,5 +250,5 @@ void main() {
         intents[base + 22u + band] = 0.0;
         intents[base + 22u + MAX_BANDS + band] = 0.0;
     }
-    intents[base + 22u + sampled_band] = exposure_weight * float(max(1u, n_bands));
+    intents[base + 22u + sampled_band] = exposure_weight * float(band_count);
 }

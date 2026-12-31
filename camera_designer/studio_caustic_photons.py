@@ -212,8 +212,8 @@ def settings(config, *, default_on):
         raise ValueError('caustic radius fraction must be in (0, 0.1]')
     if type(base['visit_limit']) is not int or not 1 <= base['visit_limit'] <= 1 << 20:
         raise ValueError('caustic gather budget (visit_limit) must be 1..1048576 photons')
-    if not 0 < float(base['alpha']) < 1:
-        raise ValueError('caustic alpha must be in (0, 1)')
+    if not 0 < float(base['alpha']) <= 1:
+        raise ValueError('caustic alpha must be in (0, 1] (1 holds the radius fixed)')
     if type(base['capacity']) is not int or not 1 << 12 <= base['capacity'] <= 1 << 23:
         raise ValueError('caustic capacity must be 4096..8388608')
     # 'band-lines': every photon at its band centre (fixed transport as before).

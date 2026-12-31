@@ -906,10 +906,14 @@ def run(payload: Path, config_path: Path, output: Path, *,
         raise ValueError("snapshot interval must be in [0.25, 60] seconds")
     config = json.loads(config_path.read_text(encoding="utf-8"))
     config.pop("_packaged_geometry", None)
-    from camera_designer.marble_tiles import tile_plan, tile_windows, require_tile_disk, TileAssembly
+    from camera_designer.marble_tiles import tile_plan, tile_windows, tile_sample_target, require_tile_disk, TileAssembly
     camera_poses = _camera_pose_sequence(config)
     lane_cameras = _sensor_lane_cameras(config)
     tiles = tile_plan(config)
+    freeze_tile_photons = config.get('tile_frozen_photons', False)
+    if type(freeze_tile_photons) is not bool or (freeze_tile_photons and
+            (tiles is None or config.get('camera_estimator') != 'gpu-caustic' or config.get('caustic_photons') is False)):
+        raise ValueError('tile_frozen_photons requires a GPU caustic still with sensor tiles')
     if tiles:
         output.mkdir(parents=True, exist_ok=True)
         require_tile_disk(output, tiles)
@@ -1155,6 +1159,61 @@ def run(payload: Path, config_path: Path, output: Path, *,
         white_lines = (exposure_white_lines(timed_programs, band_cache=white_band_cache) if timed_frames is not None
                        else scene_white_lines(config.get('fixtures')))
     if surface_transport is not None:geometry_stats['surface_transport']=surface_transport
+    spectral_camera_experiment = config.get("spectral_camera_experiment")
+    direct_lighting_mis = config.get("direct_lighting_mis", False)
+    manifold_nee = config.get("manifold_nee", False)
+    manifold_facet_bounds = None
+    if type(direct_lighting_mis) is not bool:
+        raise ValueError("Studio direct_lighting_mis must be a boolean")
+    if manifold_nee is True:
+        manifold_nee = "parallel-slab"
+    if manifold_nee is not False and manifold_nee not in ("parallel-slab", "faceted-two-interface"):
+        raise ValueError("Studio manifold_nee must select a supported opt-in mode")
+    if direct_lighting_mis or manifold_nee:
+        if (transport != "fixed:3" or camera_estimator != "gpu-caustic"
+                or surface_transport is None or not geometry_stats.get("emissive_sampling")
+                or spectral_camera_experiment is not None or cooperative or lane_cameras is not None
+                or response_requested or receive_light_field):
+            raise ValueError("Studio lighting experiments need the corrected fixed-three camera and native area emitters")
+    if direct_lighting_mis:
+        geometry_stats["direct_lighting_mis"] = "power-heuristic-v1"
+    if manifold_nee:
+        if (config.get("caustic_photons", False) is not False or config.get("region_media") is not None
+                or config.get("live") or dynamic_scene_receiver is not None
+                or placed_lenses or placed_prisms or placed_apertures):
+            raise ValueError("Manifold NEE requires a static scene without a photon gather")
+        if manifold_nee == "parallel-slab":
+            from camera_designer.studio_manifold_nee import validate_parallel_medium
+            validate_parallel_medium(vertices, config.get("boundary_media"))
+            geometry_stats["manifold_nee"] = "parallel-slab-transmission-v1"
+        else:
+            from camera_designer.studio_faceted_manifold import validate_faceted_media
+            validate_faceted_media(vertices, config.get("boundary_media"))
+            tag = (scene[0][:, 3] >= 1.0) & (scene[0][:, 7] >= 1.0)
+            points = scene[3][tag].reshape(-1, 3)
+            if not len(points):
+                raise ValueError("The prepared scene has no faceted manifold boundaries")
+            lower, upper = points.min(axis=0), points.max(axis=0)
+            manifold_facet_bounds = ((lower + upper) * 0.5, (upper - lower) * 0.5)
+            geometry_stats["manifold_nee"] = "faceted-two-interface-v1"
+    if spectral_camera_experiment is not None:
+        from camera_designer.studio_spectral_packet import PACKET, CONTROL, capture_metadata
+        if spectral_camera_experiment not in (PACKET, CONTROL):
+            raise ValueError("Unknown Studio spectral camera experiment")
+        if (transport != "fixed:3" or camera_estimator != "gpu-caustic"
+                or (config.get("camera") or {}).get("optical_mode", "analytical") != "analytical"
+                or surface_transport is None or not geometry_stats.get("emissive_sampling")
+                or tiles is None or tiles["total_tiles"] != 1 or total_frames != 1
+                or cooperative or config.get("live") or dynamic_scene_receiver is not None
+                or lane_cameras is not None or timed_frames is not None or receive_light_field or response_requested
+                or config.get("caustic_photons", False) is not False
+                or placed_lenses or placed_prisms or placed_apertures or sky_environment is not None):
+            raise ValueError("Spectral camera experiment requires a single tiled analytical still with "
+                             "native area emitters, corrected surfaces and no separate light field")
+        geometry_stats["spectral_camera_experiment"] = capture_metadata(spectral_camera_experiment)
+        geometry_stats["emissive_sampling"] = dict(
+            geometry_stats["emissive_sampling"], voxel_field_in_image=False,
+            camera_estimator="area NEE and surface camera paths")
     # Caustic photons replace the frozen forward-voxel read (studio_caustic_photons).
     from camera_designer.studio_caustic_photons import settings as caustic_settings, VERSION as CAUSTIC_VERSION
     native_optics = bool(placed_lenses or placed_prisms or placed_apertures)
@@ -1164,7 +1223,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
         and lane_cameras is None and not receive_light_field and not response_requested)
     # A timed exposure re-bakes the map in every slice from that slice's emitters
     # (_dispatch_timed_sensor_lanes rebake), so its single lane gathers light of its own time.
-    caustic_options=caustic_settings(config,default_on=caustic_eligible)
+    caustic_options=caustic_settings(config,default_on=caustic_eligible and spectral_camera_experiment is None and not manifold_nee)
     if native_optics and (not caustic_eligible or caustic_options is None):
         raise ValueError('placed Studio optics require one fixed:3 caustic photon photograph')
     if native_optics and caustic_options['spectrum'] != 'band-lines':
@@ -1513,7 +1572,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
             photon_map.passes=population_index % config['live']['history_samples']
         rays=int(photon_map.options['rays'] if ray_budget is None else ray_budget)
         rays=max(len(scene[7]),rays-rays%max(1,len(scene[7])))
-        if slice_scene is None:
+        if slice_scene is None and not freeze_tile_photons:
             install_source_population(renderer,state,accumulator,scene,wavelengths,photon_root_settings,index,ray_jobs=rays)
         emitting=scene if slice_scene is None else slice_scene
         # One native root per photon, an independent population per pass
@@ -1837,6 +1896,10 @@ def run(payload: Path, config_path: Path, output: Path, *,
             pixel_interest=(None if pixel_interest_options is None or lane is not None else
                             PixelInterest(*((width, height) if window else (sensor_width, sensor_height)))),
             sky_environment=sky_environment,
+            spectral_camera_experiment=spectral_camera_experiment,
+            direct_lighting_mis=direct_lighting_mis,
+            manifold_nee=manifold_nee,
+            manifold_facet_bounds=manifold_facet_bounds,
             **({"light_field_information":response_owner} if response_owner is not None else {}),
         )
         if response_requested:sensor_state['response_camera_accumulator']=accumulator
@@ -1925,6 +1988,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
             _require_disjoint_lane_roots([lane['scene'] for lane in lane_records])
         assembly = TileAssembly(output, tiles) if tiles else None
         tiled_sensor_sites = 0
+        manifold_counts = {}
         if live:
             from camera_designer.marble_live_worker import run_live_sensor
             accumulator = sensor(0)
@@ -1978,6 +2042,8 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 _atomic_json(output / "status.json", {**preparation_status, "state": "exposing", "tiled": tiles})
             accumulator = sensor(frame_index, window,
                 lane=lane_records[0] if lane_records else None)
+            if tiles:
+                accumulator._tile_sample_pass_offset = tiles.get('sample_pass_offset', 0)
             if timed_frames is not None:
                 from OpenGL.GL import glFinish
                 if not lane_records:
@@ -2288,8 +2354,12 @@ def run(payload: Path, config_path: Path, output: Path, *,
             if photon_map is not None:
                 # Every tile (or frame) restarts the same radius schedule and
                 # root populations, so tiles carry the same bias at seams.
-                photon_map.passes=0
-                if tiles:tiles={**tiles,"forward_field":"caustic photons re-baked every sweep"}
+                if not freeze_tile_photons or work_index == 0:
+                    photon_map.passes=0
+                if tiles:
+                    field = ('one frozen caustic photon population shared by all tiles' if freeze_tile_photons
+                             else 'caustic photons re-baked every sweep')
+                    tiles={**tiles,"forward_field":field}
             elif tiles and work_index == 0:
                 # Surface reception also samples the forward field. Pumping it
                 # between tiles brightens later windows even after SPP division.
@@ -2312,7 +2382,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 dispatch_guard = DispatchGuard(accumulator)
             while True:
                 if photon_map is not None:
-                    if accumulator._row_off == 0:
+                    if accumulator._row_off == 0 and (not freeze_tile_photons or photon_map.passes == 0):
                         photon_pass=rebake_photons(accumulator)
                         field_ray_jobs += photon_pass['rays']
                         if sensor_arrivals is not None:
@@ -2354,15 +2424,30 @@ def run(payload: Path, config_path: Path, output: Path, *,
                     if field_publisher is not None:
                         field_publisher.invalidate()
                 now = time.monotonic()
-                target_samples = tiles.get("target_samples_per_pixel") if tiles else None
+                target_samples = tile_sample_target(tiles, work_index) if tiles else None
                 if target_samples is not None:
                     done = accumulator._pass * accumulator._samples_per_pixel >= target_samples
                     if max_epochs is not None and frame_epochs >= max_epochs and not done:
-                        raise RuntimeError("Epoch limit reached before the uniform tile sample target")
+                        raise RuntimeError("Epoch limit reached before the tile sample target")
                 else:
                     done = (now - frame_start >= seconds or
                             (max_epochs is not None and frame_epochs >= max_epochs))
                 if cooperative_pump is not None or tiles:done=done and accumulator._pass>=1 and accumulator._row_off==0
+                if done and spectral_camera_experiment is not None:
+                    glFinish()
+                    now = time.monotonic()
+                    packet_stats = accumulator.spectral_packet_stats()
+                    if packet_stats is not None:
+                        geometry_stats["spectral_camera_experiment"]["trace_subsample"] = packet_stats
+                if done and manifold_nee:
+                    glFinish()
+                    now = time.monotonic()
+                    counts = accumulator.manifold_connection_stats()
+                    if tiles:
+                        for key, count in counts.items():
+                            manifold_counts[key] = manifold_counts.get(key, 0) + count
+                        counts = dict(manifold_counts)
+                    geometry_stats["manifold_connections"] = counts
                 if tiles and not done and now - last_snapshot >= snapshot_seconds:
                     # The UI receives queue progress, not a costly full-tile
                     # readback/tonemap that it cannot display as the final image.
@@ -2462,6 +2547,9 @@ def run(payload: Path, config_path: Path, output: Path, *,
                       "total_frames": 1, "tiled": tiles,
                       "elapsed_seconds": round(time.monotonic() - job_start, 3),
                       "frames": [{"index": 0, "image": artifacts["image"], "hdr": artifacts["hdr"]}]}
+            if spectral_camera_experiment == "continuous-packet-8":
+                status["transport"] = "continuous-packet:8@400–700nm"
+                status["hdr_channels"] = "three integrated linear film channels and profiled linear sRGB"
             _atomic_json(output / "status.json", status)
             print(json.dumps(status, sort_keys=True), flush=True)
         if total_frames > 1:

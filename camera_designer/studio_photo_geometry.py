@@ -43,10 +43,12 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     wavelengths = transport_wavelengths(transport)
     if wavelengths_override is not None:
         selected = np.asarray(wavelengths_override, np.float64)
-        if (transport != 'fixed:3' or selected.shape != (8,) or
+        from .studio_named_emitters import MAX_TRANSPORT_BANDS
+        if (transport != 'fixed:3' or selected.ndim != 1
+                or not 1 <= len(selected) <= MAX_TRANSPORT_BANDS or
                 not np.isfinite(selected).all() or np.any(selected < .38) or
-                np.any(selected > .75) or len(set(selected.tolist())) != 8):
-            raise ValueError('native scan wavelength override needs eight distinct visible lanes')
+                np.any(selected > .75) or len(set(selected.tolist())) != len(selected)):
+            raise ValueError(f'native wavelength override needs 1..{MAX_TRANSPORT_BANDS} distinct visible lanes')
         wavelengths = selected.tolist()
     policy = config.get("sphere_coverage", "mesh")
     budget = None if config.get("_packaged_geometry") is True else config.get("triangle_budget", 250000)

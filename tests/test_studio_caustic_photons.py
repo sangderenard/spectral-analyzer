@@ -29,7 +29,9 @@ def test_settings_default_and_escape():
     on = cp.settings({}, default_on=True)
     assert on['rays'] == 65536 and on['version'] == 1
     assert cp.settings({'caustic_photons': {'rays': 4096}}, default_on=True)['rays'] == 4096
-    for bad in ({'rays': 10}, {'radius_fraction': 0}, {'alpha': 1}, {'unknown': 1}):
+    fixed = cp.settings({'caustic_photons': {'alpha': 1}}, default_on=True)
+    assert cp.radius_schedule(.01, fixed['alpha'], 4) == [.01] * 4
+    for bad in ({'rays': 10}, {'radius_fraction': 0}, {'alpha': 1.01}, {'unknown': 1}):
         with pytest.raises(ValueError):
             cp.settings({'caustic_photons': bad}, default_on=True)
 

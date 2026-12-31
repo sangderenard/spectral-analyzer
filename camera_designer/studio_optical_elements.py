@@ -7,6 +7,7 @@ here: CompoundLens and the glass catalogue remain the transport truth.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -83,10 +84,17 @@ def placed_plano_convex_lenses(
             continue
         record = group["optic"]
         optic = record["declaration"]
-        if optic.get("form") == "equilateral-prism":
+        form = optic.get("form")
+        if form in SURFACE_OPTIC_FORMS:
             continue
-        if optic.get("form") != "plano-convex":
-            raise ValueError(f"unsupported Studio optic form for {part}: {optic.get('form')}")
+        if form in PENDING_KERNEL_FORMS:
+            raise ValueError(f"{part}: {form} needs its {PENDING_KERNEL_FORMS[form]}, "
+                             "which the native lane does not carry yet")
+        if form == "achromat-doublet":
+            result.append(_placed_achromat(part, body, group, wavelengths))
+            continue
+        if form != "plano-convex":
+            raise ValueError(f"unsupported Studio optic form for {part}: {form}")
         context_record = group.get("context_spheres")
         if context_record is None:
             raise ValueError(f"placed optic {part}/{body} lacks its context sphere")
@@ -152,6 +160,85 @@ def placed_plano_convex_lenses(
             tuple(sphere_center), sphere_radius, payload,
         ))
     return tuple(result)
+
+
+#: Optic forms that are surfaces, not T2 contexts: the prism has its own
+#: lowering, and a flat mirror is its meshed body's T1 conductor surface.
+SURFACE_OPTIC_FORMS = ("equilateral-prism", "flat-mirror")
+#: Forms whose transport kernel is not in the native lane yet; refused by name.
+PENDING_KERNEL_FORMS = {
+    "grating": "T4 grating surface",
+    "beamsplitter-cube": "coating kernel (thin-film or T4 painted)",
+    "dichroic-mirror": "coating kernel (thin-film or T4 painted)",
+}
+
+
+def _placed_frame(record, centre_local, axis_local):
+    """World origin and T2 axes (rows: flow, up, side) of a part-local +/-Z optic."""
+    frame = record["frame"]
+    rotation = np.asarray(frame["rotation"], np.float64)
+    placement = np.asarray(frame["origin_m"], np.float64)
+    centre = np.asarray(centre_local, np.float64)
+    axis = np.asarray(axis_local, np.float64)
+    if rotation.shape != (3, 3) or placement.shape != (3,) or centre.shape != (3,) or axis.shape != (3,):
+        raise ValueError("invalid placed optic frame or centre")
+    if not np.allclose(np.abs(axis), (0., 0., 1.), atol=1e-6):
+        raise ValueError("placed optic axis must be the part optical axis +/-Z")
+    flow = rotation[:, 2]
+    up = rotation[:, 1]
+    axes = np.stack((flow, up, np.cross(flow, up)))
+    return placement + rotation @ centre, axes, float(np.sign(axis[2])), rotation, placement
+
+
+def _placed_achromat(part, body, group, wavelengths):
+    """A cemented crown/flint doublet as one exact three-conic T2 lens."""
+    record = group["optic"]
+    optic = record["declaration"]
+    context_record = group.get("context_spheres")
+    if context_record is None or context_record["frame"] != record["frame"]:
+        raise ValueError(f"placed achromat {part}/{body} lacks its matching context sphere")
+    matching = [x for x in context_record["declaration"]
+                if x.get("kind") == "geometric" and x.get("role") == "achromat"]
+    if len(matching) != 1:
+        raise ValueError("placed achromat needs one geometric achromat context")
+    origin, axes, sign, rotation, placement = _placed_frame(record, optic["center_m"], optic["axis"])
+    r1, r2, r3 = (float(r) for r in optic["radii_m"])
+    t1, t2 = float(optic["crown_thickness_m"]), float(optic["flint_thickness_m"])
+    aperture = .5 * float(optic["diameter_m"])
+    if not (t1 > 0 and t2 > 0 and aperture > 0
+            and abs(t1 + t2 - float(optic["center_thickness_m"])) < 2e-9
+            and min(abs(r1), abs(r2), abs(r3)) > aperture):
+        raise ValueError("placed achromat prescription is inconsistent")
+    crown, flint = glass(str(optic["crown_glass"])), glass(str(optic["flint_glass"]))
+    n1 = np.asarray([crown.n(float(w)) for w in wavelengths])
+    n2 = np.asarray([flint.n(float(w)) for w in wavelengths])
+    d1, d2 = float(crown.n(.5875618)), float(flint.n(.5875618))
+    x0 = -.5 * (t1 + t2)
+    xs = np.asarray((x0, x0 + t1, x0 + t1 + t2)) * sign
+    rs = np.asarray((r1, r2, r3)) * sign
+    if sign > 0:
+        surfaces = (
+            ConicSurface(xs[0], rs[0], 1., d1, aperture, n_after_spectral=n1),
+            ConicSurface(xs[1], rs[1], d1, d2, aperture, n_before_spectral=n1, n_after_spectral=n2),
+            ConicSurface(xs[2], rs[2], d2, 1., aperture, n_before_spectral=n2),
+        )
+    else:
+        surfaces = (
+            ConicSurface(xs[2], rs[2], 1., d2, aperture, n_after_spectral=n2),
+            ConicSurface(xs[1], rs[1], d2, d1, aperture, n_before_spectral=n2, n_after_spectral=n1),
+            ConicSurface(xs[0], rs[0], d1, 1., aperture, n_before_spectral=n1),
+        )
+    lens = CompoundLens()
+    for surface in surfaces:
+        lens.add(surface)
+    sphere = matching[0]
+    sphere_center = placement + rotation @ np.asarray(sphere["center_m"], np.float64)
+    sphere_radius = float(sphere["radius_m"])
+    if not (sphere_radius > 0 and np.isfinite(sphere_radius)):
+        raise ValueError("placed achromat context radius must be positive")
+    payload = lens.build_native_payload(origin_m=origin, axes_world=axes)
+    return PlacedStudioLens(part, body, lens, tuple(origin), tuple(tuple(r) for r in axes),
+                            tuple(sphere_center), sphere_radius, payload)
 
 
 @dataclass(frozen=True)
@@ -305,8 +392,8 @@ def placed_circular_apertures(
             raise ValueError('physical aperture has no canonical material mesh')
         spheres = context['declaration']
         for index, aperture in enumerate(row['declaration']):
-            if aperture.get('pattern') != 'circle':
-                raise ValueError('Studio T4 aperture requires a canonical circular opening')
+            if aperture.get('pattern') not in ('circle', 'iris'):
+                raise ValueError('Studio T4 aperture requires a canonical circle or iris polygon')
             local_center = np.asarray(aperture['center_m'], np.float64)
             local_axis = np.asarray(aperture['axis'], np.float64)
             local_axis = local_axis / np.linalg.norm(local_axis)
@@ -318,13 +405,24 @@ def placed_circular_apertures(
                         and np.allclose(sphere['center_m'], local_center, atol=1e-9)]
             if len(matching) != 1:
                 raise ValueError('placed aperture needs one wave context at its opening')
-            physical = LivePhysicalAperture.circular_hole(
-                f'{part}/{body_id}/{index}',
-                opening_radius_m=float(aperture['radius_m']),
-                assembly_radius_m=assembly_radius,
-                thickness_m=float(aperture['depth_m']),
-                material_name=str(body['material']),
-            )
+            if aperture['pattern'] == 'iris':
+                physical = LivePhysicalAperture.iris(
+                    f'{part}/{body_id}/{index}',
+                    blade_count=int(aperture['blade_count']),
+                    opening_radius_m=float(aperture['radius_m']),
+                    assembly_radius_m=assembly_radius,
+                    thickness_m=float(aperture['depth_m']),
+                    rotation_rad=float(aperture['rotation_rad']),
+                    material_name=str(body['material']),
+                )
+            else:
+                physical = LivePhysicalAperture.circular_hole(
+                    f'{part}/{body_id}/{index}',
+                    opening_radius_m=float(aperture['radius_m']),
+                    assembly_radius_m=assembly_radius,
+                    thickness_m=float(aperture['depth_m']),
+                    material_name=str(body['material']),
+                )
             world_center = placement + rotation @ local_center
             world_axis = rotation @ local_axis
             sphere = matching[0]
@@ -351,11 +449,27 @@ def compile_aperture_rim_graph(
             or not np.isfinite(patch_radius_m) or patch_radius_m <= 0
             or type(longitudinal_steps) is not int or longitudinal_steps < 1):
         raise ValueError('placed T4 rim graph needs apertures, lanes, patch and steps')
+    from camera_software.optical_transport_graph import iris_edge_wave_regions
+    from camera_software.physical_aperture import AperturePattern
     nodes, links, entries, products = [], [], [], []
     for item in apertures:
         center = np.asarray(item.center_m, np.float64)
         ex, ey, axis = LivePhysicalAperture.frame(item.axis_world)
         physical = item.aperture
+        if physical.pattern is AperturePattern.IRIS_POLYGON:
+            # Blade-edge patches, already in the world frame of the placed iris.
+            edge = 2. * physical.opening_x_m * math.sin(math.pi / physical.element_count)
+            for key, parameters in iris_edge_wave_regions(
+                    physical.key, physical, center, axis,
+                    patch_radius_m=min(patch_radius_m, edge * .25),
+                    longitudinal_step_m=physical.thickness_m / longitudinal_steps,
+                    longitudinal_steps=longitudinal_steps, edge_aligned=True):
+                wave_nodes, wave_links = wave_context_nodes(key, lane_count, **parameters)
+                nodes.extend(wave_nodes)
+                links.extend(wave_links)
+                entries.append(wave_nodes[0].key)
+                products.append(wave_nodes[-1].key)
+            continue
         regions = stop_rim_wave_regions(
             physical.key, 0., physical.opening_x_m, physical,
             patch_radius_m=min(patch_radius_m, physical.opening_x_m * .5),

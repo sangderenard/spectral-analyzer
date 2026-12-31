@@ -112,7 +112,7 @@ def optic_bodies(optic):
                 faces += [(a, b + 3, b), (a, a + 3, b + 3)]
             halves.append((name, optic["glass"], np.concatenate([base, base + 2 * up]), np.asarray(faces, np.int64)))
         return halves
-    if form == "phase-slit-slide":
+    if form in ("phase-slit-slide", "ruled-grating"):
         from camera_designer.studio_wave_slides import slide_solids
         # The same closed boxes the tracer's wave marches through.
         return [(name, optic["foil_material"] if kind == "metal" else optic["film_glass"], tri.reshape(-1, 3),

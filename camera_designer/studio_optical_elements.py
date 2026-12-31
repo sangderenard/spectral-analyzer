@@ -173,10 +173,10 @@ def placed_plano_convex_lenses(
 
 #: Optic forms that are surfaces, not T2 contexts: the prism has its own
 #: lowering, and a flat mirror is its meshed body's T1 conductor surface.
-SURFACE_OPTIC_FORMS = ("equilateral-prism", "flat-mirror", "phase-slit-slide")
+SURFACE_OPTIC_FORMS = ("equilateral-prism", "flat-mirror", "phase-slit-slide", "ruled-grating")
 #: Forms whose transport kernel is not in the native lane yet; refused by name.
 PENDING_KERNEL_FORMS = {
-    "grating": "T4 grating surface",
+    "grating": "ruled film declared (diffraction_grating_mount(ruled_m=...))",
     "beamsplitter-cube": "coating kernel (thin-film or T4 painted)",
     "dichroic-mirror": "coating kernel (thin-film or T4 painted)",
 }

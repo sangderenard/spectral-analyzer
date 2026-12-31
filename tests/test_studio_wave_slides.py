@@ -81,3 +81,16 @@ def test_a_window_too_coarse_for_its_ruling_is_refused():
         wave_grid_m(place(wave_window_m=.14e-3))
     with pytest.raises(ValueError, match="do not resolve"):
         wave_grid_m(place(wave_grid_m=2e-6))
+
+
+def test_a_turned_slide_is_drawn_where_it_is_traced():
+    from camera_designer.light_bake_export import optic_bodies
+    turn = np.array([[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]])        # its axis along +x, its slits upright
+    at = np.array([.4, .2, -.1])
+    placed = PlacedWaveSlide("slide", SLIDE, turn, at)
+    composed = {**SLIDE, "axis": turn[:, 2].tolist(), "center_m": placed.world(SLIDE["center_m"]).tolist()}
+    for (name, _, _, traced), (drawn_name, _, points, faces) in zip(placed.solids(), optic_bodies(composed), strict=True):
+        assert name == drawn_name
+        np.testing.assert_allclose(points[faces], traced, atol=1e-12)
+    with pytest.raises(ValueError, match="upright"):
+        optic_bodies({**SLIDE, "axis": [0., 1., 0.]})

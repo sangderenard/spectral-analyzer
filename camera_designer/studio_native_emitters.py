@@ -12,6 +12,8 @@ import numpy as np
 from bdpt_records import BDPT_VERTEX_RECORD_DTYPE, BDPT_SPECTRAL_RECORD_DTYPE
 
 VERSION = 'native-emissive-triangle-roots-v1'
+#: roots one launch may draw: a whole house's lit triangles in sixteen lanes, with room
+MAX_NATIVE_ROOTS = 1 << 20
 
 
 def sampling_settings(config):
@@ -62,8 +64,8 @@ def native_emissive_sources(scene, wavelengths_um, *, ray_budget=4096, seed=42, 
         return np.zeros((0,12), np.float32)
     weights = area * emission.sum(axis=1)
     counts = np.maximum(1, np.ceil(int(ray_budget)*weights/weights.sum()/bands)).astype(int)*bands
-    if counts.sum() > 262144:
-        raise ValueError('native emitter sample budget exceeds 262144 roots')
+    if counts.sum() > MAX_NATIVE_ROOTS:
+        raise ValueError(f'native emitter sample budget exceeds {MAX_NATIVE_ROOTS} roots')
     tracer = native.RayTracer(len(selected), np.asarray(triangles[selected],np.float64).reshape(-1,9),
         np.asarray(geom[selected,12:15],np.float64), mat_ids[selected].astype(np.int32),
         np.asarray(materials,np.float64),len(table),frequencies,299792458.,np.zeros(bands))

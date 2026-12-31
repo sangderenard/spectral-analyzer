@@ -19,7 +19,7 @@ def _bake(folder, chunks=2, rays=40):
     """A bake folder with hand-made rays inside a one-metre box: no tracer."""
     triangle = [[0, 0, 0], [0, 0, 1], [1, 0, 0], [1, 0, 0], [0, 0, 1], [1, 0, 1]]
     lb._write_json(folder / "job/config.json", {"fixtures": {
-        "vertices": np.ravel(triangle).tolist(), "material_ids": [0, 0], "pbr": [.5] * 16}})
+        "vertices": np.ravel(triangle).tolist(), "material_ids": [0, 0], "pbr": [.5] * 5 + [0.] + [.5] * 10}})
     lb._write_json(folder / "bake.json", {
         "schema": lb.SCHEMA, "sources": ["lamp:a", "laser-b"], "lanes_um": LANES,
         "contract": {"distance_fade": "divided-out", "thinning": None}, "sha256": {}})
@@ -224,3 +224,25 @@ def test_usd_and_gltf_carry_the_same_bodies_and_camera(tmp_path):
         x, y, _ = clip.Transform(Gf.Vec3d(*point.tolist()))
         a, b, c = view.camera_space(point)
         assert (x, y) == pytest.approx((a / c * view.focal_px / 320, b / c * view.focal_px / 180), abs=1e-5)
+
+
+def test_a_view_skips_only_triangles_that_cover_no_pixel():
+    """The nearest-triangle picture agrees with a plain search over every pixel's ray, triangles behind the eye too."""
+    draw = np.random.default_rng(8)
+    corner = draw.uniform(-2., 2., (400, 1, 3)) + draw.normal(0., .15, (400, 3, 3))
+    view = PerspectiveView((0., 0., 0.), (0., .2, -1.), 70., 48, 36)
+    seen = lb._raster(view, corner)
+    right, up, ahead = view.axes()
+    x, y = np.arange(48) + .5 - 24., 18. - (np.arange(36) + .5)
+    ray = x[None, :, None] * right / view.focal_px + y[:, None, None] * up / view.focal_px + ahead
+    a, b, c = np.moveaxis(corner, 1, 0)
+    normal = np.cross(b - a, c - a)
+    along = (a * normal).sum(1) / np.einsum("hwk,nk->hwn", ray, normal)
+    at = along[..., None] * ray[:, :, None]
+    inside = np.ones(along.shape, bool)
+    for p, q in ((a, b), (b, c), (c, a)):
+        inside &= (np.cross(q - p, at - p) * normal).sum(-1) >= 0
+    depth = np.where(inside & (along >= .01), along, np.inf).min(-1)
+    assert np.isfinite(depth).any()
+    agree = np.isclose(seen["depth_m"], depth, rtol=1e-4) | (np.isinf(depth) & np.isinf(seen["depth_m"]))
+    assert agree.all()

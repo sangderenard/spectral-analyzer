@@ -28,7 +28,7 @@ ORDER = ("furnace", "reciprocity", "superposition", "mirror", "glass", "prism", 
 TIERS = {"preview": 1 / 16, "check": 1, "reference": 4}
 
 
-def render(names, engine, seeds, out, spp=None, tier="check"):
+def render(names, engine, seeds, out, spp=None, tier="check", budget=None):
     packets, images = {}, {}
     for name in names:
         if spp is None and TIERS[tier] != 1:
@@ -38,7 +38,7 @@ def render(names, engine, seeds, out, spp=None, tier="check"):
             cfg, payload, geometry = scenes.build(name, **({} if spp is None else {"samples_per_output_pixel": spp}))
         packets[name] = scene = tp.scene_packet(cfg, payload, geometry)
         products = []
-        for order in tp.split(scene, engine, [1] if engine == "studio-glsl" else seeds):
+        for order in tp.split(scene, engine, [1] if engine == "studio-glsl" else seeds, budget=budget):
             path = out / f"{tp.order_sha256(order)}.json"
             if not path.exists():
                 path.write_text(json.dumps(tp.run_order(order)))
@@ -82,7 +82,9 @@ def main():
     ap.add_argument("--tier", choices=tuple(TIERS), default="check",
                     help="STUDIO_CALIBRATION_IMAGE_STANDARD.md: preview (wiring, verdicts not "
                          "recorded), check (the scenes' authored samples), reference (4x check)")
+    ap.add_argument("--gpu-rows", type=int, help="studio-glsl: rows in every GPU dispatch, set by hand")
     a = ap.parse_args()
+    budget = {} if a.gpu_rows is None else {"gpu_rows_per_dispatch": a.gpu_rows}
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     seeds = [int(s) for s in a.seeds.split(",")]
     for key in a.calibrations.split(","):
@@ -90,13 +92,13 @@ def main():
             if key == "convergence":
                 by, pk = {}, {}
                 for spp in cal.CONVERGENCE_SPP:
-                    pk[spp], by[spp] = render(("mirror", "virtual", "direct"), a.engine, seeds, out, spp)
+                    pk[spp], by[spp] = render(("mirror", "virtual", "direct"), a.engine, seeds, out, spp, budget=budget)
                 rows = cal.check_convergence(by, pk, a.engine)
                 cal.picture([by[s]["mirror"] for s in sorted(by)], out / f"{key}.png")
                 names = ()
             else:
                 names, check = cal.CALIBRATIONS[key]
-                packets, images = render(names, a.engine, seeds, out, tier=a.tier)
+                packets, images = render(names, a.engine, seeds, out, tier=a.tier, budget=budget)
                 if key == "glass":
                     ref = out / "glass_reference.npz"
                     if not ref.exists():

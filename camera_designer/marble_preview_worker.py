@@ -142,7 +142,7 @@ def _require_disjoint_lane_roots(scenes):
 def _dispatch_timed_sensor_lanes(lanes, interval, slice_id, *, prepare_scene,
                                  renderer, barrier, sweeps, finish, geometry_revision=0,
                                  native_photon_pass=None, rebake=None,
-                                 timing=None, population=None):
+                                 timing=None, population=None, gpu_rows=None):
     """Pack one captured slice into every independent field and sensor owner.
 
     ``native_photon_pass(lane, scene, spheres, roots, slice_id)``, with placed native optics,
@@ -247,7 +247,7 @@ def _dispatch_timed_sensor_lanes(lanes, interval, slice_id, *, prepare_scene,
             if (guard is None and getattr(sensor, '_rows_per_frame', None) is not None
                     and not getattr(sensor, '_history_samples', 0) and getattr(sensor, '_sample_evidence', None) is None):
                 from camera_designer.studio_dispatch_guard import DispatchGuard
-                guard = lane['dispatch_guard'] = DispatchGuard(sensor, finish=finish)
+                guard = lane['dispatch_guard'] = DispatchGuard(sensor, finish=finish, rows=gpu_rows)
             target_pass = sensor._pass + sweeps
             while sensor._pass < target_pass:
                 if guard is not None:
@@ -1872,7 +1872,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
             camera_eye=camera_eye, camera_target=camera_target,
             sensor_w=sensor_width, sensor_h=sensor_height,
             **({"full_sensor_size": (width, height), "sensor_origin": (window["x"], window["y"])} if window else {}),
-            rows_per_frame=(max(1,4096//width) if cooperative and not live else 16),
+            rows_per_frame=gpu_rows or (max(1,4096//width) if cooperative and not live else 16),
             fov_deg=float(frame_camera.get("fov_degrees", 20)), max_bounces=max_bounces,
             aperture_radius=float(frame_camera.get("aperture_radius_m", .005)),
             focus_dist=float(frame_camera.get("focus_distance_m", .23)),
@@ -1934,6 +1934,12 @@ def run(payload: Path, config_path: Path, output: Path, *,
     completed_frames: list[dict] = []
     accumulator = None
     lane_records = []
+    gpu_rows = config.get('gpu_rows_per_dispatch')
+    if gpu_rows is not None:
+        from camera_designer.studio_dispatch_guard import manual_rows
+        gpu_rows = manual_rows(gpu_rows)
+        if config.get('live'):
+            raise ValueError('a live ray history keeps its own GPU dispatch height')
     assembly = None
     cooperative_pump=None
     if cooperative:
@@ -2194,7 +2200,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
                         interest_work[term_label(interval)] = interest_fraction
                     timing_before = dict(loop_timing)
                     launched, submitted = _dispatch_timed_sensor_lanes(
-                        lane_records, interval, interval_index,
+                        lane_records, interval, interval_index, gpu_rows=gpu_rows,
                         prepare_scene=prepare_lane_scene, renderer=renderer,
                         barrier=loop_barrier, sweeps=sweeps, finish=glFinish,
                         geometry_revision=geometry_revision,
@@ -2379,7 +2385,7 @@ def run(payload: Path, config_path: Path, output: Path, *,
             dispatch_guard = None
             if tiles and not accumulator._history_samples and accumulator._sample_evidence is None:
                 from camera_designer.studio_dispatch_guard import DispatchGuard
-                dispatch_guard = DispatchGuard(accumulator)
+                dispatch_guard = DispatchGuard(accumulator, rows=gpu_rows)
             while True:
                 if photon_map is not None:
                     if accumulator._row_off == 0 and (not freeze_tile_photons or photon_map.passes == 0):
@@ -2552,7 +2558,11 @@ def run(payload: Path, config_path: Path, output: Path, *,
                 status["hdr_channels"] = "three integrated linear film channels and profiled linear sRGB"
             _atomic_json(output / "status.json", status)
             print(json.dumps(status, sort_keys=True), flush=True)
-        if total_frames > 1:
+        if total_frames > 1 and not config.get("animation", True):
+            # The caller takes the frames themselves.
+            status = {**status, "state": "complete"}
+            _atomic_json(output / "status.json", status)
+        elif total_frames > 1:
             if avi_writer_root is None:
                 raise ValueError("camera sequence animation needs the Turing AVI writer root")
             encoding_start = time.monotonic()

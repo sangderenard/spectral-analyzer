@@ -185,7 +185,8 @@ def merge(products):
 
 def _studio(order, work):
     scene = order["scene"]
-    (work / "config.json").write_text(json.dumps(scene["config"]))
+    (work / "config.json").write_text(json.dumps(
+        {**scene["config"], **{k: order["budget"][k] for k in ("gpu_rows_per_dispatch",) if k in order["budget"]}}))
     np.savez(work / "payload.npz", **scene_payload(scene))
     seconds = int(order["budget"]["seconds"])
     cmd = [sys.executable, "-m", "camera_designer.marble_preview_worker", "--payload", str(work / "payload.npz"),

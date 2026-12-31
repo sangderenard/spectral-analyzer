@@ -1,13 +1,17 @@
 """Exact compound camera launch for the existing Studio sensor integrator.
 
 The input is CompoundLens.build_gpu_payload(), the same 14949 spectral conic
-contract consumed by native T2 and ray_refine.comp.glsl.  The resulting ray
-starts beyond the front glass, so the scene integrator owns every later hit.
+contract consumed by native T2 and ray_refine.comp.glsl, and the lens itself is
+that shader's own code.  The resulting ray starts beyond the front glass, so
+the scene integrator owns every later hit.
 """
 from __future__ import annotations
 
 from copy import deepcopy
 from functools import lru_cache
+from pathlib import Path
+import re
+
 import numpy as np
 
 
@@ -167,22 +171,63 @@ def four_group_camera(wavelengths_um, focus_distance_m: float,
     return _film_camera(lens, wavelengths, distance, aperture_radius_m)
 
 
-COMPOUND_SENSOR_GLSL = r"""
-// Same PLENS 14949 conic/stop table and reverse face order as native T2.
-// Local -X points into the scene. The Studio camera eye is the front vertex.
+T2_SHADER = Path(__file__).resolve().parents[1] / "csrc/shaders/ray_refine.comp.glsl"
+
+#: What the T2 stage's lens code calls, in the order it is written there.
+T2_LENS_FUNCTIONS = ("hit_f", "hit_wf", "hit_u", "hit_i", "fresnel_R", "absorb_with_optical_event",
+                     "active_lane", "leave_exact_optic", "parametric_lens_teleport")
+T2_LENS_NAMES = ("MAX_GPU_BANDS", "TWO_PI", "SPEED_LIGHT", "EPS")
+
+
+def t2_lens_source() -> str:
+    """The T2 stage's own exact-lens code, read from its shader."""
+    source = T2_SHADER.read_text(encoding="utf-8")
+
+    def only(pattern):
+        found = re.findall(pattern, source, re.M | re.S)
+        if len(found) != 1:
+            raise ValueError(f"{T2_SHADER.name} no longer has one {pattern!r}")
+        return found[0]
+
+    defines = [only(rf"^#define {name}\b[^\n]*?(?=[ \t]*(?:/\*|\n))") for name in T2_LENS_NAMES]
+    defines += re.findall(r"^#define (?:PLENS|BDPT_OPT)_\w+[ \t]+[\w.]+", source, re.M)
+    frame = only(r"^vec3 plens_origin = [^\n]*\nmat3 plens_world[^\n]*")
+    functions = [only(rf"^\w+ +{name}\([^{{;]*\)\s*\{{(?:[^\n]*\}}$|.*?^\}})") for name in T2_LENS_FUNCTIONS]
+    return "\n".join((*defines, frame, STAGE_INTERFACE_GLSL, *functions))
+
+
+# The T2 stage works on one hit record and reports each surface as an optical event. The film ray is that
+# record here, and the events carry the glass's Fresnel transmission to the exposure.
+STAGE_INTERFACE_GLSL = r"""
+float hits[29 + 2*MAX_GPU_BANDS];
+float studio_lens_transmission = 1.0;
+#define npay lens_payload
+#define n_bands int(lens_payload[PLENS_N_SPECTRAL])
+#define freq_hz studio_lens_hz
+#define atomicAdd(counter, value) (value)
+#define atomicMin(counter, value) (value)
+#define atomicMax(counter, value) (value)
+float studio_lens_hz[MAX_GPU_BANDS];
+void emit_bdpt_optical(int hb, uint reason, uint element_index, uint flags,
+                       vec3 pos, vec3 nrm, vec3 dir_in, vec3 dir_out,
+                       float cos_i, float cos_t, float eta_i, float eta_t,
+                       float fresnel_r, float transmittance, float throughput,
+                       float opl, float geom_len, float aperture_r,
+                       float transverse_r, float dist_past_aperture,
+                       float phase_space_j) {
+    studio_lens_transmission *= throughput;
+}
+"""
+
+FILM_RAY_GLSL = r"""
+// A film ray through the camera's lens. Local -X points into the scene; the Studio camera eye is the front vertex.
 bool studio_compound_exit(float pu, float pv, int band, inout uint rng,
                           out vec3 world_origin, out vec3 world_dir,
                           out float transmission) {
-    int count = int(lens_payload[1]);
-    if (abs(lens_payload[0] - 14949.0) > 0.5 || count < 1 || count > 24)
-        return false;
-    int spectral_count = int(lens_payload[5]);
-    int spectral_offset = int(lens_payload[6]);
-    int spectral_stride = int(lens_payload[7]);
-    if (band < 0 || band >= spectral_count || spectral_stride < 2 * spectral_count)
-        return false;
+    int count = int(lens_payload[PLENS_N_SURF]);
+    if (band < 0 || band >= n_bands) return false;
 
-    // The 33.6 mm film width; aspect sets the corresponding film height.
+    // The film width; aspect sets the corresponding film height.
     vec3 p = vec3(uCompoundFilmX,
                  -(pu - 0.5 + 0.5*uTiltShift.x) * uCompoundFilmWidth,
                  -(0.5 - pv + 0.5*uTiltShift.y) * uCompoundFilmWidth / uCamAspect);
@@ -190,62 +235,22 @@ bool studio_compound_exit(float pu, float pv, int band, inout uint rng,
     float r = uCompoundStopRadius * sqrt(rand01(rng));
     vec3 pupil = vec3(uCompoundStopX, r * cos(a), r * sin(a));
     vec3 d = normalize(pupil - p);
-    transmission = 1.0;
+    // T2 takes a ray at its first surface, where T1 leaves it: here the rear glass's vertex plane.
+    p += d * ((lens_payload[PLENS_HEADER + (count - 1)*PLENS_SURF_STRIDE + PLENS_S_XPOS] - p.x) / d.x);
 
-    for (int si = 0; si < count; ++si) {
-        int s = count - 1 - si;
-        int base = 8 + 8 * s;
-        float vertex = lens_payload[base];
-        float radius = lens_payload[base + 1];
-        float aperture = lens_payload[base + 4];
-        float k = lens_payload[base + 5];
-        bool stop = (int(lens_payload[base + 6]) & 1) != 0;
-        int spectral_base = spectral_offset + s * spectral_stride;
-        float ni = lens_payload[spectral_base + spectral_count + band];
-        float nt = lens_payload[spectral_base + band];
-        float t;
-        if (abs(radius) < 1e-7) {
-            if (abs(d.x) < 1e-7) return false;
-            t = (vertex - p.x) / d.x;
-            if (t <= 1e-7) return false;
-        } else {
-            float c = 1.0 / radius, kp = 1.0 + k;
-            float ox = p.x - vertex;
-            float A = c * (d.y*d.y + d.z*d.z + kp*d.x*d.x);
-            float B = 2.0 * (c * (p.y*d.y + p.z*d.z + kp*ox*d.x) - d.x);
-            float C = c * (p.y*p.y + p.z*p.z + kp*ox*ox) - 2.0*ox;
-            if (abs(A) < 1e-7) {
-                if (abs(B) < 1e-7) return false;
-                t = -C / B;
-            } else {
-                float disc = B*B - 4.0*A*C;
-                if (disc < 0.0) return false;
-                float sq = sqrt(disc);
-                float t1 = (-B - sq) / (2.0*A);
-                float t2 = (-B + sq) / (2.0*A);
-                float x1 = p.x + t1*d.x, x2 = p.x + t2*d.x;
-                if (t1 > 2e-7 && abs(x1 - vertex) <= abs(x2 - vertex)) t = t1;
-                else if (t2 > 2e-7) t = t2;
-                else return false;
-            }
-            if (t <= 1e-7) return false;
-        }
-        p += t * d;
-        if (aperture > 0.0 && length(p.yz) > aperture) return false;
-        if (stop) continue;
-        vec3 n = abs(radius) < 1e-7 ? vec3(1.0, 0.0, 0.0) :
-            normalize(vec3(-1.0 + (1.0+k)*(p.x-vertex)/radius,
-                           p.y/radius, p.z/radius));
-        if (dot(d,n) > 0.0) n = -n;
-        float ci = -dot(d,n), eta = ni/nt;
-        float st2 = eta*eta*max(0.0, 1.0-ci*ci);
-        if (st2 > 1.0) return false;
-        float ct = sqrt(1.0-st2);
-        float rs = (ni*ci-nt*ct)/(ni*ci+nt*ct);
-        float rp = (nt*ci-ni*ct)/(nt*ci+ni*ct);
-        transmission *= 1.0 - 0.5*(rs*rs+rp*rp);
-        d = normalize(eta*d + (eta*ci-ct)*n);
-    }
+    for (int i = 0; i < hits.length(); ++i) hits[i] = 0.0;
+    hits[0] = p.x; hits[1] = p.y; hits[2] = p.z;
+    hits[6] = d.x; hits[7] = d.y; hits[8] = d.z;
+    hits[16] = uintBitsToFloat(1u);                        // a sensor path: from the film to the scene
+    hits[26] = studio_band_frequency(band);
+    hits[28 + band] = 1.0;
+    studio_lens_transmission = 1.0;
+    parametric_lens_teleport(0, 0);
+    if ((hit_u(0, 16) & 4u) == 0u) return false;           // stopped by an edge, the iris or total reflection
+    transmission = studio_lens_transmission;
+    p = vec3(hits[0], hits[1], hits[2]);
+    d = vec3(hits[6], hits[7], hits[8]);
+
     // Push past the front shell before entering ordinary Studio scene tracing.
     p += d * 0.00001;
     world_origin = uCamEye + uCamFwd * (uCompoundFrontX - p.x)
@@ -257,8 +262,15 @@ bool studio_compound_exit(float pu, float pv, int band, inout uint rng,
 """
 
 
+def compound_sensor_glsl() -> str:
+    """The film camera's lens: the T2 stage itself, run on film rays. Its macros end with it."""
+    body = t2_lens_source() + FILM_RAY_GLSL
+    names = dict.fromkeys(re.findall(r"^#define (\w+)", body, re.M))
+    return "\n" + body + "".join(f"#undef {name}\n" for name in names)
+
+
 def with_compound_sensor(shader: str) -> str:
     marker = "__STUDIO_COMPOUND_LENS_HELPERS__"
     if shader.count(marker) != 1:
         raise ValueError("Studio sensor lost compound lens insertion point")
-    return shader.replace(marker, COMPOUND_SENSOR_GLSL)
+    return shader.replace(marker, compound_sensor_glsl())

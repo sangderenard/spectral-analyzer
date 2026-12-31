@@ -16,6 +16,9 @@ runs at the height it already had.  A path's own cost is bounded in the shader, 
 
 Tiled results do not depend on strip height (SensorAccumulator: seeds are per pixel and sample),
 so the strip is pure scheduling.
+
+``rows`` sets the level by hand: every strip has that height, none is resized and none refuses the shot. Keeping it
+under the watchdog is then the caller's choice.
 """
 from __future__ import annotations
 
@@ -25,15 +28,23 @@ BUDGET_S = 0.25
 REFUSE_S = 0.5
 
 
+def manual_rows(rows):
+    if type(rows) is not int or not 1 <= rows <= 64:
+        raise ValueError("gpu_rows_per_dispatch must be an integer from 1 to 64")
+    return rows
+
+
 class DispatchGuard:
-    def __init__(self, accumulator, budget_s: float = BUDGET_S, refuse_s: float = REFUSE_S, finish=None):
+    def __init__(self, accumulator, budget_s: float = BUDGET_S, refuse_s: float = REFUSE_S, finish=None,
+                 rows: int | None = None):
         if not 0.0 < budget_s < refuse_s < 2.0:
             raise ValueError("dispatch guard needs 0 < budget < refusal < the 2 s watchdog")
-        self.ceiling = max(1, int(accumulator._rows_per_frame))
+        self.rows = None if rows is None else manual_rows(rows)
+        self.ceiling = self.rows or max(1, int(accumulator._rows_per_frame))
         self.budget_s, self.refuse_s = float(budget_s), float(refuse_s)
         self.dispatches = 0
         self.slowest_s_per_row = 0.0
-        accumulator._rows_per_frame = 1
+        accumulator._rows_per_frame = self.rows or 1
         if finish is None:
             from OpenGL.GL import glFinish as finish
         self._finish = finish
@@ -50,7 +61,7 @@ class DispatchGuard:
         self.dispatches += 1
         per_row = took / max(1, rows)
         self.slowest_s_per_row = max(self.slowest_s_per_row, per_row)
-        if took >= self.refuse_s:
+        if self.rows is None and took >= self.refuse_s:
             raise RuntimeError(
                 f"camera dispatch of rows {row}..{row + rows - 1} ({accumulator._w} pixels each) took "
                 f"{took:.2f} s ({took / max(1, rows * accumulator._w) * 1e3:.2f} ms per pixel-sample); "
@@ -58,6 +69,8 @@ class DispatchGuard:
         if self.dispatches <= 4 or took > self.budget_s:
             print(f"  [dispatch guard] rows {row}..{row + rows - 1} x {accumulator._w}: {took * 1e3:.1f} ms",
                   flush=True)
+        if self.rows is not None:
+            return took
         # Over budget: the slow part lies ahead and its cost is unknown, so one row next.  Else
         # sized by the slowest strip seen (per row), at most doubling.
         accumulator._rows_per_frame = 1 if took > self.budget_s else max(1, min(
@@ -65,6 +78,6 @@ class DispatchGuard:
         return took
 
     def report(self) -> dict:
-        return {"version": 1, "budget_s": self.budget_s, "refuse_s": self.refuse_s,
+        return {"version": 1, "level": "automatic" if self.rows is None else "manual", "budget_s": self.budget_s, "refuse_s": self.refuse_s,
                 "ceiling_rows": self.ceiling, "dispatches": self.dispatches,
                 "slowest_s_per_row": self.slowest_s_per_row}

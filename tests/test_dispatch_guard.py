@@ -57,3 +57,14 @@ def test_budget_must_sit_under_the_watchdog():
     for budget, refuse in ((0.0, 0.5), (0.5, 0.25), (0.25, 2.0)):
         with pytest.raises(ValueError):
             dg.DispatchGuard(_Accumulator([0.0], clock=[0.0]), budget, refuse, finish=lambda: None)
+
+
+def test_a_manual_level_is_neither_resized_nor_refused(clock):
+    acc = _Accumulator([0.002] * 12 + [0.6] * 6, clock=clock)
+    guard = dg.DispatchGuard(acc, finish=lambda: None, rows=3)
+    for _ in range(6):
+        guard.tick(acc)
+    assert acc.strips == [(0, 3), (3, 3), (6, 3), (9, 3), (12, 3), (15, 3)]
+    assert guard.report()["level"] == "manual"
+    with pytest.raises(ValueError, match="gpu_rows_per_dispatch"):
+        dg.DispatchGuard(_Accumulator([0.0], clock=[0.0]), finish=lambda: None, rows=0)

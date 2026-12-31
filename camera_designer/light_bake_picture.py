@@ -50,8 +50,8 @@ def glass_outlines(bake, view):
     from camera_designer.light_bake_export import bench_bodies
 
     seen, source = bake.surfaces(view), bake.folder / "bench/document.json"
-    _, triangles, volume = bake.fixtures()
-    solid = [triangles[volume]] if volume.any() else []
+    _, triangles, volume, clear = bake.fixtures()
+    solid = [triangles[volume], triangles[clear & ~volume]] if clear.any() else []
     if source.exists():
         bodies, surfaces = bench_bodies(json.loads(source.read_text(encoding="utf-8")))
         solid += [body.points[body.faces] for body in bodies if surfaces[body.surface].transmission > 0]

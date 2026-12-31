@@ -103,6 +103,8 @@ class LightBake:
         self._lane_weight = None
         self._unlinked = 0
         self._seen = {}         # the surfaces of the last view drawn
+        #: {source: what one of its drawn rays emits}, once traced: a film times it has the sources' true strengths
+        self.source_mean_beta = {}
 
     # ---- save -------------------------------------------------------------------------------------------------
 
@@ -206,6 +208,7 @@ class LightBake:
         """(roots, columns) of one burst on open tracers, its rays as a chunk keeps them; None when none was seen."""
         batches = []
         roots = bursts.burst(seed, ray_budget, batches.append)
+        self.source_mean_beta = dict(bursts.mean_beta)
         if not batches:
             return roots, None
         rays = {key: np.concatenate([b[key] for b in batches]) for key in batches[0]}
@@ -313,18 +316,24 @@ class LightBake:
         return _camera(json.loads((self.folder / f"views/{name}/view.json").read_text(encoding="utf-8")))
 
     def fixtures(self):
-        """(the job's fixtures, their triangles, which of them belong to a volume body)."""
+        """(the job's fixtures, their triangles, which of them belong to a volume body, which are clear: a body's, or
+        of a surface that lets light through)."""
         fixture = json.loads((self.folder / "job/config.json").read_text(encoding="utf-8"))["fixtures"]
+        if "vertices" not in fixture:
+            with np.load(self.folder / "job/subject.npz") as saved:
+                fixture.update(vertices=saved["fixture_vertices"], material_ids=saved["fixture_material_ids"])
         triangles = np.asarray(fixture["vertices"], np.float64).reshape(-1, 3, 3)
         body = np.zeros(len(triangles), bool)
         for row in fixture.get("volume_bodies") or ():
             body[int(row["start"]):int(row["start"]) + int(row["count"])] = True
-        return fixture, triangles, body
+        pbr = np.asarray(fixture["pbr"], np.float32).reshape(-1, 16)
+        clear = body | (pbr[np.asarray(fixture["material_ids"], np.int64), 5] > 0.)
+        return fixture, triangles, body, clear
 
     def surfaces(self, name):
         """What the view sees of the traced scene: depth_m along the view (infinite where nothing is), normal,
-        albedo and material per pixel. Drawn once per view and kept beside its film. A volume body is seen through, as
-        lenses and prisms are: the light inside it is drawn where it flies, not bent on its way to the eye."""
+        albedo and material per pixel. Drawn once per view and kept beside its film. Glass and volume bodies are seen
+        through, as lenses and prisms are: the light inside is drawn where it flies, not bent on its way to the eye."""
         if name in self._seen:
             return self._seen[name]
         path = self.folder / f"views/{name}/surfaces.npz"
@@ -333,10 +342,10 @@ class LightBake:
             with np.load(path) as saved:
                 self._seen = {name: {key: saved[key] for key in saved.files}}
             return self._seen[name]
-        fixture, triangles, body = self.fixtures()
-        seen = _raster(camera, triangles[~body])
+        fixture, triangles, _, clear = self.fixtures()
+        seen = _raster(camera, triangles[~clear])
         pbr = np.asarray(fixture["pbr"], np.float32).reshape(-1, 16)
-        material = np.asarray(fixture["material_ids"], np.int64)[~body]
+        material = np.asarray(fixture["material_ids"], np.int64)[~clear]
         index = seen.pop("triangle")
         seen["material"] = np.where(index >= 0, material[index], -1).astype(np.int32)
         seen["albedo"] = np.where(index[..., None] >= 0, pbr[material[index], :3], 0.).astype(np.float32)
@@ -512,10 +521,17 @@ def _raster(camera, triangles_m):
     depth = np.full((H, W), np.inf)
     index = np.full((H, W), -1, np.int64)
     from camera_designer.beam_diagram import NEAR_M
-    for i, corners in enumerate(space):
+    if not len(space):
+        return {"depth_m": depth.astype(np.float32), "triangle": index, "normal": np.zeros((H, W, 3), np.float32)}
+    ahead = space[..., 2] >= NEAR_M
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        u, v = .5 * W + f * space[..., 0] / space[..., 2], .5 * H - f * space[..., 1] / space[..., 2]
+    # One whole before the eye is drawn only if its box on the picture holds a pixel's centre.
+    first, last = np.stack([u.min(1), v.min(1)]), np.stack([u.max(1), v.max(1)])
+    held = ((np.ceil(np.maximum(first, 0.) - .5) <= np.floor(np.minimum(last, [[W], [H]]) - .5))).all(0)
+    for i in np.flatnonzero(np.where(ahead.all(1), held, ahead.any(1))):
+        corners = space[i]
         ahead = corners[:, 2] >= NEAR_M
-        if not ahead.any():
-            continue
         if not ahead.all():
             points = []
             for a, b in zip(corners, np.roll(corners, -1, 0)):

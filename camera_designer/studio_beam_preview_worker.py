@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from camera_designer.studio_photo_geometry import prepare_photo_geometry
-from camera_designer.studio_t5_scene import trace_native_studio_beams
+from camera_designer.studio_t5_scene import MAX_BEAM_ROOTS, trace_native_studio_beams
 
 
 def _optics(elements, wavelengths):
@@ -67,6 +67,9 @@ def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
         vertices = np.asarray(saved['vertices'], np.float32)
         material_ids = np.asarray(saved['material_ids'], np.int32)
         pbr = np.asarray(saved['pbr'], np.float32)
+        if 'fixture_vertices' in saved.files:
+            # A packaged house keeps its millions of triangles beside the config, as the photo worker takes them.
+            fixture.update(vertices=saved['fixture_vertices'], material_ids=saved['fixture_material_ids'])
     # A declared beam_bands plan puts one lane on every laser line in use and
     # spreads the broadband lanes over the lamps' own spectral power
     # (studio_named_emitters.source_band_plan). Without one, the archive keeps
@@ -231,6 +234,7 @@ class BeamBursts:
         job = self.job
         self.gpu = gpu
         self.waves = {}
+        self.mean_beta = {}     # what one drawn root of each source carries on average, in the last burst
         self.tracer = create_native_t5_tracer(job['scene'], job['wavelengths'], job['spheres'],
                                               placed_lenses=job['lenses'], placed_prisms=job['prisms'],
                                               aperture_graph=job['aperture_graph'], wave_slides=job['slides'],
@@ -244,21 +248,26 @@ class BeamBursts:
         """Trace one burst; returns its root count."""
         job = self.job
         roots, _ = _roots(job, seed, ray_budget, None, triangle_seeds=True)
-        drawn, feed, power, mean = len(roots), job['feed'], None, None
+        drawn, feed = len(roots), job['feed']
+        names = np.array([job['native_to_laser'][int(t) - 1] for t in roots[:, 7]])
+        beta = roots[:, 10].astype(np.float64)
+        power = {str(name): float(beta[names == name].sum()) for name in np.unique(names)}
+        mean = self.mean_beta = {str(name): float(beta[names == name].mean()) for name in np.unique(names)}
         if feed is not None:
-            names = np.array([job['native_to_laser'][int(t) - 1] for t in roots[:, 7]])
-            beta = roots[:, 10].astype(np.float64)
-            power = {str(name): float(beta[names == name].sum()) for name in np.unique(names)}
-            mean = {str(name): float(beta[names == name].mean()) for name in np.unique(names)}
             roots = feed.outside(roots, job['native_to_laser'])
         common = dict(bounds_m=job['bounds'], participating_medium=job['medium'], wave_slides=job['slides'],
                       max_bounces=int(job['config'].get('max_bounces', 8)), top_k_per_bounce=1,
                       source_groups=job['native_to_laser'], source_mean_beta=mean, seed=seed, timeout_s=timeout_s,
                       gpu=self.gpu)
-        trace_native_studio_beams(
-            job['scene'], job['wavelengths'], job['spheres'], roots, placed_lenses=job['lenses'],
-            placed_prisms=job['prisms'], aperture_graph=job['aperture_graph'], segment_sink=segment_sink,
-            tracer=self.tracer, **common)
+        for part, first in enumerate(range(0, len(roots), MAX_BEAM_ROOTS)):
+            def apart(batch, offset=part << 32):
+                # Each trace counts its rays from the start again.
+                segment_sink({**batch, 'ray_tag': batch['ray_tag'].astype(np.int64) + offset})
+
+            trace_native_studio_beams(
+                job['scene'], job['wavelengths'], job['spheres'], roots[first:first + MAX_BEAM_ROOTS],
+                placed_lenses=job['lenses'], placed_prisms=job['prisms'], aperture_graph=job['aperture_graph'],
+                segment_sink=apart, tracer=self.tracer, **common)
         if feed is not None and seed % self.WAVES_EVERY == 0:
             grid, modes = feed.draw({name: value * self.WAVES_EVERY for name, value in power.items()}, seed)
             lane = int(np.argmin(np.abs(np.asarray(job['wavelengths']) - 299792458e6 / float(grid[0, 8]))))

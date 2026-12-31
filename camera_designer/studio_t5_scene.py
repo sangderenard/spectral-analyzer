@@ -338,6 +338,10 @@ def _segment_row(batch, row):
             'kind': 'strike' if strike else 'miss', 'path_at_seg_m': float(batch['path_at_seg_m'][row])}
 
 
+#: emitter roots one beam trace takes
+MAX_BEAM_ROOTS = 8192
+
+
 def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
                               bounds_m, placed_lenses=(), placed_prisms=(),
                               aperture_graph=None, participating_medium=None, wave_slides=(), volume_bodies=(),
@@ -394,8 +398,8 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
         raise ValueError('native Studio beam source groups need triangle-to-laser identities')
     if source_groups is not None and any(int(row[7]) - 1 not in source_groups for row in active):
         raise ValueError('native Studio beam root has no placed laser identity')
-    if len(active) > 8192:
-        raise ValueError('native Studio beam preview is limited to 8192 emitter roots')
+    if len(active) > MAX_BEAM_ROOTS:
+        raise ValueError(f'native Studio beam preview is limited to {MAX_BEAM_ROOTS} emitter roots')
     if not len(active):
         return {'segments': [], 'roots': 0, 'records': 0,
                 'selection': 'native T5 amplitude top-k per bounce'}

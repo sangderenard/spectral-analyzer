@@ -112,11 +112,18 @@ def optic_bodies(optic):
                 faces += [(a, b + 3, b), (a, a + 3, b + 3)]
             halves.append((name, optic["glass"], np.concatenate([base, base + 2 * up]), np.asarray(faces, np.int64)))
         return halves
-    if form == "phase-slit-slide":
+    if form in ("phase-slit-slide", "ruled-grating"):
         from camera_designer.studio_wave_slides import slide_solids
-        # The same closed boxes the tracer's wave marches through.
-        return [(name, optic["foil_material"] if kind == "metal" else optic["film_glass"], tri.reshape(-1, 3),
-                 np.arange(len(tri) * 3).reshape(-1, 3)) for name, kind, _, tri in slide_solids(optic)]
+        # The same closed boxes the tracer's wave marches through, turned with the part: a composed document gives the
+        # optic's axis and centre as it stands, and its slits or lines stay upright.
+        axis, up = np.asarray(optic["axis"], np.float64), np.array((0., 1., 0.))
+        if abs(axis @ up) > 1e-9:
+            raise ValueError("a slit slide or a grating stands upright")
+        turn = np.column_stack([np.cross(up, axis), up, axis])
+        own = {**optic, "axis": [0., 0., 1.], "center_m": [0., 0., 0.]}
+        return [(name, optic["foil_material"] if kind == "metal" else optic["film_glass"],
+                 tri.reshape(-1, 3) @ turn.T + np.asarray(optic["center_m"], np.float64),
+                 np.arange(len(tri) * 3).reshape(-1, 3)) for name, kind, _, tri in slide_solids(own)]
     heights = np.linspace(0., .5 * optic["diameter_m"], 25)
     if form == "plano-convex":
         # the curved face's vertex, and the axis along which light leaves it: the flat lies the other way or along it

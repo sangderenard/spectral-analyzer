@@ -48,3 +48,49 @@ def test_every_colour_leaves_the_whole_face_of_its_emitter():
             np.testing.assert_allclose(one[:, 1:3].mean(0), size / 3., atol=4 * size * .2357 / np.sqrt(len(one)))
             assert one[:, 10].sum() == pytest.approx(
                 plain[(plain[:, 7] == triangle) & (plain[:, 8] == band), 10].sum(), rel=1e-6)
+
+
+def test_a_ruling_is_whole_periods_of_bars_in_a_closed_mask():
+    optic = {"form": "ruled-grating", "center_m": [0., .03, 0.], "axis": [0., 0., 1.], "clear_m": .025,
+             "ruled_m": .24e-3, "pitch_m": 1e-3 / 300, "slit_width_m": .5e-3 / 300, "foil_thickness_m": .2e-6,
+             "foil_material": "chrome_mirror", "wave_window_m": .14e-3}
+    slide = PlacedWaveSlide("grating", optic, np.eye(3), np.zeros(3))
+    (mask, _, _, _), (bars, _, _, tri) = slide.solids()
+    assert (mask, bars) == ("mask", "bars")
+    boxes = tri.reshape(-1, 36, 3)
+    middles = .5 * (boxes.min(1) + boxes.max(1))[:, 0]
+    assert len(middles) % 2 == 0            # a gap stands in the middle
+    np.testing.assert_allclose(np.diff(middles), 1e-3 / 300, rtol=1e-9)
+    np.testing.assert_allclose(np.ptp(boxes[..., 0], axis=1), .5e-3 / 300, rtol=1e-9)
+    (name, center), = slide.windows()
+    assert name == "ruling" and np.allclose(center, [0., .03, 0.])
+    # every solid is closed and wound outward: its signed volume is its boxes' own
+    for _, _, _, t in slide.solids():
+        volume = np.einsum("ij,ij->i", t[:, 0] - center, np.cross(t[:, 1] - center, t[:, 2] - center)).sum() / 6.
+        spans = np.ptp(t.reshape(-1, 36, 3), axis=1)
+        assert volume == pytest.approx(np.prod(spans, axis=1).sum(), rel=1e-6)
+
+
+def test_a_window_too_coarse_for_its_ruling_is_refused():
+    from camera_designer.studio_wave_slides import wave_grid_m
+    ruled = {"form": "ruled-grating", "pitch_m": 1e-3 / 300, "wave_grid_m": 1e-3 / 2400, "wave_window_m": 127.5e-3 / 2400}
+    place = lambda **change: (PlacedWaveSlide("g", {**ruled, **change}, np.eye(3), np.zeros(3)),)  # noqa: E731
+    assert wave_grid_m(()) == wave_grid_m((PlacedWaveSlide("s", SLIDE, np.eye(3), np.zeros(3)),)) == 2e-6
+    assert wave_grid_m(place()) == 1e-3 / 2400
+    with pytest.raises(ValueError, match="native window has 256"):
+        wave_grid_m(place(wave_window_m=.14e-3))
+    with pytest.raises(ValueError, match="do not resolve"):
+        wave_grid_m(place(wave_grid_m=2e-6))
+
+
+def test_a_turned_slide_is_drawn_where_it_is_traced():
+    from camera_designer.light_bake_export import optic_bodies
+    turn = np.array([[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]])        # its axis along +x, its slits upright
+    at = np.array([.4, .2, -.1])
+    placed = PlacedWaveSlide("slide", SLIDE, turn, at)
+    composed = {**SLIDE, "axis": turn[:, 2].tolist(), "center_m": placed.world(SLIDE["center_m"]).tolist()}
+    for (name, _, _, traced), (drawn_name, _, points, faces) in zip(placed.solids(), optic_bodies(composed), strict=True):
+        assert name == drawn_name
+        np.testing.assert_allclose(points[faces], traced, atol=1e-12)
+    with pytest.raises(ValueError, match="upright"):
+        optic_bodies({**SLIDE, "axis": [0., 1., 0.]})

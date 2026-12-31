@@ -1,4 +1,5 @@
-"""The Studio's phase-slit slide in the native tracer: its declared metal and film are the solids T4 marches through.
+"""The Studio's slit slide and ruled grating in the native tracer: their declared metal and film are the solids T4
+marches through.
 
 One declaration makes everything: the triangles a ray strikes, the obstacle each T4 window diffracts around, and the
 bodies the exporter draws. A coherent laser feeds a window with a regular grid of rays that stand for the beam's own
@@ -10,7 +11,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-FORM = "phase-slit-slide"
+SLIDE, GRATING = "phase-slit-slide", "ruled-grating"
+FORMS = (SLIDE, GRATING)
 #: march planes across one window (its foil and film lie between the first and the last)
 MARCH_STEPS = 8
 #: rays a coherent beam feeds each window with, per side, and the rays its wave leaves as, per arriving ray
@@ -23,11 +25,32 @@ def _box(low, high):
     return np.array([p[[q[0], q[i], q[i + 1]]] for q in quads for i in (1, 2)])
 
 
+def _grating_solids(optic):
+    """A metal film ruled across one square of a clear plate: the mask round the square, and its bars as one solid.
+    The rulings stand upright, so the orders fan out level. An odd number of whole periods is ruled, a gap in the
+    middle; the mask closes what is left of the square."""
+    half, ruled, t = .5 * optic["clear_m"], .5 * optic["ruled_m"], .5 * optic["foil_thickness_m"]
+    pitch, gap = optic["pitch_m"], optic["slit_width_m"]
+    gaps = 2 * int((ruled - .5 * gap) // pitch) + 1
+    if gaps < 3 or not 0. < gap < pitch:
+        raise ValueError("a ruled grating needs at least three gaps inside its ruled square")
+    middles = (np.arange(gaps) - gaps // 2) * pitch
+    edge = float(middles[-1]) + .5 * gap
+    mask = [((-half, -half, -t), (-edge, half, t)), ((edge, -half, -t), (half, half, t)),
+            ((-edge, -half, -t), (edge, -ruled, t)), ((-edge, ruled, -t), (edge, half, t))]
+    bars = [((x + .5 * gap, -ruled, -t), (y - .5 * gap, ruled, t)) for x, y in zip(middles[:-1], middles[1:])]
+    return [(name, "metal", ("ruling",), np.concatenate([_box(low, high) for low, high in boxes]))
+            for name, boxes in (("mask", mask), ("bars", bars))]
+
+
 def slide_solids(optic):
-    """[(name, "metal" or "film", pairs it stands in, (12, 3, 3) triangles)] in the declaration's frame: closed boxes
+    """[(name, "metal" or "film", windows it stands in, (n, 3, 3) triangles)] in the declaration's frame: closed boxes
     that share faces and do not overlap."""
     if tuple(optic["axis"]) != (0., 0., 1.):
         raise ValueError("a slit slide is declared about its own +Z")
+    if optic["form"] == GRATING:
+        center = np.asarray(optic["center_m"], np.float64)
+        return [(name, kind, where, tri + center) for name, kind, where, tri in _grating_solids(optic)]
     half, high = .5 * optic["clear_m"], .5 * optic["slit_height_m"]
     inner = .5 * (optic["slit_spacing_m"] - optic["slit_width_m"])
     outer = .5 * (optic["slit_spacing_m"] + optic["slit_width_m"])
@@ -70,19 +93,40 @@ class PlacedWaveSlide:
         return [(name, kind, where, self.world(tri)) for name, kind, where, tri in slide_solids(self.optic)]
 
     def windows(self):
-        """[(pair name, centre)] of its T4 windows, all of half-width optic["wave_window_m"]."""
+        """[(name, centre)] of its T4 windows, all of half-width optic["wave_window_m"]."""
         center = np.asarray(self.optic["center_m"], np.float64)
+        if self.optic["form"] == GRATING:
+            return [("ruling", self.world(center))]
         return [(pair["name"], self.world(center + (0., pair["offset_y_m"], 0.))) for pair in self.optic["pairs"]]
 
     @property
     def half_depth_m(self):
-        return .5 * self.optic["foil_thickness_m"] + self.optic["film_thickness_m"]
+        return .5 * self.optic["foil_thickness_m"] + self.optic.get("film_thickness_m", 0.)
+
+
+#: the native T4 window's sample spacing unless an optic declares a finer one, and the most samples it has on a side
+WAVE_GRID_M, WAVE_GRID_SAMPLES = 2e-6, 256
+
+
+def wave_grid_m(slides):
+    """The sample spacing of the slides' wave windows: the finest any of them declares. The native window keeps its
+    whole width and drops samples past its limit, which would alias a ruling into orders it does not have, so a window
+    that does not fit is refused."""
+    grid = min([slide.optic.get("wave_grid_m", WAVE_GRID_M) for slide in slides], default=WAVE_GRID_M)
+    for slide in slides:
+        samples = 2. * slide.optic["wave_window_m"] / grid + 1.
+        if samples > WAVE_GRID_SAMPLES + 1e-6:
+            raise ValueError(f"{slide.part}: its wave window needs {samples:.0f} samples of {grid * 1e6:.3g} um a side "
+                             f"and the native window has {WAVE_GRID_SAMPLES}")
+        if slide.optic["form"] == GRATING and slide.optic["pitch_m"] < 4. * grid * (1. - 1e-9):
+            raise ValueError(f"{slide.part}: {grid * 1e6:.3g} um samples do not resolve its {slide.optic['pitch_m'] * 1e6:.3g} um ruling")
+    return grid
 
 
 def placed_wave_slides(elements):
     slides = []
     for item in elements:
-        if item["kind"] != "optic" or item["declaration"].get("form") != FORM:
+        if item["kind"] != "optic" or item["declaration"].get("form") not in FORMS:
             continue
         rotation = np.asarray(item["frame"]["rotation"], np.float64)
         origin = np.asarray(item["frame"]["origin_m"], np.float64)
@@ -108,7 +152,8 @@ def scene_with_wave_slides(scene, slides, wavelengths_um):
         metal, film = np.zeros((2, 32, 12), np.float32)
         metal[:, 7], metal[:, 8] = LivePhysicalAperture._material_index(slide.optic["foil_material"], None, None)
         film[:, 7] = 1.
-        film[:len(wavelengths_um), 7] = [glass(slide.optic["film_glass"]).n(float(w)) for w in wavelengths_um]
+        if "film_glass" in slide.optic:
+            film[:len(wavelengths_um), 7] = [glass(slide.optic["film_glass"]).n(float(w)) for w in wavelengths_um]
         first_row = len(table) + len(rows)
         rows += [metal, film]
         firsts.append([])

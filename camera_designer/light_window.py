@@ -63,11 +63,13 @@ class LightWindow:
 class LiveLight:
     """Close it to stop its tracers."""
 
-    def __init__(self, bake, view, *, history, ray_budget, seed=None, gpu=True, report=None):
+    def __init__(self, bake, view, *, history, ray_budget, seed=None, gpu=True, report=None, map_rays=None):
         from camera_designer.studio_beam_preview_worker import BeamBursts
         bake.verify()
         self.bake, self.ray_budget = bake, int(ray_budget)
         self.window = LightWindow(bake, view, history)
+        # A terminal optical element must act on both saved and live flights.
+        self.map_rays = map_rays
         self.seed = bake.next_seed() if seed is None else int(seed)
         self.bursts = BeamBursts(bake.folder / "job/subject.npz", bake.folder / "job/config.json", gpu=gpu)
         # the newest saved chunks that together hold one history of bursts, oldest first
@@ -80,13 +82,14 @@ class LiveLight:
             if report:
                 report(done, len(fill))
             with np.load(path) as saved:
-                self.window.add({key: saved[key] for key in DRAWN_FIELDS}, int(saved["roots"]), bursts)
+                rays = {key: saved[key] for key in DRAWN_FIELDS}
+                self.window.add(map_rays(rays) if map_rays else rays, int(saved["roots"]), bursts)
 
     def trace(self):
         """The next burst: (roots, rays)."""
         burst = self.bake.burst(self.bursts, self.seed, self.ray_budget)
         self.seed += 1
-        return burst
+        return (burst[0], self.map_rays(burst[1])) if self.map_rays else burst
 
     def step(self, count=1):
         for _ in range(count):

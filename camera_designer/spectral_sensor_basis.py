@@ -20,7 +20,15 @@ def uses_fixed3_transport(film):
 
 def fixed3_response_matrix(layer_specs):
     """Rows are sensor filters; columns are fixed transport wavelengths."""
-    frequency = 2.998e17 / np.asarray(FIXED3_WAVELENGTHS_NM)
+    return response_matrix(layer_specs, FIXED3_WAVELENGTHS_NM, light_speed=2.998e8)
+
+
+def response_matrix(layer_specs, wavelengths_nm, *, light_speed=299792458.):
+    """Studio film Gaussians on a supplied transport grid, evaluated once at readout."""
+    nm = np.asarray(wavelengths_nm, np.float64)
+    if nm.ndim != 1 or not len(nm) or not np.isfinite(nm).all() or np.any(nm <= 0.):
+        raise ValueError("A positive, finite wavelength vector is required")
+    frequency = (light_speed * 1.e9) / nm
     return np.asarray([
         max(0.0, spec["gain"]) * np.exp(-0.5 * (
             np.log2(frequency / spec["center_hz"]) / spec["width_oct"]

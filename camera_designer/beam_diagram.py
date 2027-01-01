@@ -31,12 +31,62 @@ def lane_colours(lanes_um):
     return rgb / rgb.max(1, keepdims=True)
 
 
+# Right, toward the observer, down. The original top diagram is the identity.
+# Signed permutations keep even very small bench coordinates in the source units.
+DIAGRAM_SIDES = {
+    "top":    (1, 2, 3),
+    "front":  (1, 3,-2),
+    "right":  (-3,1,-2),
+    "bottom": (1,-2,-3),
+    "back":   (-1,-3,-2),
+    "left":   (3,-1,-2),
+}
+
+
 @dataclass(frozen=True)
 class OverheadPlane:
-    """The table's top view: house x across, house z down the picture, `width` pixels across."""
+    """Orthographic diagram. x_m and z_m are the across and down limits in the view frame."""
     x_m: tuple
     z_m: tuple
     width: int
+    side: str = "top"
+
+    def __post_init__(self):
+        if self.side not in DIAGRAM_SIDES:
+            raise ValueError("Unknown diagram side")
+        if self.width <= 0 or any(not np.isfinite(pair).all() or pair[0]>=pair[1]
+                                  for pair in (self.x_m,self.z_m)):
+            raise ValueError("Diagram requires a finite field and positive width")
+
+    @property
+    def basis(self):
+        """Rows are the view coordinates of a world displacement, in metres."""
+        axes = np.asarray(DIAGRAM_SIDES[self.side])
+        return np.eye(3)[abs(axes)-1]*np.sign(axes)[:,None]
+
+    def local(self, points):
+        p = np.asarray(points,np.float64)
+        return p if self.side=="top" else p @ self.basis.T
+
+    @classmethod
+    def square(cls, side, centre_m, span_m, width):
+        centre = np.asarray(centre_m,np.float64)
+        if centre.shape!=(3,) or not np.isfinite(centre).all() or not np.isfinite(span_m) or span_m<=0:
+            raise ValueError("Expected a finite centre and positive span in metres")
+        view = cls((0.,1.),(0.,1.),width,side)
+        x,_,z = view.local(centre)
+        s = span_m/2
+        return cls((float(x-s),float(x+s)),(float(z-s),float(z+s)),width,side)
+
+    def pixel(self, points):
+        """Continuous image coordinates. Pixel centres are at half-integers."""
+        coords = self.local(points)[...,[0,2]]
+        bounds = np.array([self.x_m,self.z_m])
+        return (coords-bounds[:,0])*[self.width,self.height]/(bounds[:,1]-bounds[:,0])
+
+    def shift(self, right_m, up_m, toward_m=0.):
+        """Resolve signed movements in the local square into the bench frame."""
+        return np.array([right_m,toward_m,-up_m],np.float64) @ self.basis
 
     @property
     def height(self):
@@ -132,7 +182,7 @@ def burst_deposit(plane, start_m, end_m, band_power, root_power, share):
     """(index, weight) of one burst's segments in the (height, width, lanes) store: the track_point and deposit laws
     on every sample of every lane its segment carries. `share` is the leak's, for the burst."""
     W, H = plane.width, plane.height
-    start, end = np.asarray(start_m, np.float64).reshape(-1, 3), np.asarray(end_m, np.float64).reshape(-1, 3)
+    start, end = plane.local(start_m).reshape(-1, 3), plane.local(end_m).reshape(-1, 3)
     power = np.asarray(band_power, np.float64).reshape(len(start), -1)
     beta = np.asarray(root_power, np.float64).reshape(-1)
     sx, sz = W / (plane.x_m[1] - plane.x_m[0]), H / (plane.z_m[1] - plane.z_m[0])
@@ -141,8 +191,24 @@ def burst_deposit(plane, start_m, end_m, band_power, root_power, share):
     ax, az = (start[segment, 0] - plane.x_m[0]) * sx, (start[segment, 2] - plane.z_m[0]) * sz
     bx, bz = (end[segment, 0] - plane.x_m[0]) * sx, (end[segment, 2] - plane.z_m[0]) * sz
     n = np.maximum(1, np.ceil(np.hypot(bx - ax, bz - az) * SAMPLES_PER_PIXEL)).astype(np.int64)
-    owner = np.repeat(np.arange(len(n)), n)
-    k = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
+    # A microscopic field can be thousands of times shorter than a flight.
+    # Bound sample indices before allocating. Keep the original k, n and ds,
+    # including a sample on either side for the native law's edge decision.
+    enter, leave = np.zeros(len(n)), np.ones(len(n))
+    for a, b, limit in ((ax,bx,W),(az,bz,H)):
+        moving = a != b
+        delta = np.where(moving,b-a,1.)
+        t0, t1 = -a/delta, (limit-a)/delta
+        enter = np.maximum(enter,np.where(moving,np.minimum(t0,t1),0.))
+        leave = np.minimum(leave,np.where(moving,np.maximum(t0,t1),1.))
+        leave[~moving & ((a<0.) | (a>=limit))] = -1.
+    first = np.maximum(0,np.floor(np.minimum(enter,1.)*n-.5).astype(np.int64))
+    last = np.minimum(n,np.ceil(np.maximum(leave,0.)*n+.5).astype(np.int64))
+    count = np.where(enter<=leave,last-first,0)
+    owner = np.repeat(np.arange(len(n)),count)
+    if not len(owner):
+        return np.zeros(0,np.int64),np.zeros(0)
+    k = np.arange(len(owner)) - np.repeat(np.cumsum(count)-count-first,count)
     track = _chunked("track_point", LAW_BATCH, ax=ax[owner], az=az[owner], bx=bx[owner], bz=bz[owner],
                      k=k.astype(np.float64), n=n[owner].astype(np.float64))
     u, v = track["u"], track["v"]

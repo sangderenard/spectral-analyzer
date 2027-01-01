@@ -50,6 +50,11 @@ def glass_outlines(bake, view):
     from camera_designer.light_bake_export import bench_bodies
 
     seen, source = bake.surfaces(view), bake.folder / "bench/document.json"
+    # The geometry is fixed for the lifetime of this cached surface raster.
+    # Keep its glass pass too, so live frames only develop the changing light.
+    cached = getattr(bake,"_glass_pass",None)
+    if cached is not None and cached[0] is seen:
+        return cached[1]
     _, triangles, volume = bake.fixtures()
     solid = [triangles[volume]] if volume.any() else []
     if source.exists():
@@ -68,7 +73,21 @@ def glass_outlines(bake, view):
             part[axis] = side
             edge[tuple(part)] = np.maximum(edge[tuple(part)], change)
     edge = gaussian_filter(edge * (gaussian_filter(on.astype(float), 1.) > 0), .7)
-    return (edge * .55 + on * .035)[..., None] * np.array([.75, .9, 1.])
+    outlines = (edge * .55 + on * .035)[..., None] * np.array([.75, .9, 1.])
+    # Retain the same visibility test for the desk's glass picker.
+    indices = np.flatnonzero(volume)
+    pick = np.full(on.shape,-1,np.int32)
+    mask = on & (drawn["triangle"]>=0) & (drawn["triangle"]<len(indices))
+    pick[mask] = indices[drawn["triangle"][mask]]
+    bake._glass_pass = (seen,outlines,pick)
+    return outlines
+
+
+def glass_triangles(bake, view):
+    """Index into the original fixture mesh at a visible glass pixel, or -1."""
+    if np.isscalar(glass_outlines(bake,view)):
+        return np.full(bake.surfaces(view)["depth_m"].shape,-1,np.int32)
+    return bake._glass_pass[2]
 
 
 def exposures(bake, film, brightness):
@@ -76,7 +95,9 @@ def exposures(bake, film, brightness):
     gains = {}
     for source, image in bake.light(film).items():
         top = image.max(2)
-        gains[source] = float(brightness.get(source, 0.) / np.percentile(top[top > .02 * top.max()], 90))
+        level = top[top > .02 * top.max()]
+        if level.size:
+            gains[source] = float(brightness.get(source, 0.) / np.percentile(level, 90))
     return gains
 
 
@@ -123,19 +144,25 @@ def picture(bake, view, film, gains, *, fill=.1, surface=.03, smooth_px=2., bloo
     return np.clip(_shoulder(light + room) + bloom * halo, 0., 1.)
 
 
-def overhead_picture(bake, view, film, gains, *, bloom=.06, parts=0.):
+def overhead_picture(bake, view, film, gains, *, bloom=.06, parts=0., outlines=0.):
     """(height, width, 3) linear sRGB of an overhead film: the beams alone, or over the bench's parts drawn from
     straight above at `parts` times their usual faint brightness."""
     from scipy.ndimage import gaussian_filter
 
     plane = bake.view(view)
-    beams = _shoulder(exposed(bake, film, gains))
+    light = exposed(bake, film, gains) if any(k.startswith("air/") for k in film) else np.zeros((plane.height,plane.width,3),np.float32)
+    beams = _shoulder(light)
     halo = np.stack([gaussian_filter(beams[..., band], plane.width / 256.) for band in range(3)], -1)
     beams = np.clip(beams + bloom * halo, 0., 1.)
+    if outlines:
+        glass = np.clip(outlines*glass_outlines(bake,view),0.,1.)
+        beams = 1. - (1. - beams)*(1. - glass)
     if not parts:
         return beams
     seen = bake.surfaces(view)
     there, height = np.isfinite(seen["depth_m"]), -seen["depth_m"]
+    if not there.any():
+        return beams
     table, top = np.median(height[there]), height[there].max()
     lifted = np.clip((np.where(there, height, table) - table) / max(top - table, 1e-9), 0., 1.)
     edge = np.zeros(there.shape)

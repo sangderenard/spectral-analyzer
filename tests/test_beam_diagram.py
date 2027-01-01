@@ -53,3 +53,23 @@ def test_an_empty_burst_only_fades():
     before = integrator.level
     integrator.add([], [], [], [], 40)
     np.testing.assert_allclose(integrator.level, before * np.exp(-1. / 5.), rtol=1e-14)
+
+
+def test_diagram_basis_and_nearest_surface_for_each_side():
+    from camera_designer.beam_diagram import DIAGRAM_SIDES,burst_deposit
+    from camera_designer.light_bake import _raster
+    origin = np.array([.1,.2,-.3])
+    for name in DIAGRAM_SIDES:
+        plane = OverheadPlane.square(name,origin,2.,40)
+        right,front,down = plane.basis
+        np.testing.assert_array_equal(np.cross(right,-down),front)
+        np.testing.assert_allclose(plane.pixel(origin+plane.shift(.5,.25,2.)),[30.,15.])
+        tri = np.array([origin-right-down,origin+right-down,origin+down])
+        seen = _raster(plane,np.stack([tri-front,tri+front]))
+        assert seen["triangle"][20,20]==1
+        # Cross row 13 at the sample centre, away from the shared boundary with row 12.
+        start = origin-.325*down-1000*right
+        end = origin-.325*down+1000*right
+        pixels,power = burst_deposit(plane,[start],[end],[1.],[1.],1.)
+        assert set(pixels//40)=={13}
+        np.testing.assert_allclose(power.sum(),40.)

@@ -350,14 +350,18 @@ def damped_fit(x, merit_of, increment, *, solve=np.linalg.solve, **options):
         return done.value
 
 
-def fit_systems(x, merit_of, increment, *, iterations, log=None, key="fit", invalid="invalid starting form"):
+def fit_systems(x, merit_of, increment, *, iterations, log=None, key="fit", invalid="invalid starting form",
+                accepted=None):
     """Yield each damped system and receive its correction from the caller.
+    The optional observer sees the initial form and each accepted form only.
     A rejected trial returns (None, None).
     The caller supplies the physical perturbation for each design variable."""
     r, best = merit_of(x)
     if r is None:
         raise ValueError(f"{key}: {invalid}")
     phi = float(r @ r)
+    if accepted is not None:
+        accepted(0,best)
     lam = 1e-3
     for it in range(iterations):
         J = np.empty((r.size, x.size))
@@ -386,6 +390,8 @@ def fit_systems(x, merit_of, increment, *, iterations, log=None, key="fit", inva
             rn, trial = merit_of(x + dx)
             if rn is not None and rn.size == r.size and float(rn @ rn) < phi:
                 x, r, phi, best = x + dx, rn, float(rn @ rn), trial
+                if accepted is not None:
+                    accepted(it+1,best)
                 lam = max(lam / 3, 1e-9)
                 improved = True
                 break

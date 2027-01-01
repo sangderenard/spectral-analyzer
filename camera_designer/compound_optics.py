@@ -377,6 +377,10 @@ def _conic_intersect(
     p1x = origin[0] + t1 * dx
     p2x = origin[0] + t2 * dx
     if t1 > _EPS and t2 > _EPS:
+        # A paraboloid has a single sheet. A radial ray can meet both
+        # sides at exactly the same X. It reaches the nearer side first.
+        if kp == 0.0:
+            return min(t1, t2)
         return t1 if abs(p1x - x_v) <= abs(p2x - x_v) else t2
     if t1 > _EPS:
         return t1

@@ -94,3 +94,12 @@ def test_mirror_reflects_by_the_law_of_reflection():
     r = lens.trace(np.array([-1.0, 0.0, 0.0]), d)
     assert r.reason is TerminationReason.PASSED
     np.testing.assert_allclose(r.direction, [-d[0], d[1], 0.0], atol=1e-12)
+
+
+def test_radial_paraboloid_uses_near_hit_at_equal_axial_position():
+    from camera_designer.compound_optics import ConicMirror
+    m = ConicMirror(.00075,-.0015,.00212,-1.,inner_r=.00088)
+    hit,ray,_,status = m.refract(np.array([0.,.004,0.]),np.array([0.,-1.,0.]),0.)
+    assert status==TerminationReason.PASSED
+    np.testing.assert_allclose(hit,[0.,.0015,0.],atol=1e-14)
+    np.testing.assert_allclose(ray,[1.,0.,0.],atol=1e-14)

@@ -14,7 +14,8 @@ ROOT=Path(__file__).resolve().parents[1]
 KEYS=('fluorescent_cool_white','fluorescent_warm_white','led_cool_white','led_warm_white',
       'laser_633nm_HeNe','laser_532nm_green','laser_405nm_violet',
       'laser_450nm_blue','laser_488nm_cyan','laser_594nm_amber','laser_650nm_red',
-      'studio_calibration_nir850','sodium_vapor_hps','tungsten_3200k')
+      'studio_calibration_nir850','sodium_vapor_hps','tungsten_3200k',
+      'laser_850nm_design','laser_365nm_design')
 
 
 def filter_transmission(filter_rgb,wavelengths_nm):
@@ -33,6 +34,9 @@ def named_emitter(key, *, temperature_k=None):
             or temperature_k <= 0):
         raise ValueError('filament temperature requires a positive kelvin value on a tungsten emitter')
     wavelengths=np.arange(380.,901. if key=='studio_calibration_nir850' else 751.,1.)
+    if key in ('laser_850nm_design','laser_365nm_design'):
+        # Retain both sides of the spectral line, including outside the observer.
+        wavelengths=np.arange(350.,901.,1.)
     if key.startswith('fluorescent_') or key in ('studio_calibration_nir850','sodium_vapor_hps','tungsten_3200k'):
         path=ROOT/'configs'/'lights'/f'{key}.yaml';raw=path.read_bytes();definition=yaml.safe_load(raw)
         # Same normalized Gaussian-mixture law as original LightSpec sampling.
@@ -213,6 +217,14 @@ def source_band_plan(references, *, broadband_lanes):
         raise ValueError('broadband sources are in use but no broadband lanes were given')
     lanes = sorted(lanes)
     from camera_software.optical_transport_graph import SUPPORTED_LANE_COUNTS
+    if continuum is None and lanes and len(lanes) not in SUPPORTED_LANE_COUNTS:
+        # Native optics works in whole cohorts. Split the widest gaps until
+        # the grid fits, keeping every line at its own frequency. Extra bins
+        # have no source assigned and do not introduce additional emitters.
+        count = next((n for n in SUPPORTED_LANE_COUNTS if n >= len(lanes)), None)
+        while count and len(lanes) < count:
+            j = int(np.argmax(np.diff(lanes)))
+            lanes.insert(j+1, (lanes[j] + lanes[j+1]) * .5)
     if len(lanes) not in SUPPORTED_LANE_COUNTS:
         raise ValueError(f'source band plan has {len(lanes)} lanes; the optical graph runs {SUPPORTED_LANE_COUNTS}')
     if not 1 <= len(lanes) <= MAX_TRANSPORT_BANDS:

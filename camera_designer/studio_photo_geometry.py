@@ -165,6 +165,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
             scale_m=1.0, center_m=[0.0, 0.0, 0.0],
             material_authoring=fixtures.get("material_authoring"),
             emitter_profiles=fixtures.get("emitter_profiles"),
+            volume_bodies=fixtures.get("volume_bodies"),
             boundary_media=fx_boundary, optical_media=fx_optics,
             optical_outside_policy=optical_outside_policy,
             advanced_surface_mask=advanced_surface_triangles(len(np.asarray(fixtures['material_ids']).reshape(-1))),

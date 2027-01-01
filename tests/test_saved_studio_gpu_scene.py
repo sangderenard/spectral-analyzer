@@ -45,3 +45,29 @@ def test_saved_mesh_keeps_distinct_optical_and_opaque_materials():
         rotation=[[0,-1,0],[1,0,0],[0,0,1]])
     np.testing.assert_allclose(rotated[3][0, 0], [.025, -.025, .18], atol=1e-7)
     np.testing.assert_array_equal(rotated[1][:, 3], shade[:, 3])
+
+def test_packed_volume_preserves_submicron_faces_and_rejects_holes():
+    from camera_designer.volume_march_native import placed_volume_bodies
+    import pytest
+    scene = (np.zeros((0,16),np.float32),np.zeros((0,16),np.float32),
+             np.zeros((0,12),np.float32),np.zeros((0,3,3),np.float32),
+             np.zeros((0,8),np.float32),{},(np.full(3,-.1),np.full(3,.1)),
+             np.zeros((0,12),np.float32))
+    v = np.vstack([np.zeros(3),np.eye(3)])*2.5e-7
+    faces = v[[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]]
+    mesh = np.concatenate([faces,faces[0:1],np.zeros((1,3,3))])
+    body = dict(part="micro",start=0,count=4,medium=dict(glass="FUSED-SILICA"))
+    pbr = np.zeros((1,16),np.float32)
+    pbr[0,3],pbr[0,5] = .25,1.46
+    def pack():
+        return append_saved_studio_mesh_to_gpu_scene(
+            scene,mesh,np.zeros(len(mesh),int),pbr,scale_m=1.,center_m=[0.,0.,0.],
+            volume_bodies=[body],return_index_map=True)
+    packed,kept = pack()
+    np.testing.assert_array_equal(kept,np.arange(4))
+    np.testing.assert_allclose(np.linalg.norm(packed[0][:,12:15],axis=1),1.)
+    placed_volume_bodies(dict(volume_bodies=[body]),kept,0,packed[3])
+    mesh[0] = 0.
+    broken,kept = pack()
+    with pytest.raises(ValueError,match="not closed"):
+        placed_volume_bodies(dict(volume_bodies=[body]),kept,0,broken[3])

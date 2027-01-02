@@ -12,7 +12,7 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
-from .compound_optics import CompoundLens, ConicSurface, FlatSurface
+from .compound_optics import BezierSurface, CompoundLens, ConicSurface, FlatSurface
 from .glass_catalog import glass
 
 
@@ -26,6 +26,9 @@ class PlacedStudioLens:
     context_center_m: tuple[float, float, float]
     context_radius_m: float
     payload_f32: np.ndarray
+    #: Sides of each trigger polygon, drawn about the clear aperture. Small optics in
+    #: tight seats want it round, so its corners stay out of their neighbours.
+    proxy_sides: int = 4
 
     def proxy_triangles_m(self) -> np.ndarray:
         """Trigger T2 from either end surface; the conics remain exact.
@@ -41,6 +44,14 @@ class PlacedStudioLens:
             conic = float(getattr(face, "conic_k", 0.))
             rim = curvature * r * r / (1. + np.sqrt(1. - (1. + conic) * (curvature * r) ** 2))
             x += inward * max(0., inward * rim)
+            if isinstance(face, BezierSurface):
+                x += inward * max(0., float((inward * np.asarray(face.ordinates_m)).max()))
+            if self.proxy_sides != 4:
+                turn = (np.arange(self.proxy_sides + 1) + .5) * 2 * np.pi / self.proxy_sides
+                edge = np.column_stack((np.cos(turn), np.sin(turn))) * r / np.cos(np.pi / self.proxy_sides)
+                edge[-1] = edge[0]
+                local.extend([[x, 0., 0.], [x, *a], [x, *b]] for a, b in zip(edge[:-1], edge[1:]))
+                continue
             local.extend((
                 [[x, -r, -r], [x, r, -r], [x, r, r]],
                 [[x, -r, -r], [x, r, r], [x, -r, r]],
@@ -52,8 +63,9 @@ class PlacedStudioLens:
         import _spectral_kernels as kernels
 
         ids = np.asarray(proxy_triangle_ids, np.int32).reshape(-1)
-        if ids.size != 4 or len(set(ids.tolist())) != 4 or np.any(ids < 0):
-            raise ValueError("one placed singlet needs four distinct end-surface proxy triangle IDs")
+        count = 4 if self.proxy_sides == 4 else 2 * self.proxy_sides
+        if ids.size != count or len(set(ids.tolist())) != count or np.any(ids < 0):
+            raise ValueError(f"this placed lens needs {count} distinct end-surface proxy triangle IDs")
         group = tracer.register_tri_group(
             0, kernels.TRI_GROUP_SAMPLE_AREA, np.ascontiguousarray(ids),
             parametric_surface={
@@ -100,6 +112,9 @@ def placed_plano_convex_lenses(
                              "which the native lane does not carry yet")
         if form == "achromat-doublet":
             result.append(_placed_achromat(part, body, group, wavelengths))
+            continue
+        if form == "turned-lens":
+            result.append(_placed_turned_lens(part, body, group, wavelengths))
             continue
         if form != "plano-convex":
             raise ValueError(f"unsupported Studio optic form for {part}: {form}")
@@ -168,6 +183,7 @@ def placed_plano_convex_lenses(
             part, body, lens, tuple(origin), tuple(tuple(row) for row in axes),
             tuple(sphere_center), sphere_radius, payload,
         ))
+    _separate(result)
     return tuple(result)
 
 
@@ -197,6 +213,68 @@ def _placed_frame(record, centre_local, axis_local):
     up = rotation[:, 1]
     axes = np.stack((flow, up, np.cross(flow, up)))
     return placement + rotation @ centre, axes, float(np.sign(axis[2])), rotation, placement
+
+
+def _separate(lenses) -> None:
+    """A ray is inside one T2 region at a time, so turned lenses' regions never overlap."""
+    for i, a in enumerate(lenses):
+        for b in lenses[:i]:
+            if a.proxy_sides == b.proxy_sides == 4:
+                continue
+            gap = math.dist(a.context_center_m, b.context_center_m) - a.context_radius_m - b.context_radius_m
+            if gap <= 0.:
+                raise ValueError(f"T2 regions of {a.part}/{a.body} and {b.part}/{b.body} overlap by {-gap * 1e6:.1f} um")
+
+
+def _placed_turned_lens(part, body, group, wavelengths):
+    """One turned piece of glass: two exact faces of revolution on any axis.
+
+    Each face is a conic (curvature 0: a plane) with an optional piecewise cubic
+    Bezier departure. Positions run along the declared axis from ``center_m``."""
+    record = group["optic"]
+    optic = record["declaration"]
+    context = group.get("context_spheres")
+    if context is None or context["frame"] != record["frame"]:
+        raise ValueError(f"placed optic {part}/{body} lacks its matching context sphere")
+    sphere, = (s for s in context["declaration"]
+               if s.get("kind") == "geometric" and s.get("role") == "lens")
+    rotation = np.asarray(record["frame"]["rotation"], np.float64)
+    placement = np.asarray(record["frame"]["origin_m"], np.float64)
+    flow = rotation @ np.asarray(optic["axis"], np.float64)
+    flow = flow / np.linalg.norm(flow)
+    up = np.cross(flow, np.eye(3)[np.argmin(np.abs(flow))])
+    up /= np.linalg.norm(up)
+    axes = np.stack((flow, up, np.cross(flow, up)))
+    front, back = optic["faces"]
+    material = glass(str(optic["glass"]))
+    index = np.asarray([material.n(float(w)) for w in wavelengths])
+    reference = float(material.n(.5875618))
+    lens = CompoundLens()
+    lens.bare = bool(optic["bare"])
+    for face, sides in ((front, dict(n_before=1., n_after=reference, n_after_spectral=index)),
+                        (back, dict(n_before=reference, n_after=1., n_before_spectral=index))):
+        x, curvature = float(face["x_m"]), float(face["curvature_per_m"])
+        aperture, conic = float(face["aperture_m"]), float(face.get("conic", 0.))
+        if not (aperture > 0. and np.isfinite((x, curvature, conic)).all()
+                and (1. + conic) * (curvature * aperture) ** 2 <= 1. + 1e-9):
+            raise ValueError(f"{part}/{body}: a face does not reach its own rim")
+        radius = 1. / curvature if curvature else 0.
+        if "ordinates_m" in face:
+            lens.add(BezierSurface(x, radius, aperture_r=aperture, conic_k=conic,
+                                   breakpoints=tuple(face["breakpoints_m"]),
+                                   ordinates_m=face["ordinates_m"],
+                                   squared=bool(face.get("squared", False)), **sides))
+        elif curvature:
+            lens.add(ConicSurface(x, radius, aperture_r=aperture, conic_k=conic, **sides))
+        else:
+            lens.add(FlatSurface(x, aperture_r=aperture, **sides))
+    if not float(front["x_m"]) < float(back["x_m"]):
+        raise ValueError(f"{part}/{body}: the glass has no thickness on its axis")
+    origin = placement + rotation @ np.asarray(optic["center_m"], np.float64)
+    center = placement + rotation @ np.asarray(sphere["center_m"], np.float64)
+    return PlacedStudioLens(part, body, lens, tuple(origin), tuple(tuple(r) for r in axes),
+                            tuple(center), float(sphere["radius_m"]),
+                            lens.build_native_payload(origin_m=origin, axes_world=axes, double_frame=True), 24)
 
 
 def _placed_achromat(part, body, group, wavelengths):

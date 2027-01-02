@@ -88,12 +88,27 @@ def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
         wavelengths = (.405, .450, .488, .532, .550, .594, .6328, .650)
     else:
         wavelengths = (.45, .55, .65)
+    # A lens marked as a T2 region may keep its drawn triangles in the fixtures, for the
+    # page to show. Light meets the region's exact faces, never the drawing.
+    kept = np.arange(len(fixture['material_ids']))
+    drawn = [row['declaration']['drawn'] for row in fixture.get('optical_elements') or ()
+             if row['kind'] == 'optic' and 'drawn' in row['declaration']]
+    traced = config
+    if drawn:
+        show = np.ones(len(kept), bool)
+        for run in drawn:
+            show[int(run['start']):int(run['start']) + int(run['count'])] = False
+        kept = kept[show]
+        traced = dict(config, fixtures=dict(
+            fixture, vertices=np.asarray(fixture['vertices'], np.float32).reshape(-1, 9)[show].reshape(-1),
+            material_ids=np.asarray(fixture['material_ids'], np.int32)[show]))
     retained = []
     scene, spheres, stats, _ = prepare_photo_geometry(
-        config, vertices, material_ids, pbr, prepare_sources=False,
+        traced, vertices, material_ids, pbr, prepare_sources=False,
         fixture_index_map_out=retained,
         wavelengths_override=(wavelengths if archive_root is not None or band_plan is not None
                               else None))
+    retained = [int(kept[i]) for i in retained]
     original_ids = np.asarray(fixture['material_ids'], np.int32)
     fixture_faces = np.full(len(original_ids), -1, np.int64)
     fixture_faces[retained] = stats['fixture_triangle_offset'] + np.arange(len(retained))

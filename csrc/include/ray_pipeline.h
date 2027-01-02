@@ -193,8 +193,26 @@ enum class WaveIntentRole : uint8_t {
     ReceptionClosure = 1,
 };
 
+/* The transverse field direction a ray carries from the T4 region it left to the
+ * next T4 region it enters. Unit complex world vector, perpendicular to `dir`;
+ * the ray's own amplitude keeps all power. A ray whose lanes left with different
+ * polarizations leaves as one ray per polarization, so one vector is exact. */
+enum class WaveCarry : uint32_t {
+    None = 0u,       /* no T4 region behind it: the declared source mode applies */
+    Field = 1u,      /* field_re/field_im hold */
+    Unknown = 2u,    /* left a T4 region, then met a surface T4 does not own: the
+                      * source's direction stands in, its power is not applied again */
+};
+struct WaveCarriedField {
+    float field_re[3] = {0.0f, 0.0f, 0.0f};
+    float field_im[3] = {0.0f, 0.0f, 0.0f};
+    float dir[3] = {0.0f, 0.0f, 0.0f};
+    WaveCarry state = WaveCarry::None;
+};
+
 struct WaveIntent {
     RayIntent ray;
+    WaveCarriedField carried{};
     int       arena_id = -1;
     WaveIntentRole role = WaveIntentRole::Ray;
     /* Small scheduling sidecar.  Exact N-lane field blocks belong to the
@@ -1991,6 +2009,10 @@ int ray_pipeline_drain(
 /* Drain fixed-stride Jones wave-exit side records. These are emitted before
  * the representative continuation re-enters T1 and are joined to that ray by
  * ray_tag plus (subpath_id, vertex_index). */
+/* Out: [0] exits whose polarization was stored, [1] entries that resumed it,
+ * [2] entries where it was unknown. */
+void ray_pipeline_wave_carry_stats(const RayPipelineState* ps, uint64_t out[3]);
+
 int ray_pipeline_drain_wave_exit_states(
     RayPipelineState*                 ps,
     std::vector<WaveExitStateRecord>& out,

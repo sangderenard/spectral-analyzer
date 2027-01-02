@@ -450,11 +450,17 @@ structured view is `parse_wave_exit_states()`.
 Capture is opt-in at pipeline creation, so ordinary production wave work does
 not accumulate an unbounded diagnostic queue or pay the extra reduction.
 
-This is an observable boundary record, not yet a downstream mutable registry.
-Later T3 and later T4 encounters still use the scalar ray/source-mode path.
-The next transport step is a cold-allocated contiguous state block plus compact
-handle semantics; a per-ray heap payload or hot unordered lookup is not an
-acceptable substitute.
+The same record steers what follows. Each exit stores its field direction (one
+unit complex world vector) in a cold-allocated contiguous block indexed by path
+id, and the next T4 region on that path resumes it, turned with the ray by the
+smallest rotation. Ordinary rays are not widened and T1-T3 do not know about
+polarization. Lanes that left with different polarizations leave as one ray per
+polarization. Two limits:
+
+- A surface T4 does not own (any T3 child) ends the lineage. The next region then
+  uses the source's own polarization, without applying its power weight again, and
+  `wave_polarization_stats()["unknown"]` counts it.
+- GPU T1 does not carry path ids, so rays it routes still start from the source.
 
 That complete-field connection now exists for compatible ports. It
 copies active S/P complex planes directly between already-allocated contiguous
@@ -560,9 +566,8 @@ and illumination-optics modules are the next source-optics layer.
   It is never generated unless requested, but will become a direct GPU resolve
   when the GLSL FFT executor owns the arena state.
 - Ray/field adapters are not yet implemented as production GPU kernels. Native
-  CPU T4 entry accepts configured Jones source records and native terminal
-  extraction publishes Jones-complete exit records, but downstream T3/T4
-  consumption of those exit records remains.
+  CPU T4 entry accepts configured Jones source records, and a later T4 region
+  resumes the polarization of the earlier one's exit. T3 does not consume it.
 - Projector launch currently maps its authored frequency to an exact fixed
   lane. Continuous-frequency source launch needs the planned frequency
   sidecar; it is not represented by an arbitrary nearest-lane approximation.

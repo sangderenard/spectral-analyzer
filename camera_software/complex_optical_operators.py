@@ -464,6 +464,58 @@ def compile_normal_dielectric_field_pair(
     )
 
 
+def polarizing_film(
+    kind: str,
+    angle_deg: float = 0.0,
+    *,
+    transmission: float = 1.0,
+    leakage: float = 0.0,
+) -> JonesOperator:
+    """A flat polarizing film, in the basis of the light entering it.
+
+    ``linear`` passes the field at ``angle_deg`` from s toward p. ``right`` and
+    ``left`` pass one circular sense and reject the other: with exp(-iwt) the
+    passed unit fields are (1, i)/sqrt(2) and (1, -i)/sqrt(2). ``transmission``
+    and ``leakage`` are the powers of the passed and the rejected field that
+    get through.
+    """
+    if not (np.isfinite([angle_deg, transmission, leakage]).all()
+            and 0.0 <= leakage <= transmission <= 1.0):
+        raise ValueError("film powers need 0 <= leakage <= transmission <= 1")
+    if kind == "linear":
+        a = math.radians(float(angle_deg))
+        passed = np.array([math.cos(a), math.sin(a)], np.complex128)
+    elif kind in ("right", "left"):
+        passed = np.array([1.0, 1j if kind == "right" else -1j]) / math.sqrt(2.0)
+    else:
+        raise ValueError(f"unknown polarizing film {kind!r}")
+    keep = np.outer(passed, passed.conj())
+    return JonesOperator(
+        math.sqrt(transmission) * keep
+        + math.sqrt(leakage) * (np.eye(2) - keep)
+    )
+
+
+def compile_film_interface(
+    source_basis: TransverseBasis,
+    destination_basis: TransverseBasis,
+    films: JonesOperator | Sequence[JonesOperator],
+    lanes: int,
+) -> RigidFieldInterface:
+    """A film between two T4 regions; one operator, or one per wavelength lane."""
+    if float(np.dot(source_basis.k, destination_basis.k)) < 1.0 - 1.0e-8:
+        raise ValueError("a film does not turn the light")
+    chosen = [films] * int(lanes) if isinstance(films, JonesOperator) else list(films)
+    if len(chosen) != int(lanes):
+        raise ValueError("one film operator is required per lane")
+    turn = _basis_matrix(source_basis, destination_basis)
+    return RigidFieldInterface(
+        _rigid_field_map(source_basis, destination_basis, np.eye(3)),
+        np.stack([turn @ film.matrix for film in chosen]),
+        source_basis, destination_basis, "polarizing-film", "film",
+    )
+
+
 def basis_change(
     source: TransverseBasis,
     destination: TransverseBasis,
@@ -1007,6 +1059,8 @@ __all__ = [
     "RigidFieldInterface",
     "compile_planar_reflection_interface",
     "compile_normal_transmission_interface",
+    "polarizing_film",
+    "compile_film_interface",
     "DielectricInterfaceResult",
     "dielectric_interface",
     "basis_change",

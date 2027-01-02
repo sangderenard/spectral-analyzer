@@ -3645,6 +3645,16 @@ struct PyRayTracer
         return arr;
     }
 
+    py::dict wave_polarization_stats() const {
+        uint64_t n[3] = {0u, 0u, 0u};
+        ray_pipeline_wave_carry_stats(_pipeline, n);
+        py::dict out;
+        out["stored"] = n[0];
+        out["resumed"] = n[1];
+        out["unknown"] = n[2];
+        return out;
+    }
+
     py::array_t<uint8_t> drain_wave_exit_states(int max_n = 100000) {
         constexpr py::ssize_t stride =
             static_cast<py::ssize_t>(sizeof(WaveExitStateRecord));
@@ -8149,6 +8159,10 @@ Returns shape (0, 112) when the queue is empty.)doc")
 R"doc(Non-blocking drain from the BDPT connection side-queue.
 Returns uint8 ndarray of shape (n, 80).  One row per attempted MIS connection.
 Returns shape (0, 80) when the queue is empty.)doc")
+        .def("wave_polarization_stats", &PyRayTracer::wave_polarization_stats,
+R"doc(Polarization between T4 regions: exits that stored it, later T4 entries that
+resumed it, and entries where it was unknown (a surface T4 does not own came
+between, so the source's own polarization stood in).)doc")
         .def("drain_wave_exit_states",
              &PyRayTracer::drain_wave_exit_states,
              py::arg("max_n") = 100000,

@@ -9131,6 +9131,16 @@ struct RayPipelineState {
     PipelineQueue<WaveIntent> Q_wave;
     PipelineQueue<RayRecord>  Q_out;    /* output records drained by the caller */
     std::atomic<uint64_t> next_path_id{1}; /* zero denotes unavailable GPU lineage */
+
+    /* Polarization of rays between T4 regions: cold-allocated, contiguous, indexed
+     * by path id. A slot is its newest writer's; a reader checks the id, so an
+     * overwritten state reads as unknown, never as another ray's. */
+    struct WaveCarrySlot { uint64_t path_id = 0u; WaveCarriedField carried{}; };
+    static constexpr size_t WAVE_CARRY_SLOTS = size_t{1} << 17;
+    static constexpr size_t WAVE_CARRY_LOCKS = 256u;
+    std::vector<WaveCarrySlot> wave_carry;
+    std::array<std::mutex, WAVE_CARRY_LOCKS> wave_carry_locks;
+    std::atomic<uint64_t> wave_carry_stored{0}, wave_carry_resumed{0}, wave_carry_unknown{0};
     PipelineQueue<WaveExitStateRecord> Q_wave_exit_states;
 
     /* Cold-built, solid contiguous Jones source state. Ray tags are the
@@ -9498,7 +9508,7 @@ struct ResolvedSourceJones {
     bool configured = false;
 };
 
-static ResolvedSourceJones pipeline_source_jones(
+static ResolvedSourceJones pipeline_declared_jones(
     const ComplexSourceStateBlock& source_state,
     const WaveArena& arena,
     wave_t4::Direction direction,
@@ -9569,6 +9579,74 @@ static ResolvedSourceJones pipeline_source_jones(
     return result;
 }
 
+/* The transverse axes a field component pair labels for light along dir, in this
+ * arena's frame: exits and entries use the same pair, so a round trip is exact. */
+static void wave_arena_light_basis(const WaveArena& arena, const V3d& dir, V3d* s, V3d* p)
+{
+    *s = arena.axis_x - dir * arena.axis_x.dot(dir);
+    if (s->squaredNorm() <= 1.0e-20)
+        *s = arena.axis_y - dir * arena.axis_y.dot(dir);
+    s->normalize();
+    *p = dir.cross(*s).normalized();
+}
+
+/* A ray's field direction at this arena: what it carries from the T4 region it
+ * left, otherwise its declared source mode. Between regions it is turned with the
+ * ray by the smallest rotation (a lens bends the light, its s/p loss difference
+ * is not modelled). */
+static ResolvedSourceJones pipeline_source_jones(
+    const ComplexSourceStateBlock& source_state,
+    const WaveArena& arena,
+    wave_t4::Direction direction,
+    const WaveIntent& wi)
+{
+    ResolvedSourceJones result =
+        pipeline_declared_jones(source_state, arena, direction, wi.ray);
+    if (wi.carried.state == WaveCarry::None) return result;
+    if (wi.carried.state == WaveCarry::Field) {
+        const auto& c = wi.carried;
+        const V3d now = wi.ray.dir.normalized();
+        const Eigen::Quaterniond turn = Eigen::Quaterniond::FromTwoVectors(
+            V3d(c.dir[0], c.dir[1], c.dir[2]), now);
+        const V3d re = turn * V3d(c.field_re[0], c.field_re[1], c.field_re[2]);
+        const V3d im = turn * V3d(c.field_im[0], c.field_im[1], c.field_im[2]);
+        V3d s, p;
+        wave_arena_light_basis(arena, now, &s, &p);
+        result.s = cd(s.dot(re), s.dot(im));
+        result.p = cd(p.dot(re), p.dot(im));
+        return result;
+    }
+    /* Unknown: the source's power weight already went into the first field. */
+    const double norm = std::sqrt(std::norm(result.s) + std::norm(result.p));
+    if (norm > 0.0) { result.s /= norm; result.p /= norm; }
+    return result;
+}
+
+static void wave_carry_store(RayPipelineState& ps, uint64_t path_id, const WaveCarriedField& carried)
+{
+    if (ps.wave_carry.empty() || carried.state != WaveCarry::Field) return;
+    const size_t slot = static_cast<size_t>(path_id) & (RayPipelineState::WAVE_CARRY_SLOTS - 1u);
+    std::lock_guard<std::mutex> lock(ps.wave_carry_locks[slot % RayPipelineState::WAVE_CARRY_LOCKS]);
+    ps.wave_carry[slot].path_id = path_id;
+    ps.wave_carry[slot].carried = carried;
+    ps.wave_carry_stored.fetch_add(1, std::memory_order_relaxed);
+}
+
+/* At a T4 entry: left_wave says the ray already left a T4 region. */
+static void wave_carry_resume(RayPipelineState& ps, WaveIntent& wi, bool left_wave)
+{
+    if (!left_wave || ps.wave_carry.empty()) return;
+    wi.carried.state = WaveCarry::Unknown;
+    const size_t slot = static_cast<size_t>(wi.ray.path_id) & (RayPipelineState::WAVE_CARRY_SLOTS - 1u);
+    {
+        std::lock_guard<std::mutex> lock(ps.wave_carry_locks[slot % RayPipelineState::WAVE_CARRY_LOCKS]);
+        if (ps.wave_carry[slot].path_id == wi.ray.path_id)
+            wi.carried = ps.wave_carry[slot].carried;
+    }
+    (wi.carried.state == WaveCarry::Field ? ps.wave_carry_resumed : ps.wave_carry_unknown)
+        .fetch_add(1, std::memory_order_relaxed);
+}
+
 /* Lock-free component ownership. Workers use try/release: a failed claim
  * means another worker owns the node right now, so the caller requeues its
  * wave intents and does other work -- it never blocks. Spin-claim is for
@@ -9628,7 +9706,7 @@ struct WaveClaimGuard {
 };
 
 static void wave_arena_seed(
-    const RayPipelineState& ps, WaveArena& arena, const RayIntent& ray);
+    const RayPipelineState& ps, WaveArena& arena, const WaveIntent& wi);
 static void wave_arena_seed_continuous_cohort(
     const RayPipelineState& ps,
     WaveArena& arena,
@@ -15676,11 +15754,12 @@ public:
      * This is an explicit CPU backend, not a scalar numerical substitution. */
     bool dispatch_t4_march(RayPipelineState& ps,
                            WaveArena& arena,
-                           const RayIntent& source,
+                           const WaveIntent& wave,
                            bool state_preseeded = false) {
+        const RayIntent& source = wave.ray;
         using Clock = std::chrono::high_resolution_clock;
         if (!state_preseeded)
-            wave_arena_seed(ps, arena, source);
+            wave_arena_seed(ps, arena, wave);
         auto t4_start = Clock::now();
         const bool marched = wave_arena_march(arena);
         if (marched
@@ -15837,7 +15916,7 @@ public:
                     wave_arena_seed_continuous_cohort(
                         ps, arena, cohort, cohort_count);
                     const bool marched = dispatch_t4_march(
-                        ps, arena, wi.ray, /*state_preseeded=*/true);
+                        ps, arena, wi, /*state_preseeded=*/true);
                     for (int lane = 0; lane < cohort_count; ++lane) {
                         WaveIntent& completed = *cohort[static_cast<size_t>(lane)];
                         if (marched)
@@ -15874,7 +15953,7 @@ public:
                     wave_arena_seed_fixed_cohort(
                         ps, arena, cohort, cohort_count);
                     const bool marched = dispatch_t4_march(
-                        ps, arena, wi.ray, /*state_preseeded=*/true);
+                        ps, arena, wi, /*state_preseeded=*/true);
                     for (int r = 0; r < cohort_count; ++r) {
                         WaveIntent& completed =
                             *cohort[static_cast<size_t>(r)];
@@ -17291,8 +17370,9 @@ static void wave_arena_deposit_lane(WaveArena& arena,
 
 /* Seed the entry plane from a ray using the declared boundary adapter. */
 static void wave_arena_seed(
-    const RayPipelineState& ps, WaveArena& arena, const RayIntent& ray)
+    const RayPipelineState& ps, WaveArena& arena, const WaveIntent& wi)
 {
+    const RayIntent& ray = wi.ray;
     std::fill(arena.state_block.begin(), arena.state_block.end(), 0.0f);
     arena.field_active.fill(0u);
     arena.active_lanes = arena.n_bands;
@@ -17301,7 +17381,7 @@ static void wave_arena_seed(
         std::atomic_load_explicit(
             &ps.complex_source_state, std::memory_order_acquire);
     const ResolvedSourceJones source_jones =
-        pipeline_source_jones(*source_state, arena, direction, ray);
+        pipeline_source_jones(*source_state, arena, direction, wi);
 
     if (ray.spectral_resolved && ray.spectral_frequency_hz > 0.0) {
         arena.spectral_mode = wave_t4::SpectralMode::ContinuousCohort;
@@ -17422,7 +17502,7 @@ static void wave_arena_seed_continuous_cohort(
     for (int state_lane = 0; state_lane < used; ++state_lane) {
         const RayIntent& ray = cohort[static_cast<size_t>(state_lane)]->ray;
         const ResolvedSourceJones source_jones =
-            pipeline_source_jones(*source_state, arena, direction, ray);
+            pipeline_source_jones(*source_state, arena, direction, *cohort[static_cast<size_t>(state_lane)]);
         auto& lane = arena.spectral_lanes[static_cast<size_t>(state_lane)];
         const auto& sidecar = cohort[static_cast<size_t>(state_lane)]->complex;
         lane.frequency_hz = sidecar.frequency_hz > 0.0
@@ -17515,7 +17595,7 @@ static void wave_arena_seed_fixed_cohort(
     for (int r = 0; r < used; ++r) {
         const RayIntent& ray = cohort[static_cast<size_t>(r)]->ray;
         const ResolvedSourceJones source_jones =
-            pipeline_source_jones(*source_state, arena, direction, ray);
+            pipeline_source_jones(*source_state, arena, direction, *cohort[static_cast<size_t>(r)]);
         const V3d local = wave_arena_to_local(arena, ray.pos);
         const int lane0 = r * arena.n_bands;
         for (int b = 0; b < arena.n_bands; ++b) {
@@ -18296,10 +18376,12 @@ static void pipeline_finish_ray(RayPipelineState& ps, uint8_t color_flag)
     wave_reception_request_closure(ps);
 }
 
-static void pipeline_spawn_child(RayPipelineState& ps, RayIntent child)
+static void pipeline_spawn_child(RayPipelineState& ps, RayIntent child,
+                                 const WaveCarriedField& carried = {})
 {
     child.parent_path_id = child.path_id;
     child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
+    wave_carry_store(ps, child.path_id, carried);
     const uint8_t cf = child.color_flag;
     ++ps.in_flight;
     bdpt_family_spawn(ps, cf);
@@ -18320,7 +18402,8 @@ static constexpr int WAVE_EXIT_INTENT_BOUND = 1 << 16;
  * never a CPU T1 intersector and the intersectors never wait on it, so the wait
  * always ends.  With every T1 stage on the GPU there is no CPU intersector to make
  * room, and the push stays unbounded. */
-static void pipeline_spawn_wave_child(RayPipelineState& ps, RayIntent child)
+static void pipeline_spawn_wave_child(RayPipelineState& ps, RayIntent child,
+                                      const WaveCarriedField& carried)
 {
     /* An arena's exit is a new ray of its field, not the arriving ray moved:
      * it carries no differentials (its footprint is its share of the angular
@@ -18328,12 +18411,13 @@ static void pipeline_spawn_wave_child(RayPipelineState& ps, RayIntent child)
     child.diff_valid = 0u;
     if (child.priority > 1.0f
         || ps.cpu_intersectors.load(std::memory_order_acquire) <= 0) {
-        pipeline_spawn_child(ps, std::move(child));
+        pipeline_spawn_child(ps, std::move(child), carried);
         return;
     }
     const uint8_t cf = child.color_flag;
     child.parent_path_id = child.path_id;
     child.path_id = ps.next_path_id.fetch_add(1, std::memory_order_relaxed);
+    wave_carry_store(ps, child.path_id, carried);
     ++ps.in_flight;
     bdpt_family_spawn(ps, cf);
     if (!ps.Q_intent.push_bounded(std::move(child), WAVE_EXIT_INTENT_BOUND))
@@ -18416,10 +18500,13 @@ static void wave_arena_publish_terminal(
     std::array<WaveExitStateRecord, 32>* exit_records,
     int exit_record_count)
 {
-    for (int index = 0; index < exit_record_count; ++index)
-        ps.Q_wave_exit_states.push_bounded(
-            std::move((*exit_records)[static_cast<size_t>(index)]),
-            ps.cfg.caller_queue_bound);
+    /* The exit states always steer the continuation's polarization; they are
+     * queued for the caller only when capture was asked for. */
+    if (ps.cfg.capture_wave_exit_states)
+        for (int index = 0; index < exit_record_count; ++index)
+            ps.Q_wave_exit_states.push_bounded(
+                WaveExitStateRecord((*exit_records)[static_cast<size_t>(index)]),
+                ps.cfg.caller_queue_bound);
 
     RayRecord rec;
     rec.kind       = RayRecordKind::FIELD;
@@ -18459,8 +18546,58 @@ static void wave_arena_publish_terminal(
     double max_abs = 0.0;
     for (int band = 0; band < static_cast<int>(child.intent.amp.size()); ++band)
         max_abs = std::max(max_abs, std::abs(child.intent.amp[band]));
-    if (max_abs >= wi.ray.min_amplitude && child.intent.bounces_left > 0)
-        pipeline_spawn_wave_child(ps, std::move(child.intent));
+    if (max_abs < wi.ray.min_amplitude || child.intent.bounces_left <= 0) return;
+
+    /* One continuation per distinct polarization among the lanes (lanes never mix,
+     * so the split is exact); almost always one. A lane's phase against its group's
+     * first lane stays in its amplitude. */
+    struct Group { Eigen::Vector3cd field; VXcd amp; };
+    std::vector<Group> groups;
+    const int lanes = static_cast<int>(child.intent.amp.size());
+    for (int index = 0; index < exit_record_count; ++index) {
+        const WaveExitStateRecord& r = (*exit_records)[static_cast<size_t>(index)];
+        const int lane = std::min<int>(static_cast<int>(r.lane.lane_flags >> 16u), lanes - 1);
+        if (lane < 0) continue;
+        const cd amp = child.intent.amp[lane];
+        if (!(std::abs(amp) > 0.0)) continue;
+        const cd s(r.lane.amplitude_s_re, r.lane.amplitude_s_im);
+        const cd p(r.lane.amplitude_p_re, r.lane.amplitude_p_im);
+        Eigen::Vector3cd field =
+            V3d(r.basis_s[0], r.basis_s[1], r.basis_s[2]).cast<cd>() * (s / amp)
+          + V3d(r.basis_p[0], r.basis_p[1], r.basis_p[2]).cast<cd>() * (p / amp);
+        const double norm = field.norm();
+        if (!(norm > 0.0) || !std::isfinite(norm)) continue;
+        field /= norm;
+        bool placed = false;
+        for (Group& g : groups) {
+            const cd overlap = g.field.dot(field);   /* conj(g) . field */
+            if (std::norm(overlap) < 1.0 - 1.0e-6) continue;
+            g.amp[lane] = amp * (overlap / std::abs(overlap));
+            placed = true;
+            break;
+        }
+        if (placed) continue;
+        Group g{field, VXcd::Zero(lanes)};
+        g.amp[lane] = amp;
+        groups.push_back(std::move(g));
+    }
+    if (groups.empty()) {
+        pipeline_spawn_wave_child(ps, std::move(child.intent), {});
+        return;
+    }
+    for (Group& g : groups) {
+        if (g.amp.cwiseAbs().maxCoeff() < wi.ray.min_amplitude) continue;
+        WaveCarriedField carried;
+        carried.state = WaveCarry::Field;
+        for (int a = 0; a < 3; ++a) {
+            carried.field_re[a] = static_cast<float>(g.field[a].real());
+            carried.field_im[a] = static_cast<float>(g.field[a].imag());
+            carried.dir[a] = static_cast<float>(child.intent.dir[a]);
+        }
+        RayIntent next = child.intent;
+        next.amp = std::move(g.amp);
+        pipeline_spawn_wave_child(ps, std::move(next), carried);
+    }
 }
 
 template <class PublishTerminal>
@@ -18544,9 +18681,9 @@ static void wave_arena_complete(RayPipelineState& ps,
 {
     ChildRay cr;
     std::array<WaveExitStateRecord, 32>* exit_records = nullptr;
-    if (ps.cfg.capture_wave_exit_states) {
+    {
         /* One persistent scratch block per T4 execution thread: no hot heap
-         * allocation and no cost on the default non-capture path. */
+         * allocation. */
         thread_local std::array<WaveExitStateRecord, 32>
             exit_record_scratch{};
         exit_records = &exit_record_scratch;
@@ -19176,7 +19313,7 @@ static void join_gather_halo(
             item.continuous = (ray.spectral_resolved && ray.spectral_frequency_hz > 0.0) ? 1 : 0;
             item.frequency_hz = item.continuous ? ray.spectral_frequency_hz : 0.0;
             item.color_flag = ray.color_flag;
-            item.jones = pipeline_source_jones(source_state, arena, direction, ray);
+            item.jones = pipeline_source_jones(source_state, arena, direction, wi);
             item.coherence = item.jones.coherence_id;
             if (!join_same_class(item, key)) continue;
             DepositSample sample;
@@ -19267,7 +19404,7 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena,
         item.color_flag = ray.color_flag;
         item.tag = ray.tag;
         item.index = i;
-        item.jones = pipeline_source_jones(*source_state, arena, direction, ray);
+        item.jones = pipeline_source_jones(*source_state, arena, direction, pending[static_cast<size_t>(i)]);
         item.coherence = item.jones.coherence_id;
         items.push_back(item);
     }
@@ -19291,7 +19428,7 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena,
          * continues straight (join_emit_opening). Closed without its join (no join
          * pass), its rays continue straight, undimmed. */
         std::array<WaveExitStateRecord, 32> opening_records{};
-        auto* opening_record_ptr = ps.cfg.capture_wave_exit_states ? &opening_records : nullptr;
+        auto* opening_record_ptr = &opening_records;
         for (const auto& cls : classes) {
             const ReceptionItem& head = items[static_cast<size_t>(cls.first)];
             JoinClassStage held;
@@ -19363,7 +19500,7 @@ static void wave_reception_close_arena(RayPipelineState& ps, WaveArena& arena,
     thread_local std::vector<float> scratch;
     thread_local std::vector<double> bin_cdf, pos_cdf;
     thread_local std::array<WaveExitStateRecord, 32> record_scratch{};
-    auto* records = ps.cfg.capture_wave_exit_states ? &record_scratch : nullptr;
+    auto* records = &record_scratch;
     const double ox = ((arena.nx - 1) * 0.5) * arena.dx;
     const double oy = ((arena.ny - 1) * 0.5) * arena.dx;
 
@@ -20006,7 +20143,7 @@ static void wave_reception_join_class(RayPipelineState& ps, std::vector<JoinClas
         unit.fill(1.0);
         for (size_t gi : group)
             join_emit_opening(ps, stage[gi], unit,
-                              ps.cfg.capture_wave_exit_states ? &opening_records : nullptr);
+                              &opening_records);
         return;
     }
     JoinClassStage& lead = stage[group[lead_at]];
@@ -20238,8 +20375,9 @@ static void wave_reception_join_class(RayPipelineState& ps, std::vector<JoinClas
         JoinClassStage& h = stage[gi];
         for (const ReceptionItem& item : h.items) {
             DepositSample sample;
-            sample.ray = &h.arena->reception_pending[static_cast<size_t>(item.index)].ray;
-            sample.jones = pipeline_source_jones(*plain_source_state, *geo, direction, *sample.ray);
+            const WaveIntent& held = h.arena->reception_pending[static_cast<size_t>(item.index)];
+            sample.ray = &held.ray;
+            sample.jones = pipeline_source_jones(*plain_source_state, *geo, direction, held);
             plain.push_back(sample);
         }
     }
@@ -20262,7 +20400,7 @@ static void wave_reception_join_class(RayPipelineState& ps, std::vector<JoinClas
         return (seed >> 11) * (1.0 / 9007199254740992.0);
     };
     std::array<WaveExitStateRecord, 32> record_scratch{};
-    auto* records = ps.cfg.capture_wave_exit_states ? &record_scratch : nullptr;
+    auto* records = &record_scratch;
 
     /* Sweep 0 (several lanes): each lane's diffracted power, to share the rays.
      * Sweep 1: build, transform and draw each lane. */
@@ -20650,7 +20788,7 @@ static bool wave_reception_accept(RayPipelineState& ps, WaveArena& arena, WaveIn
     const auto source_state =
         std::atomic_load_explicit(&ps.complex_source_state, std::memory_order_acquire);
     const auto direction = wave_arena_direction(arena, wi.ray);
-    if (!pipeline_source_jones(*source_state, arena, direction, wi.ray).configured)
+    if (!pipeline_source_jones(*source_state, arena, direction, wi).configured)
         return false;
     if (arena.next_forward >= 0 || arena.next_backward >= 0
         || !arena.forward_links.empty() || !arena.backward_links.empty()) {
@@ -21102,6 +21240,7 @@ static int pipeline_intersector(RayPipelineState& ps)
                 wi.ray.path_len = tot_len;
                 if (wi.ray.diff_valid)
                     wi.ray.dpos += static_cast<float>(t_event) * wi.ray.ddir;
+                wave_carry_resume(ps, wi, (wi.ray.interaction_flags & (1u << SCALE_CONTEXT_KIND_WAVE_HELMHOLTZ)) != 0u);
                 wi.ray.interaction_flags |= (1u << SCALE_CONTEXT_KIND_WAVE_HELMHOLTZ);
                 wi.arena_id = wave_id;
                 wi.complex.frequency_hz = wi.ray.spectral_frequency_hz;
@@ -21687,6 +21826,7 @@ static int pipeline_refiner(RayPipelineState& ps)
                         wi.ray.lens_resume_hit_tri = hr.hit_tri;
                         wi.ray.lens_resume_si = lens_trace.resume_si;
                         t2_diff.store(wi.ray);
+                        wave_carry_resume(ps, wi, (wi.ray.interaction_flags & (1u << SCALE_CONTEXT_KIND_WAVE_HELMHOLTZ)) != 0u);
                         wi.ray.interaction_flags |=
                             (1u << SCALE_CONTEXT_KIND_WAVE_HELMHOLTZ);
                         wi.arena_id = lens_trace.pause_arena_id;
@@ -22918,6 +23058,7 @@ RayPipelineState* ray_pipeline_create(
             return nullptr;
         }
         ps->arenas.emplace_back();
+        if (ps->wave_carry.empty()) ps->wave_carry.resize(RayPipelineState::WAVE_CARRY_SLOTS);
         if (!wave_arena_build(ps->arenas.back(),
                               (int)ps->arenas.size() - 1,
                               ctx, ps->cfg, *st)) {
@@ -24189,6 +24330,13 @@ int ray_pipeline_drain_bdpt_connections(RayPipelineState* ps,
 {
     if (!ps || max_n <= 0) return 0;
     return ps->Q_bdpt_connections.drain(out, max_n);
+}
+
+void ray_pipeline_wave_carry_stats(const RayPipelineState* ps, uint64_t out[3])
+{
+    out[0] = ps ? ps->wave_carry_stored.load() : 0u;
+    out[1] = ps ? ps->wave_carry_resumed.load() : 0u;
+    out[2] = ps ? ps->wave_carry_unknown.load() : 0u;
 }
 
 int ray_pipeline_drain_wave_exit_states(

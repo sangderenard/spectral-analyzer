@@ -99,8 +99,16 @@ def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
         for run in drawn:
             show[int(run['start']):int(run['start']) + int(run['count'])] = False
         kept = kept[show]
+        # The solids that stay are named by their place in the mesh, which closes up behind the lenses.
+        gone = np.concatenate(([0], np.cumsum(~show)))
+        bodies = []
+        for body in fixture.get('volume_bodies') or ():
+            start, count = int(body['start']), int(body['count'])
+            if start + count > len(show) or not show[start:start + count].all():
+                raise ValueError(f"{body.get('part')}: a solid shares triangles with a T2 region or lies outside the mesh")
+            bodies.append(dict(body, start=start - int(gone[start])))
         traced = dict(config, fixtures=dict(
-            fixture, vertices=np.asarray(fixture['vertices'], np.float32).reshape(-1, 9)[show].reshape(-1),
+            fixture, volume_bodies=bodies, vertices=np.asarray(fixture['vertices'], np.float32).reshape(-1, 9)[show].reshape(-1),
             material_ids=np.asarray(fixture['material_ids'], np.int32)[show]))
     retained = []
     scene, spheres, stats, _ = prepare_photo_geometry(

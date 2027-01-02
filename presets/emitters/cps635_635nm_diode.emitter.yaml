@@ -1,0 +1,50 @@
+name: cps635_635nm_diode
+spectral:
+  model: gaussian
+  temperature_K: 6500.0
+  center_um: 0.635
+  sigma_um: 0.0004246609082647506
+  fwhm_um: 0.001
+  wavelengths_um: []
+  weights: []
+  radiant_exitance: 0.0045
+phase:
+  model: partial
+  coherence_length_um: 403.225
+  phase_offset_rad: 0.0
+  temporal_coherence_s: 0.0
+directional:
+  model: gaussian_beam
+  beam_waist_um: 2250.0
+  beam_waist_y_um: 500.0
+  divergence_half_angle_rad: 0.00025
+  divergence_y_half_angle_rad: 0.00075
+  center_wavelength_um: 0.635
+  m2: 1.2
+  m2_y: 1.2
+  astigmatism_um: 5.0
+  beam_definition: ccd_at_2in
+  radial_profile: elliptical-gaussian
+  numerical_aperture: 0.5
+  half_angle_rad: 0.5235987755982988
+  hg_g: 0.0
+  dipole_axis:
+  - 0.0
+  - 0.0
+  - 1.0
+polarization:
+  mode: linear
+  angle_deg: 0.0
+  handedness: 1
+  jones:
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  degree_of_polarization: 0.9802
+display_tint:
+- 1.0
+- 0.08
+- 0.04
+label: Thorlabs CPS635 635 nm collimated elliptical red diode module
+notes: "Thorlabs CPS635: 635 nm, 4.5 mW, 4.5x1.0 mm elliptical @ 2 in, Ø11x40 mm. Linewidth 1 nm est -> lcoh 403 um."

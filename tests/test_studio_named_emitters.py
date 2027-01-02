@@ -10,14 +10,16 @@ def ref(key,gain=1,material=0):
     return dict(material=material,profile=key,revision=d['revision'],gain=gain,filter=[1,1,1])
 
 
-OUTSIDE_RGB = ('studio_calibration_nir850', 'laser_850nm_design', 'laser_365nm_design')
+OUTSIDE_RGB = ('studio_calibration_nir850', 'laser_850nm_design', 'laser_365nm_design',
+               'cps850_850nm_diode', 'l375_375nm_uv_diode')
+NIR_1064 = ('laser_1064nm_YAG', 'jpt_m7_20w_1064nm', 'fiber_1064nm_20w_cutting', 'fiber_1064nm_20w_jpt_m2')
 
 
 def lanes(key):
     """Transport lanes that hold this source's spectrum: 1064 nm is carried by the four-lane plan, which reaches 1.1 um."""
-    if key == 'laser_1064nm_YAG':
+    if key in NIR_1064:
         return [.45,.532,.65,1.064]
-    return [.65,.55,.45,.59,.365,.395,.85,.94] if key in OUTSIDE_RGB else [.45,.55,.65]
+    return [.65,.55,.45,.59,.365,.375,.85,.94] if key in OUTSIDE_RGB else [.45,.55,.65]
 
 
 def scene(reference,wavelengths=None):

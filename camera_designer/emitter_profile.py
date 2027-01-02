@@ -256,6 +256,13 @@ class PhaseState:
     phase_offset_rad:     float          = 0.0
     temporal_coherence_s: float          = 0.0   # 0 = derived from lcoh
 
+    @staticmethod
+    def derived_coherence_length_um(center_um: float, fwhm_um: float) -> float:
+        """Temporal coherence length lambda^2 / FWHM (um) derived from linewidth."""
+        if center_um <= 0.0 or fwhm_um <= 0.0:
+            raise ValueError("center_um and fwhm_um must be positive")
+        return (float(center_um) ** 2) / float(fwhm_um)
+
     @property
     def coherence_time_s(self) -> float:
         if self.temporal_coherence_s > 0.0:
@@ -352,12 +359,22 @@ class AngularDistribution:
     in ``angular_histogram`` as a (n_theta, n_phi) float array.
     """
     model:                    DirectionalModel     = DirectionalModel.LAMBERTIAN
-    beam_waist_um:            float                = 50.0   # GAUSSIAN_BEAM
-    divergence_half_angle_rad: float               = 0.0    # 0 = diffraction-limited
+    beam_waist_um:            float                = 50.0   # GAUSSIAN_BEAM (x / major axis 1/e^2 radius)
+    divergence_half_angle_rad: float               = 0.0    # 0 = diffraction-limited (m2 * lam / (pi * w0))
     center_wavelength_um:     float                = 0.550  # for diffraction calc
     numerical_aperture:       float                = 0.5    # ETENDUE_LIMITED
     half_angle_rad:           float                = math.radians(30.0)  # PROJECTIVE
     hg_g:                     float                = 0.0    # HENYEY_GREENSTEIN
+    # Optional per-axis elliptical, M^2, wavefront, and beam-definition fields
+    # (defaults preserve exact backwards compatibility across T1-T5 CPU & GPU paths)
+    beam_waist_y_um:          float                = 0.0    # 0 = round (equals beam_waist_um)
+    divergence_y_half_angle_rad: float             = 0.0    # 0 = round (equals effective_divergence_rad)
+    m2:                       float                = 1.0    # x / major-axis beam quality M^2 >= 1
+    m2_y:                     float                = 0.0    # 0 = round (equals m2)
+    waist_offset_um:          float                = 0.0    # axial waist offset from emitter face
+    astigmatism_um:           float                = 0.0    # y-waist minus x-waist axial separation
+    beam_definition:          str                  = "1/e2" # "1/e2", "ccd_at_2in", "fwhm", "hard_edge"
+    radial_profile:           str                  = "gaussian"  # "gaussian", "elliptical-gaussian", "top-hat"
     # dipole_axis: unit vector along which the dipole oscillates.
     # Stored as a tuple so the dataclass remains hashable and JSON-serialisable.
     # Default (0,0,1) = z-axis (out-of-plane).  For in-plane: (1,0,0) or (0,1,0).
@@ -366,14 +383,33 @@ class AngularDistribution:
 
     @property
     def effective_divergence_rad(self) -> float:
-        """Far-field half-angle for GAUSSIAN_BEAM (radians)."""
+        """Far-field half-angle for GAUSSIAN_BEAM (radians, x / major axis)."""
         if self.divergence_half_angle_rad > 0.0:
             return self.divergence_half_angle_rad
         w0 = self.beam_waist_um
         lam = self.center_wavelength_um
         if w0 > 0:
-            return lam / (math.pi * w0)
+            return max(1.0, float(self.m2)) * lam / (math.pi * w0)
         return math.radians(1.0)
+
+    @property
+    def effective_divergence_y_rad(self) -> float:
+        """Far-field half-angle on the orthogonal (y / minor) axis (radians)."""
+        if self.divergence_y_half_angle_rad > 0.0:
+            return self.divergence_y_half_angle_rad
+        wy = self.beam_waist_y_um if self.beam_waist_y_um > 0.0 else self.beam_waist_um
+        my = self.m2_y if self.m2_y > 0.0 else max(1.0, float(self.m2))
+        if self.beam_waist_y_um > 0.0 and wy > 0.0:
+            return max(1.0, float(my)) * self.center_wavelength_um / (math.pi * wy)
+        return self.effective_divergence_rad
+
+    def radiance_weight_anisotropic(self, theta_x: float, theta_y: float) -> float:
+        """Relative angular weight for elliptical / per-axis Gaussian beams."""
+        if self.model == DirectionalModel.GAUSSIAN_BEAM:
+            tx = max(self.effective_divergence_rad, 1e-30)
+            ty = max(self.effective_divergence_y_rad, 1e-30)
+            return math.exp(-2.0 * ((theta_x / tx) ** 2 + (theta_y / ty) ** 2))
+        return self.radiance_weight(math.cos(math.hypot(theta_x, theta_y)))
 
     def radiance_weight(self, cos_theta: float) -> float:
         """Relative emission weight at polar angle θ from the surface normal.
@@ -464,6 +500,22 @@ class AngularDistribution:
             "hg_g":                      self.hg_g,
             "dipole_axis":               list(self.dipole_axis),
         }
+        if self.beam_waist_y_um > 0.0:
+            d["beam_waist_y_um"] = self.beam_waist_y_um
+        if self.divergence_y_half_angle_rad > 0.0:
+            d["divergence_y_half_angle_rad"] = self.divergence_y_half_angle_rad
+        if self.m2 != 1.0:
+            d["m2"] = self.m2
+        if self.m2_y > 0.0:
+            d["m2_y"] = self.m2_y
+        if self.waist_offset_um != 0.0:
+            d["waist_offset_um"] = self.waist_offset_um
+        if self.astigmatism_um != 0.0:
+            d["astigmatism_um"] = self.astigmatism_um
+        if self.beam_definition != "1/e2":
+            d["beam_definition"] = self.beam_definition
+        if self.radial_profile != "gaussian":
+            d["radial_profile"] = self.radial_profile
         if self.angular_histogram is not None:
             d["angular_histogram"] = self.angular_histogram.tolist()
         return d
@@ -476,15 +528,23 @@ class AngularDistribution:
         raw_axis = d.get("dipole_axis", [0.0, 0.0, 1.0])
         axis = (float(raw_axis[0]), float(raw_axis[1]), float(raw_axis[2]))
         return cls(
-            model                     = DirectionalModel(d.get("model", "lambertian")),
-            beam_waist_um             = float(d.get("beam_waist_um",             50.0)),
-            divergence_half_angle_rad = float(d.get("divergence_half_angle_rad", 0.0)),
-            center_wavelength_um      = float(d.get("center_wavelength_um",      0.550)),
-            numerical_aperture        = float(d.get("numerical_aperture",        0.5)),
-            half_angle_rad            = float(d.get("half_angle_rad",            math.radians(30.0))),
-            hg_g                      = float(d.get("hg_g",                      0.0)),
-            dipole_axis               = axis,
-            angular_histogram         = hist,
+            model                       = DirectionalModel(d.get("model", "lambertian")),
+            beam_waist_um               = float(d.get("beam_waist_um",               50.0)),
+            divergence_half_angle_rad   = float(d.get("divergence_half_angle_rad",   0.0)),
+            center_wavelength_um        = float(d.get("center_wavelength_um",        0.550)),
+            numerical_aperture          = float(d.get("numerical_aperture",          0.5)),
+            half_angle_rad              = float(d.get("half_angle_rad",              math.radians(30.0))),
+            hg_g                        = float(d.get("hg_g",                        0.0)),
+            beam_waist_y_um             = float(d.get("beam_waist_y_um",             0.0)),
+            divergence_y_half_angle_rad = float(d.get("divergence_y_half_angle_rad", 0.0)),
+            m2                          = float(d.get("m2",                          1.0)),
+            m2_y                        = float(d.get("m2_y",                        0.0)),
+            waist_offset_um             = float(d.get("waist_offset_um",             0.0)),
+            astigmatism_um              = float(d.get("astigmatism_um",              0.0)),
+            beam_definition             = str(d.get("beam_definition",               "1/e2")),
+            radial_profile              = str(d.get("radial_profile",                "gaussian")),
+            dipole_axis                 = axis,
+            angular_histogram           = hist,
         )
 
 
@@ -1353,6 +1413,174 @@ EMITTER_CATALOG: Dict[str, EmitterProfile] = {
             degree_of_polarization=1.0),
         display_tint=(0.2, 1.0, 0.3),
         notes="Left-circularly polarised 532 nm DPSS laser.",
+    ),
+
+    # ── Datasheet-sourced instrument-catalog lasers (GEMINI_LASER_REPORT) ─
+    # Coherence length is strictly derived from linewidth: lcoh = lambda^2 / FWHM.
+
+    "cps635_635nm_diode": EmitterProfile(
+        name="cps635_635nm_diode",
+        label="Thorlabs CPS635 635 nm collimated elliptical red diode module",
+        spectral=SpectralDistribution(
+            model=SpectralModel.GAUSSIAN, center_um=0.635, sigma_um=0.001 / 2.35482,
+            fwhm_um=0.001, radiant_exitance=0.0045),
+        phase=PhaseState(
+            model=CoherenceModel.PARTIAL,
+            coherence_length_um=PhaseState.derived_coherence_length_um(0.635, 0.001)),
+        directional=AngularDistribution(
+            model=DirectionalModel.GAUSSIAN_BEAM,
+            beam_waist_um=2250.0, beam_waist_y_um=500.0,
+            divergence_half_angle_rad=0.00025, divergence_y_half_angle_rad=0.00075,
+            center_wavelength_um=0.635, m2=1.2, m2_y=1.2, astigmatism_um=5.0,
+            beam_definition="ccd_at_2in", radial_profile="elliptical-gaussian"),
+        polarization=PolarizationState(
+            mode=PolarizationMode.LINEAR, angle_deg=0.0, degree_of_polarization=0.9802),
+        display_tint=(1.0, 0.08, 0.04),
+        notes="Thorlabs CPS635: 635 nm, 4.5 mW, 4.5x1.0 mm elliptical @ 2 in, Ø11x40 mm. Linewidth 1 nm est -> lcoh 403 um.",
+    ),
+
+    "cps532_532nm_dpss": EmitterProfile(
+        name="cps532_532nm_dpss",
+        label="Thorlabs CPS532 532 nm collimated DPSS green module (4 dB PER)",
+        spectral=SpectralDistribution(
+            model=SpectralModel.GAUSSIAN, center_um=0.532, sigma_um=0.000235 / 2.35482,
+            fwhm_um=0.000235, radiant_exitance=0.0045),
+        phase=PhaseState(
+            model=CoherenceModel.COHERENT,
+            coherence_length_um=PhaseState.derived_coherence_length_um(0.532, 0.000235)),
+        directional=AngularDistribution(
+            model=DirectionalModel.GAUSSIAN_BEAM,
+            beam_waist_um=1750.0, beam_waist_y_um=1750.0,
+            divergence_half_angle_rad=0.00025, divergence_y_half_angle_rad=0.00025,
+            center_wavelength_um=0.532, m2=1.2, m2_y=1.2,
+            beam_definition="ccd_at_2in", radial_profile="gaussian"),
+        polarization=PolarizationState(
+            mode=PolarizationMode.LINEAR, angle_deg=0.0, degree_of_polarization=0.4305),
+        display_tint=(0.2, 1.0, 0.2),
+        notes="Thorlabs CPS532: 532 nm DPSS, 4.5 mW, Ø3.5 mm @ 2 in, <0.5 mrad full (0.25 mrad half), 4 dB PER (DoP 0.431), Ø11x72.8 mm, 250 mA.",
+    ),
+
+    "cps450_450nm_diode": EmitterProfile(
+        name="cps450_450nm_diode",
+        label="Thorlabs CPS450 450 nm collimated elliptical blue diode module",
+        spectral=SpectralDistribution(
+            model=SpectralModel.GAUSSIAN, center_um=0.450, sigma_um=0.00118 / 2.35482,
+            fwhm_um=0.00118, radiant_exitance=0.0045),
+        phase=PhaseState(
+            model=CoherenceModel.PARTIAL,
+            coherence_length_um=PhaseState.derived_coherence_length_um(0.450, 0.00118)),
+        directional=AngularDistribution(
+            model=DirectionalModel.GAUSSIAN_BEAM,
+            beam_waist_um=1600.0, beam_waist_y_um=500.0,
+            divergence_half_angle_rad=0.00045, divergence_y_half_angle_rad=0.00075,
+            center_wavelength_um=0.450, m2=1.3, m2_y=1.3, astigmatism_um=5.0,
+            beam_definition="ccd_at_2in", radial_profile="elliptical-gaussian"),
+        polarization=PolarizationState(
+            mode=PolarizationMode.LINEAR, angle_deg=0.0, degree_of_polarization=0.9937),
+        display_tint=(0.2, 0.3, 1.0),
+        notes="Thorlabs CPS450: 450 nm, 4.5 mW, 3.2x1.0 mm elliptical @ 2 in, 1.5 mrad full (0.75 mrad half minor), 25 dB PER (DoP 0.994), Ø11x40 mm, 105-150 mA.",
+    ),
+
+    "cps850_850nm_diode": EmitterProfile(
+        name="cps850_850nm_diode",
+        label="Thorlabs CPS850 850 nm collimated elliptical IR diode module",
+        spectral=SpectralDistribution(
+            model=SpectralModel.GAUSSIAN, center_um=0.850, sigma_um=0.001 / 2.35482,
+            fwhm_um=0.001, radiant_exitance=0.0035),
+        phase=PhaseState(
+            model=CoherenceModel.PARTIAL,
+            coherence_length_um=PhaseState.derived_coherence_length_um(0.850, 0.001)),
+        directional=AngularDistribution(
+            model=DirectionalModel.GAUSSIAN_BEAM,
+            beam_waist_um=2250.0, beam_waist_y_um=600.0,
+            divergence_half_angle_rad=0.00030, divergence_y_half_angle_rad=0.00070,
+            center_wavelength_um=0.850, m2=1.2, m2_y=1.2, astigmatism_um=5.0,
+            beam_definition="ccd_at_2in", radial_profile="elliptical-gaussian"),
+        polarization=PolarizationState(
+            mode=PolarizationMode.LINEAR, angle_deg=0.0, degree_of_polarization=0.9875),
+        display_tint=(0.65, 0.12, 0.05),
+        notes="Thorlabs CPS850: 850 nm, 3.5 mW, 4.5x1.2 mm elliptical @ 2 in, 22 dB PER (DoP 0.9875), Ø11x40 mm, 25/50 mA.",
+    ),
+
+    "l375_375nm_uv_diode": EmitterProfile(
+        name="l375_375nm_uv_diode",
+        label="Thorlabs L375P020MLD 375 nm UV diode laser (collimated carrier)",
+        spectral=SpectralDistribution(
+            model=SpectralModel.GAUSSIAN, center_um=0.375, sigma_um=0.001 / 2.35482,
+            fwhm_um=0.001, radiant_exitance=0.020),
+        phase=PhaseState(
+            model=CoherenceModel.PARTIAL,
+            coherence_length_um=PhaseState.derived_coherence_length_um(0.375, 0.001)),
+        directional=AngularDistribution(
+            model=DirectionalModel.GAUSSIAN_BEAM,
+            beam_waist_um=1500.0, beam_waist_y_um=500.0,
+            divergence_half_angle_rad=0.00040, divergence_y_half_angle_rad=0.00090,
+            center_wavelength_um=0.375, m2=1.4, m2_y=1.4, astigmatism_um=10.0,
+            beam_definition="1/e2", radial_profile="elliptical-gaussian"),
+        polarization=PolarizationState(
+            mode=PolarizationMode.LINEAR, angle_deg=0.0, degree_of_polarization=0.9802),
+        display_tint=(0.55, 0.05, 1.0),
+        notes="Thorlabs L375P020MLD bare diode ref: 375 nm, 20 mW, ~45 mA thresh / 60 mA op. Collimated beam size/spread are estimates.",
+    ),
+
+    "jpt_m7_20w_1064nm": EmitterProfile(
+        name="jpt_m7_20w_1064nm",
+        label="JPT YDFLP-E2-20-M7-S-R 20 W 1064 nm MOPA fiber laser (M^2 < 1.4)",
+        spectral=SpectralDistribution(
+            model=SpectralModel.GAUSSIAN, center_um=1.064, sigma_um=0.015 / 2.35482,
+            fwhm_um=0.015, radiant_exitance=20.0),
+        phase=PhaseState(
+            model=CoherenceModel.PARTIAL,
+            coherence_length_um=PhaseState.derived_coherence_length_um(1.064, 0.015)),
+        directional=AngularDistribution(
+            model=DirectionalModel.GAUSSIAN_BEAM,
+            beam_waist_um=3500.0, beam_waist_y_um=3500.0,
+            divergence_half_angle_rad=0.00020, divergence_y_half_angle_rad=0.00020,
+            center_wavelength_um=1.064, m2=1.4, m2_y=1.4,
+            beam_definition="1/e2", radial_profile="gaussian"),
+        polarization=PolarizationState(
+            mode=PolarizationMode.UNPOLARIZED, degree_of_polarization=0.0),
+        display_tint=(0.8, 0.25, 0.0),
+        notes="JPT YDFLP-E2-20-M7-S-R: 1064 nm, >20 W, Ø7.0 mm beam, M^2 < 1.4, <15 nm FWHM -> lcoh 75.5 um, random polarization, 1-4000 kHz.",
+    ),
+
+    "fiber_1064nm_20w_cutting": EmitterProfile(
+        name="fiber_1064nm_20w_cutting",
+        label="1064 nm 20 W armored fiber face (200 um, NA 0.22, cutting-only)",
+        spectral=SpectralDistribution(
+            model=SpectralModel.GAUSSIAN, center_um=1.064, sigma_um=0.015 / 2.35482,
+            fwhm_um=0.015, radiant_exitance=20.0),
+        phase=PhaseState(
+            model=CoherenceModel.PARTIAL,
+            coherence_length_um=PhaseState.derived_coherence_length_um(1.064, 0.015)),
+        directional=AngularDistribution(
+            model=DirectionalModel.ETENDUE_LIMITED,
+            beam_waist_um=100.0, numerical_aperture=0.22,
+            center_wavelength_um=1.064, radial_profile="top-hat"),
+        polarization=PolarizationState(
+            mode=PolarizationMode.UNPOLARIZED, degree_of_polarization=0.0),
+        display_tint=(0.85, 0.25, 0.05),
+        notes="200/220 um NA 0.22 armored fiber face for CPS532 work-tool adapter (cutting-only; 11.8 mrad 86.5% / 13.6 mrad max exit half-angle).",
+    ),
+
+    "fiber_1064nm_20w_jpt_m2": EmitterProfile(
+        name="fiber_1064nm_20w_jpt_m2",
+        label="1064 nm 20 W armored fiber face (25 um LMA, NA 0.08, JPT M^2-matched)",
+        spectral=SpectralDistribution(
+            model=SpectralModel.GAUSSIAN, center_um=1.064, sigma_um=0.015 / 2.35482,
+            fwhm_um=0.015, radiant_exitance=20.0),
+        phase=PhaseState(
+            model=CoherenceModel.PARTIAL,
+            coherence_length_um=PhaseState.derived_coherence_length_um(1.064, 0.015)),
+        directional=AngularDistribution(
+            model=DirectionalModel.GAUSSIAN_BEAM,
+            beam_waist_um=12.5, divergence_half_angle_rad=math.asin(0.08),
+            numerical_aperture=0.08, center_wavelength_um=1.064, m2=1.4,
+            radial_profile="gaussian"),
+        polarization=PolarizationState(
+            mode=PolarizationMode.UNPOLARIZED, degree_of_polarization=0.0),
+        display_tint=(0.85, 0.30, 0.05),
+        notes="25 um LMA NA 0.08 armored fiber face preserving JPT M7 M^2<1.4 beam quality (<0.7 mrad exit half-angle, clears 60 um snoot).",
     ),
 
     # ── Fibres ────────────────────────────────────────────────────────────

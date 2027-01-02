@@ -1,0 +1,50 @@
+name: cps450_450nm_diode
+spectral:
+  model: gaussian
+  temperature_K: 6500.0
+  center_um: 0.45
+  sigma_um: 0.0005010998717524057
+  fwhm_um: 0.00118
+  wavelengths_um: []
+  weights: []
+  radiant_exitance: 0.0045
+phase:
+  model: partial
+  coherence_length_um: 171.61016949152543
+  phase_offset_rad: 0.0
+  temporal_coherence_s: 0.0
+directional:
+  model: gaussian_beam
+  beam_waist_um: 1600.0
+  beam_waist_y_um: 500.0
+  divergence_half_angle_rad: 0.00045
+  divergence_y_half_angle_rad: 0.00075
+  center_wavelength_um: 0.45
+  m2: 1.3
+  m2_y: 1.3
+  astigmatism_um: 5.0
+  beam_definition: ccd_at_2in
+  radial_profile: elliptical-gaussian
+  numerical_aperture: 0.5
+  half_angle_rad: 0.5235987755982988
+  hg_g: 0.0
+  dipole_axis:
+  - 0.0
+  - 0.0
+  - 1.0
+polarization:
+  mode: linear
+  angle_deg: 0.0
+  handedness: 1
+  jones:
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  degree_of_polarization: 0.9937
+display_tint:
+- 0.2
+- 0.3
+- 1.0
+label: Thorlabs CPS450 450 nm collimated elliptical blue diode module
+notes: "Thorlabs CPS450: 450 nm, 4.5 mW, 3.2x1.0 mm elliptical @ 2 in, 1.5 mrad full (0.75 mrad half minor), 25 dB PER (DoP 0.994), Ø11x40 mm, 105-150 mA."

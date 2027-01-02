@@ -49,15 +49,26 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         wide = transport == 'fixed:8' and config.get("beam_bands") is not None
         lo, hi = (min(wavelengths), max(wavelengths)) if wide else (.38, .75)
         # The work-head diagram has three visible lines and a fourth
-        # coincident spectral lane for the three polished fiber ends.
-        # Accept only the exact catalogue plan on the four-lane beam job.
+        # coincident spectral lane for the three polished fiber ends; a single-
+        # line 1064 nm beam job (e.g. armored fiber adapter T2 verification)
+        # runs on fixed:1 with broadband_lanes=0.
+        _1064_profiles = ('laser_1064nm_YAG', 'jpt_m7_20w_1064nm',
+                          'fiber_1064nm_20w_cutting', 'fiber_1064nm_20w_jpt_m2')
         if transport == 'fixed:4' and config.get('beam_bands') == {'broadband_lanes': 0}:
             from .studio_named_emitters import source_band_plan
             records=config['fixtures']['emitter_profiles']['records']
             lines,_=source_band_plan(records,broadband_lanes=0)
             if len(lines)!=4 or not np.array_equal(selected,lines) or not any(
-                    r['profile']=='laser_1064nm_YAG' for r in records):
+                    r['profile'] in _1064_profiles for r in records):
                 raise ValueError('Four-line diagram needs its named source wavelengths')
+            lo,hi=.38,1.064
+        elif transport == 'fixed:1' and config.get('beam_bands') == {'broadband_lanes': 0}:
+            from .studio_named_emitters import source_band_plan
+            records=config['fixtures']['emitter_profiles']['records']
+            lines,_=source_band_plan(records,broadband_lanes=0)
+            if len(lines)!=1 or not np.array_equal(selected,lines) or not records or not all(
+                    r['profile'] in _1064_profiles for r in records):
+                raise ValueError('Single-line 1064 nm job needs a named 1064 nm source profile')
             lo,hi=.38,1.064
         elif transport != 'fixed:3' and not wide:
             raise ValueError('Unsupported native wavelength override')

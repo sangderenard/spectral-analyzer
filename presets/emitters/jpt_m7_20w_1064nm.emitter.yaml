@@ -1,0 +1,49 @@
+name: jpt_m7_20w_1064nm
+spectral:
+  model: gaussian
+  temperature_K: 6500.0
+  center_um: 1.064
+  sigma_um: 0.006369913623971259
+  fwhm_um: 0.015
+  wavelengths_um: []
+  weights: []
+  radiant_exitance: 20.0
+phase:
+  model: partial
+  coherence_length_um: 75.47306666666667
+  phase_offset_rad: 0.0
+  temporal_coherence_s: 0.0
+directional:
+  model: gaussian_beam
+  beam_waist_um: 3500.0
+  beam_waist_y_um: 3500.0
+  divergence_half_angle_rad: 0.0002
+  divergence_y_half_angle_rad: 0.0002
+  center_wavelength_um: 1.064
+  m2: 1.4
+  m2_y: 1.4
+  beam_definition: 1/e2
+  radial_profile: gaussian
+  numerical_aperture: 0.5
+  half_angle_rad: 0.5235987755982988
+  hg_g: 0.0
+  dipole_axis:
+  - 0.0
+  - 0.0
+  - 1.0
+polarization:
+  mode: unpolarized
+  angle_deg: 0.0
+  handedness: 1
+  jones:
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  degree_of_polarization: 0.0
+display_tint:
+- 0.8
+- 0.25
+- 0.0
+label: JPT YDFLP-E2-20-M7-S-R 20 W 1064 nm MOPA fiber laser (M^2 < 1.4)
+notes: "JPT YDFLP-E2-20-M7-S-R: 1064 nm, >20 W, Ø7.0 mm beam, M^2 < 1.4, <15 nm FWHM -> lcoh 75.5 um, random polarization, 1-4000 kHz."

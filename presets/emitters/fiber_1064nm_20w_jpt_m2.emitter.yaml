@@ -1,0 +1,45 @@
+name: fiber_1064nm_20w_jpt_m2
+spectral:
+  model: gaussian
+  temperature_K: 6500.0
+  center_um: 1.064
+  sigma_um: 0.006369913623971259
+  fwhm_um: 0.015
+  wavelengths_um: []
+  weights: []
+  radiant_exitance: 20.0
+phase:
+  model: partial
+  coherence_length_um: 75.47306666666667
+  phase_offset_rad: 0.0
+  temporal_coherence_s: 0.0
+directional:
+  model: gaussian_beam
+  beam_waist_um: 12.5
+  divergence_half_angle_rad: 0.08008568621417965
+  center_wavelength_um: 1.064
+  m2: 1.4
+  numerical_aperture: 0.08
+  half_angle_rad: 0.08008568621417965
+  radial_profile: gaussian
+  hg_g: 0.0
+  dipole_axis:
+  - 0.0
+  - 0.0
+  - 1.0
+polarization:
+  mode: unpolarized
+  angle_deg: 0.0
+  handedness: 1
+  jones:
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  degree_of_polarization: 0.0
+display_tint:
+- 0.85
+- 0.3
+- 0.05
+label: 1064 nm 20 W armored fiber face (25 um LMA, NA 0.08, JPT M^2-matched)
+notes: 25 um LMA NA 0.08 armored fiber face preserving JPT M7 M^2<1.4 beam quality (<0.7 mrad exit half-angle, clears 60 um snoot).

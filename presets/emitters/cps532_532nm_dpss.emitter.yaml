@@ -1,0 +1,49 @@
+name: cps532_532nm_dpss
+spectral:
+  model: gaussian
+  temperature_K: 6500.0
+  center_um: 0.532
+  sigma_um: 9.97953134422164e-05
+  fwhm_um: 0.000235
+  wavelengths_um: []
+  weights: []
+  radiant_exitance: 0.0045
+phase:
+  model: coherent
+  coherence_length_um: 1204.3574468085107
+  phase_offset_rad: 0.0
+  temporal_coherence_s: 0.0
+directional:
+  model: gaussian_beam
+  beam_waist_um: 1750.0
+  beam_waist_y_um: 1750.0
+  divergence_half_angle_rad: 0.00025
+  divergence_y_half_angle_rad: 0.00025
+  center_wavelength_um: 0.532
+  m2: 1.2
+  m2_y: 1.2
+  beam_definition: ccd_at_2in
+  radial_profile: gaussian
+  numerical_aperture: 0.5
+  half_angle_rad: 0.5235987755982988
+  hg_g: 0.0
+  dipole_axis:
+  - 0.0
+  - 0.0
+  - 1.0
+polarization:
+  mode: linear
+  angle_deg: 0.0
+  handedness: 1
+  jones:
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  degree_of_polarization: 0.4305
+display_tint:
+- 0.2
+- 1.0
+- 0.2
+label: Thorlabs CPS532 532 nm collimated DPSS green module (4 dB PER)
+notes: "Thorlabs CPS532: 532 nm DPSS, 4.5 mW, Ø3.5 mm @ 2 in, <0.5 mrad full (0.25 mrad half), 4 dB PER (DoP 0.431), Ø11x72.8 mm, 250 mA."

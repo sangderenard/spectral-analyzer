@@ -1,0 +1,50 @@
+name: cps850_850nm_diode
+spectral:
+  model: gaussian
+  temperature_K: 6500.0
+  center_um: 0.85
+  sigma_um: 0.0004246609082647506
+  fwhm_um: 0.001
+  wavelengths_um: []
+  weights: []
+  radiant_exitance: 0.0035
+phase:
+  model: partial
+  coherence_length_um: 722.5
+  phase_offset_rad: 0.0
+  temporal_coherence_s: 0.0
+directional:
+  model: gaussian_beam
+  beam_waist_um: 2250.0
+  beam_waist_y_um: 600.0
+  divergence_half_angle_rad: 0.0003
+  divergence_y_half_angle_rad: 0.0007
+  center_wavelength_um: 0.85
+  m2: 1.2
+  m2_y: 1.2
+  astigmatism_um: 5.0
+  beam_definition: ccd_at_2in
+  radial_profile: elliptical-gaussian
+  numerical_aperture: 0.5
+  half_angle_rad: 0.5235987755982988
+  hg_g: 0.0
+  dipole_axis:
+  - 0.0
+  - 0.0
+  - 1.0
+polarization:
+  mode: linear
+  angle_deg: 0.0
+  handedness: 1
+  jones:
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  degree_of_polarization: 0.9875
+display_tint:
+- 0.65
+- 0.12
+- 0.05
+label: Thorlabs CPS850 850 nm collimated elliptical IR diode module
+notes: "Thorlabs CPS850: 850 nm, 3.5 mW, 4.5x1.2 mm elliptical @ 2 in, 22 dB PER (DoP 0.9875), Ø11x40 mm, 25/50 mA."

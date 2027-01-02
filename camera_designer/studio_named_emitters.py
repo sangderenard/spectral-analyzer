@@ -15,7 +15,7 @@ KEYS=('fluorescent_cool_white','fluorescent_warm_white','led_cool_white','led_wa
       'laser_633nm_HeNe','laser_532nm_green','laser_405nm_violet',
       'laser_450nm_blue','laser_488nm_cyan','laser_594nm_amber','laser_650nm_red',
       'studio_calibration_nir850','sodium_vapor_hps','tungsten_3200k',
-      'laser_850nm_design','laser_365nm_design')
+      'laser_850nm_design','laser_365nm_design','laser_1064nm_YAG')
 
 
 def filter_transmission(filter_rgb,wavelengths_nm):
@@ -34,6 +34,8 @@ def named_emitter(key, *, temperature_k=None):
             or temperature_k <= 0):
         raise ValueError('filament temperature requires a positive kelvin value on a tungsten emitter')
     wavelengths=np.arange(380.,901. if key=='studio_calibration_nir850' else 751.,1.)
+    if key=='laser_1064nm_YAG':
+        wavelengths=np.arange(350.,1101.,1.)
     if key in ('laser_850nm_design','laser_365nm_design'):
         # Retain both sides of the spectral line, including outside the observer.
         wavelengths=np.arange(350.,901.,1.)
@@ -152,6 +154,8 @@ def transport_band_edges(wavelengths_um):
         return np.argsort(grid),DichroicPrismBack.transport_edges()[1]
     order=np.argsort(grid);ordered=grid[order]
     lo,hi=((350.,1000.) if len(grid)==8 else (380.,900.) if len(grid)==4 else (380.,750.))
+    if len(grid)==4 and ordered[-1]==1064.:
+        hi=1100.
     edges=np.r_[min(lo,ordered[0]),(ordered[:-1]+ordered[1:])*.5,max(hi,ordered[-1])]
     return order,edges
 

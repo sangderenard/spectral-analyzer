@@ -330,7 +330,7 @@ class LightBake:
         clear = body | (pbr[np.asarray(fixture["material_ids"], np.int64), 5] > 0.)
         return fixture, triangles, body, clear
 
-    def surfaces(self, name):
+    def surfaces(self, name, *, omit_roles=()):
         """What the view sees of the traced scene: depth_m along the view (infinite where nothing is), normal,
         albedo and material per pixel. Drawn once per view and kept beside its film. Glass and volume bodies are seen
         through, as lenses and prisms are: the light inside is drawn where it flies, not bent on its way to the eye."""
@@ -343,6 +343,11 @@ class LightBake:
                 self._seen = {name: {key: saved[key] for key in saved.files}}
             return self._seen[name]
         fixture, triangles, _, clear = self.fixtures()
+        # A diagram cutaway changes only the hardware raster, never the optical scene.
+        if omit_roles:
+            for part in self.meta["notes"]["parts"]:
+                if part["role"] in omit_roles:
+                    clear[part["start"]:part["start"] + part["count"]] = True
         seen = _raster(camera, triangles[~clear])
         pbr = np.asarray(fixture["pbr"], np.float32).reshape(-1, 16)
         material = np.asarray(fixture["material_ids"], np.int64)[~clear]

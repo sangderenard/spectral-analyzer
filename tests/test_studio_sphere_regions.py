@@ -86,6 +86,10 @@ def test_region_validation_does_not_infer_identity_or_ignore_material_variation(
 
 
 def test_budget_counts_actual_triangles_not_analytic_metadata_records():
+    large=dict(input_triangles=1120000,packed_triangles=1120000,sphere_count=0,policy="mesh")
+    assert geometry_statistics(**large,budget=1120000)["effective_triangles"]==1120000
+    with pytest.raises(ValueError,match="Scene needs"):
+        geometry_statistics(**large,budget=1119999)
     stats=geometry_statistics(input_triangles=90000,packed_triangles=1009,sphere_count=9,policy='exact',budget=1000)
     assert stats['effective_triangles']==1000 and stats['analytic_spheres']==9
     with pytest.raises(ValueError,match='Scene needs 1001 triangles'):

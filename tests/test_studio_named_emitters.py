@@ -13,8 +13,15 @@ def ref(key,gain=1,material=0):
 OUTSIDE_RGB = ('studio_calibration_nir850', 'laser_850nm_design', 'laser_365nm_design')
 
 
+def lanes(key):
+    """Transport lanes that hold this source's spectrum: 1064 nm is carried by the four-lane plan, which reaches 1.1 um."""
+    if key == 'laser_1064nm_YAG':
+        return [.45,.532,.65,1.064]
+    return [.65,.55,.45,.59,.365,.395,.85,.94] if key in OUTSIDE_RGB else [.45,.55,.65]
+
+
 def scene(reference,wavelengths=None):
-    wavelengths=wavelengths or ([.65,.55,.45,.59,.365,.395,.85,.94] if reference['profile'] in OUTSIDE_RGB else [.45,.55,.65])
+    wavelengths=wavelengths or lanes(reference['profile'])
     empty=(np.zeros((0,16),np.float32),np.zeros((0,16),np.float32),np.zeros((0,12),np.float32),np.zeros((0,3,3),np.float32),np.zeros((0,8),np.float32),{},(np.zeros(3),np.ones(3)),np.zeros((0,12),np.float32))
     v=np.array([[[0,0,0],[.1,0,0],[0,.1,0]]],np.float32);p=np.zeros((1,16),np.float32);p[0,:3]=1;p[0,3]=1;p[0,6]=1.5;p[0,7]=1
     return append_saved_studio_mesh_to_gpu_scene(empty,v,[0],p,scale_m=1,center_m=[0,0,0],wavelengths_um=wavelengths,emitter_profiles={'version':1,'records':[reference]})
@@ -23,7 +30,7 @@ def scene(reference,wavelengths=None):
 @pytest.mark.parametrize('key',KEYS)
 def test_original_named_source_reaches_native_emission_bands_without_rgb_substitution(key):
     definition,_=named_emitter(key);source=ref(key);s=scene(source)
-    wavelengths=[.65,.55,.45,.59,.365,.395,.85,.94] if key in OUTSIDE_RGB else [.45,.55,.65]
+    wavelengths=lanes(key)
     mid=s[1][0,14:15].view(np.uint32)[0];bands=s[2].reshape(-1,32,12)[mid,:len(wavelengths)]
     np.testing.assert_allclose(bands[:,5],transport_band_power(definition,wavelengths),rtol=1e-5,atol=1e-30)
     assert s[0][0,15:16].view(np.uint32)[0]&1
@@ -78,13 +85,13 @@ def test_source_power_is_preserved_without_pdf_height_dimming():
     assert transport_band_power(d,[.45,.55,.65]).sum()==pytest.approx(3)
     for key in KEYS:
         definition,_=named_emitter(key)
-        wavelengths = [.65,.55,.45,.59,.365,.395,.85,.94] if key in OUTSIDE_RGB else [.45,.55,.65]
+        wavelengths = lanes(key)
         assert transport_band_power(definition,wavelengths).sum()==pytest.approx(len(wavelengths))
 
 @pytest.mark.parametrize('key',KEYS)
 def test_original_native_triangle_emitter_samples_named_power(key):
     from camera_designer.studio_native_emitters import native_emissive_sources
-    wavelengths=[.65,.55,.45,.59,.365,.395,.85,.94] if key in OUTSIDE_RGB else [.45,.55,.65]
+    wavelengths=lanes(key)
     s=scene(ref(key));roots=native_emissive_sources(s,wavelengths,ray_budget=30)
     assert len(roots)>=3 and np.isfinite(roots).all()
     # Same authored triangle area and source gain for every profile; changing

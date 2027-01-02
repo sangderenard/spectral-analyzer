@@ -48,7 +48,20 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
         # within the same spectral range as the eight-channel camera.
         wide = transport == 'fixed:8' and config.get("beam_bands") is not None
         lo, hi = (min(wavelengths), max(wavelengths)) if wide else (.38, .75)
-        if ((transport != 'fixed:3' and not wide) or selected.ndim != 1
+        # The work-head diagram has three visible lines and a fourth
+        # coincident spectral lane for the three polished fiber ends.
+        # Accept only the exact catalogue plan on the four-lane beam job.
+        if transport == 'fixed:4' and config.get('beam_bands') == {'broadband_lanes': 0}:
+            from .studio_named_emitters import source_band_plan
+            records=config['fixtures']['emitter_profiles']['records']
+            lines,_=source_band_plan(records,broadband_lanes=0)
+            if len(lines)!=4 or not np.array_equal(selected,lines) or not any(
+                    r['profile']=='laser_1064nm_YAG' for r in records):
+                raise ValueError('Four-line diagram needs its named source wavelengths')
+            lo,hi=.38,1.064
+        elif transport != 'fixed:3' and not wide:
+            raise ValueError('Unsupported native wavelength override')
+        if (selected.ndim != 1
                 or (wide and len(selected) != 8)
                 or not 1 <= len(selected) <= MAX_TRANSPORT_BANDS or
                 not np.isfinite(selected).all() or np.any(selected < lo) or

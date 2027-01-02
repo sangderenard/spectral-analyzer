@@ -465,7 +465,7 @@ def _raster_overhead(plane, triangles_m):
     W, H = plane.width, plane.height
     (x0, x1), (z0, z1) = plane.x_m, plane.z_m
     depth, index = np.full((H, W), np.inf), np.full((H, W), -1, np.int64)
-    corner = np.asarray(triangles_m, np.float64)
+    corner = plane.local(triangles_m)
     U, V = (corner[..., 0] - x0) / (x1 - x0) * W, (corner[..., 2] - z0) / (z1 - z0) * H
     for i, (u, v, y) in enumerate(zip(U, V, corner[..., 1])):
         left, right = max(int(np.floor(u.min())), 0), min(int(np.ceil(u.max())) + 1, W)

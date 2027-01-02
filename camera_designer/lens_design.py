@@ -25,7 +25,7 @@ from .glass_catalog import C_LINE_UM, D_LINE_UM, F_LINE_UM
 from .lens_prescription import Prescription, Surface
 
 __all__ = ["DesignTargets", "Variables", "optimise", "evaluate", "paraxial", "set_aperture",
-           "PROJECTION_HEIGHT", "fit_semi_diameters"]
+           "PROJECTION_HEIGHT", "fit_semi_diameters", "damped_fit", "fit_systems"]
 
 WAVELENGTHS_UM = (F_LINE_UM, D_LINE_UM, C_LINE_UM)
 
@@ -327,16 +327,47 @@ def optimise(p: Prescription, t: DesignTargets, v: Variables, *, iterations: int
         r = evaluate(trial, t)
         return r, trial
 
+    def step(x,j):
+        return 1e-6 * max(1.0, abs(x[j])) if j < len(v.curvatures) else 1e-7 * max(1.0, abs(x[j]) * 1e3)
+    best = damped_fit(x, merit_of, step, iterations=iterations, log=log, key=p.key,
+                      invalid="the starting form has no positive focal length")
+    return fit_semi_diameters(best, t)
+
+
+def damped_fit(x, merit_of, increment, *, solve=np.linalg.solve, **options):
+    """Run the designer using a local linear solver."""
+    steps = fit_systems(x,merit_of,increment,**options)
+    try:
+        system = next(steps)
+        while True:
+            try:
+                result = solve(*system)
+            except np.linalg.LinAlgError as error:
+                system = steps.throw(error)
+            else:
+                system = steps.send(result)
+    except StopIteration as done:
+        return done.value
+
+
+def fit_systems(x, merit_of, increment, *, iterations, log=None, key="fit", invalid="invalid starting form",
+                accepted=None):
+    """Yield each damped system and receive its correction from the caller.
+    The optional observer sees the initial form and each accepted form only.
+    A rejected trial returns (None, None).
+    The caller supplies the physical perturbation for each design variable."""
     r, best = merit_of(x)
     if r is None:
-        raise ValueError(f"{p.key}: the starting form has no positive focal length")
+        raise ValueError(f"{key}: {invalid}")
     phi = float(r @ r)
+    if accepted is not None:
+        accepted(0,best)
     lam = 1e-3
     for it in range(iterations):
         J = np.empty((r.size, x.size))
         ok = True
         for j in range(x.size):
-            step = 1e-6 * max(1.0, abs(x[j])) if j < len(v.curvatures) else 1e-7 * max(1.0, abs(x[j]) * 1e3)
+            step = increment(x,j)
             xj = x.copy(); xj[j] += step
             rj, _ = merit_of(xj)
             if rj is None or rj.size != r.size:
@@ -352,23 +383,24 @@ def optimise(p: Prescription, t: DesignTargets, v: Variables, *, iterations: int
         improved = False
         for _ in range(8):
             try:
-                dx = -np.linalg.solve(A + lam * np.diag(np.diag(A) + 1e-12), g)
+                dx = yield A + lam * np.diag(np.diag(A) + 1e-12), -g
             except np.linalg.LinAlgError:
                 lam *= 10
                 continue
             rn, trial = merit_of(x + dx)
             if rn is not None and rn.size == r.size and float(rn @ rn) < phi:
                 x, r, phi, best = x + dx, rn, float(rn @ rn), trial
+                if accepted is not None:
+                    accepted(it+1,best)
                 lam = max(lam / 3, 1e-9)
                 improved = True
                 break
             lam *= 4
         if log:
-            log(f"{p.key} iteration {it}: merit {phi:.6g} damping {lam:.2e}")
+            log(f"{key} iteration {it}: merit {phi:.6g} damping {lam:.2e}")
         if not improved or lam > 1e8:
             break
-    # Refit the focus to the final form and clear apertures from its rays.
-    return fit_semi_diameters(best, t)
+    return best
 
 
 def design(p: Prescription, t: DesignTargets, v: Variables, *,

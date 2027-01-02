@@ -1856,6 +1856,7 @@ def append_saved_studio_mesh_to_gpu_scene(
     calibrated_material_id: int | None = None,
     return_index_map: bool = False,
     advanced_surface_mask=None,
+    volume_bodies=(),
     emitter_profiles=None,
     material_lineage_out=None,
     lineage_source=None,
@@ -1939,6 +1940,16 @@ def append_saved_studio_mesh_to_gpu_scene(
     # Pole caps and bevel closures can contain zero-area triangles. They have
     # no optical surface and would make the normal undefined, so omit them.
     valid = lengths > max(float(scale_m) ** 2 * 1e-12, 1e-20)
+    # A closed optical volume owns its triangles. Applying the scene's area
+    # cutoff to its micron-scale faces cuts holes through good glass. Preserve
+    # every representable face, then placed_volume_bodies checks the winding
+    # and edge pairing of the actual packed vertices.
+    for body in volume_bodies or ():
+        start, count = int(body["start"]), int(body["count"])
+        if start < 0 or count <= 0 or start + count > len(world):
+            raise ValueError("Optical volume lies outside the fixture mesh")
+        own = slice(start,start+count)
+        valid[own] = np.isfinite(lengths[own]) & (lengths[own] > 0)
     if not np.any(valid):
         raise ValueError("saved Studio mesh has no nondegenerate triangles")
     world, ids, e1, e2, cross, lengths = (

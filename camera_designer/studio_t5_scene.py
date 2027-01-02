@@ -378,7 +378,7 @@ def trace_native_studio_beams(scene: tuple, wavelengths_um, spheres, roots, *,
             or not np.isfinite(wavelengths).all() or np.any(wavelengths <= 0)
             or bounds.shape != (2, 3) or not np.isfinite(bounds).all()
             or np.any(bounds[1] <= bounds[0])
-            or type(max_bounces) is not int or not 1 <= max_bounces <= 16
+            or type(max_bounces) is not int or not 1 <= max_bounces <= 200
             or type(top_k_per_bounce) is not int or not 1 <= top_k_per_bounce <= 256
             or type(seed) is not int or not 0 <= seed <= 2147483647
             or not np.isfinite(timeout_s) or not 0 < timeout_s <= 60):

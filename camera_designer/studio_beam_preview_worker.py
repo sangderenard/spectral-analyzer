@@ -95,6 +95,8 @@ def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
         wavelengths_override=(wavelengths if archive_root is not None or band_plan is not None
                               else None))
     original_ids = np.asarray(fixture['material_ids'], np.int32)
+    fixture_faces = np.full(len(original_ids), -1, np.int64)
+    fixture_faces[retained] = stats['fixture_triangle_offset'] + np.arange(len(retained))
     native_to_laser = {stats['fixture_triangle_offset'] + i:
                        laser_materials[int(original_ids[original])]
                        for i, original in enumerate(retained)
@@ -116,6 +118,7 @@ def _prepare(payload: Path, config_path: Path, archive_root: Path | None):
     return dict(config=config, fixture=fixture, laser_materials=laser_materials, vertices=vertices, stats=stats,
                 wavelengths=wavelengths, plan_report=plan_report, scene=scene, spheres=spheres,
                 native_to_laser=native_to_laser, native_ids=native_ids, launch_scene=launch_scene,
+                fixture_faces=fixture_faces,
                 sampling=sampling, lenses=lenses, prisms=prisms, aperture_graph=aperture_graph, medium=medium,
                 bodies=bodies, slides=slides, feed=(coherent_feed(slides, launch_scene, native_ids, native_to_laser, wavelengths)
                                      if slides else None),
@@ -225,8 +228,18 @@ class BeamBursts:
     WAVES_EVERY = 8
 
     def __init__(self, payload: Path, config_path: Path, *, gpu: bool = False):
+        self._open(_prepare(payload, config_path, None), gpu)
+
+    @classmethod
+    def from_prepared(cls, job, *, gpu: bool = False):
+        """Use a prepared scene snapshot supplied by a moving bench."""
+        worker = cls.__new__(cls)
+        worker._open(job, gpu)
+        return worker
+
+    def _open(self, job, gpu):
         from camera_designer.studio_t5_scene import create_native_t5_tracer
-        self.job = _prepare(payload, config_path, None)
+        self.job = job
         if self.job is None:
             raise ValueError('a beam burst session needs a placed source')
         if gpu and self.job['bodies']:

@@ -44,11 +44,16 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
     if wavelengths_override is not None:
         selected = np.asarray(wavelengths_override, np.float64)
         from .studio_named_emitters import MAX_TRANSPORT_BANDS
-        if (transport != 'fixed:3' or selected.ndim != 1
+        # An eight-lane near-UV/visible/NIR beam bake can move its lines
+        # within the same spectral range as the eight-channel camera.
+        wide = transport == 'fixed:8' and config.get("beam_bands") is not None
+        lo, hi = (min(wavelengths), max(wavelengths)) if wide else (.38, .75)
+        if ((transport != 'fixed:3' and not wide) or selected.ndim != 1
+                or (wide and len(selected) != 8)
                 or not 1 <= len(selected) <= MAX_TRANSPORT_BANDS or
-                not np.isfinite(selected).all() or np.any(selected < .38) or
-                np.any(selected > .75) or len(set(selected.tolist())) != len(selected)):
-            raise ValueError(f'native wavelength override needs 1..{MAX_TRANSPORT_BANDS} distinct visible lanes')
+                not np.isfinite(selected).all() or np.any(selected < lo) or
+                np.any(selected > hi) or len(set(selected.tolist())) != len(selected)):
+            raise ValueError(f'native wavelength override needs distinct lanes within {lo}..{hi} um')
         wavelengths = selected.tolist()
     policy = config.get("sphere_coverage", "mesh")
     budget = None if config.get("_packaged_geometry") is True else config.get("triangle_budget", 250000)
@@ -165,6 +170,7 @@ def prepare_photo_geometry(config, vertices, material_ids, pbr, *, material_line
             scale_m=1.0, center_m=[0.0, 0.0, 0.0],
             material_authoring=fixtures.get("material_authoring"),
             emitter_profiles=fixtures.get("emitter_profiles"),
+            volume_bodies=fixtures.get("volume_bodies"),
             boundary_media=fx_boundary, optical_media=fx_optics,
             optical_outside_policy=optical_outside_policy,
             advanced_surface_mask=advanced_surface_triangles(len(np.asarray(fixtures['material_ids']).reshape(-1))),

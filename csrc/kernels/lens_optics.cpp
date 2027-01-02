@@ -38,7 +38,7 @@ inline Surface surface_at(
     s.n_after = static_cast<double>(p[off + 3]);
     s.aperture = static_cast<double>(p[off + 4]);
     s.k = static_cast<double>(p[off + 5]);
-    s.is_stop = static_cast<double>(p[off + 6]) != 0.0;
+    s.is_stop = (static_cast<int>(p[off + 6]) & 1) != 0;
     const int n_spectral = static_cast<int>(p[5]);
     const int spectral_offset = static_cast<int>(p[6]);
     const int spectral_stride = static_cast<int>(p[7]);
@@ -131,6 +131,9 @@ inline bool trace_payload(
     if (!payload || payload_len < PLENS_HEADER) return false;
     const int n = static_cast<int>(payload[1]);
     if (n <= 0 || payload_len < PLENS_HEADER + n * PLENS_STRIDE) return false;
+    /* Conic faces and stops only: a Bezier face (flag 2) belongs to T2. */
+    for (int i = 0; i < n; ++i)
+        if (static_cast<int>(payload[PLENS_HEADER + i * PLENS_STRIDE + 6]) & 2) return false;
     V3 o = origin;
     V3 d = direction;
     const double dl = d.norm();

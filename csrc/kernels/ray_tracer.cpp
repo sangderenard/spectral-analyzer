@@ -49,6 +49,7 @@
  */
 
 #include "ray_tracer.h"
+#include "plens_surface.h"
 #include "triangle_groups.h"
 #include "field_grid.h"
 #include "thread_pool.h"
@@ -4869,10 +4870,10 @@ int ray_tracer_add_scale_context(RayTracerState* st, RtScaleContext* ctx)
             if (head[0] != 14949.0f) return SK_ERR_DIM_MISMATCH;
             /* A payload with its own frame trailer is already placed: only the
              * canonical conic/spectral tables may follow the header. */
-            const double tables = head[5] > 0.0f
-                ? double(head[6]) + double(head[1]) * double(head[7])
-                : 8.0 + 8.0 * double(head[1]);
-            if (double(bytes.size()) != tables * double(sizeof(float)))
+            const int n_floats = static_cast<int>(bytes.size() / sizeof(float));
+            std::vector<float> floats(static_cast<size_t>(n_floats));
+            std::memcpy(floats.data(), bytes.data(), floats.size() * sizeof(float));
+            if (plens_payload_floats(floats.data(), n_floats) != n_floats)
                 return SK_ERR_DIM_MISMATCH;
         }
         t2_frame.origin = V3d(p[2], p[3], p[4]);
@@ -8200,6 +8201,7 @@ static inline bool apply_parametric_lens_local_from_f32(
                 payload_bytes < spectral_end * (int)sizeof(float))
             return true;
     }
+    if (plens_payload_floats(p, payload_bytes / (int)sizeof(float)) < 0) return true;
     local_trace.events.reserve(static_cast<size_t>(n_surf));
 
     int active_band = 0;
@@ -8249,7 +8251,10 @@ static inline bool apply_parametric_lens_local_from_f32(
         const double n_af = is_backward ? n_forward_before : n_forward_after;
         const double ap_r  = (double)p[sb + 4];
         const double k     = (double)p[sb + 5];
-        const bool is_stop = ((int)p[sb + 6] & 1) != 0;
+        const int flags = (int)p[sb + 6];
+        const bool is_stop = (flags & PLENS_FLAG_STOP) != 0;
+        const bool is_bezier = (flags & PLENS_FLAG_BEZIER) != 0;
+        int bezier_segment = -1;
 
         /* The stop may lie inside a ScaleContext. Yield to the native T4
          * arena at its entrance plane before seeking through the stop. The
@@ -8351,7 +8356,10 @@ static inline bool apply_parametric_lens_local_from_f32(
         {
             const double t_min = (si == 0) ? -1e-2 : 2e-7;
             double t = 1e30;
-            if (std::abs(R) < 1e-12) {
+            if (is_bezier) {
+                if (!PlensBezierFace(p, s).intersect(rp, rd, t_min, t, bezier_segment))
+                    return true;
+            } else if (std::abs(R) < 1e-12) {
                 if (std::abs(rd[0]) < 1e-12) return true;
                 t = (x_v - rp[0]) / rd[0];
             } else {
@@ -8373,7 +8381,12 @@ static inline bool apply_parametric_lens_local_from_f32(
                     const double t2   = (-B + sq) / (2.0 * A);
                     if (si == 0) {
                         /* Pick the root with smallest |t| that is >= t_min. */
-                        const bool v1 = t1 >= t_min, v2 = t2 >= t_min;
+                        /* Only the face's own sheet: the far side of a ball is
+                         * the lens's other face. */
+                        const auto on_sheet = [&](double x) {
+                            return 1.0 - kp * c * (ox + x * dx) > 0.0; };
+                        const bool v1 = t1 >= t_min && on_sheet(t1);
+                        const bool v2 = t2 >= t_min && on_sheet(t2);
                         if (v1 && v2)      t = (std::abs(t1) <= std::abs(t2)) ? t1 : t2;
                         else if (v1)       t = t1;
                         else if (v2)       t = t2;
@@ -8426,7 +8439,20 @@ static inline bool apply_parametric_lens_local_from_f32(
         /* Exact surface normal (gradient of conic implicit). */
         V3d surf_n;
         double grad_norm = 0.0;
-        if (std::abs(R) < 1e-12) {
+        PlensBezierFace::Local profile;
+        if (is_bezier) {
+            const double q = rp[1]*rp[1] + rp[2]*rp[2];
+            if (bezier_segment < 0) {
+                /* The wall of an etched step. */
+                if (!(q > 0.0)) return true;
+                surf_n = V3d(0.0, rp[1], rp[2]).normalized();
+            } else {
+                if (!PlensBezierFace(p, s).at(q, bezier_segment, profile)) return true;
+                surf_n = V3d(-1.0, 2.0*profile.hq*rp[1], 2.0*profile.hq*rp[2]);
+                grad_norm = surf_n.norm();
+                surf_n /= grad_norm;
+            }
+        } else if (std::abs(R) < 1e-12) {
             surf_n = V3d(1.0, 0.0, 0.0);
         } else {
             const double c  = 1.0 / R;
@@ -8444,7 +8470,18 @@ static inline bool apply_parametric_lens_local_from_f32(
         RtDiff34 surf_dn = RtDiff34::Zero();
         if (diff && diff->valid) {
             diff->to_plane(rd, surf_n);
-            if (diff->valid && std::abs(R) >= 1e-12 && grad_norm > 1e-14) {
+            if (diff->valid && is_bezier && bezier_segment >= 0) {
+                /* Hessian of h(y^2+z^2): 2 h' I + 4 h'' p p^T across the axis. */
+                Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+                const Eigen::Vector2d across(rp[1], rp[2]);
+                H.bottomRightCorner<2, 2>() =
+                    2.0 * profile.hq * Eigen::Matrix2d::Identity()
+                    + 4.0 * profile.hqq * across * across.transpose();
+                surf_dn = (Eigen::Matrix3d::Identity() - surf_n * surf_n.transpose())
+                        * (normal_sign / grad_norm) * H * diff->dP;
+            } else if (diff->valid && is_bezier) {
+                diff->valid = false;
+            } else if (diff->valid && std::abs(R) >= 1e-12 && grad_norm > 1e-14) {
                 const double c = 1.0 / R;
                 RtDiff34 dg = diff->dP;
                 dg.row(0) *= (1.0 + k) * c;
@@ -8495,6 +8532,8 @@ static inline bool apply_parametric_lens_local_from_f32(
             local_trace.first_cos_incident = cos_i;
             local_trace.first_eta_i = n_bf;
         }
+        if (flags & PLENS_FLAG_BARE)
+            amp *= std::sqrt(std::max(0.0, 1.0 - Rf));
         local_trace.last_cos_transmitted = cos_t;
         local_trace.last_eta_t = n_af;
         if (cos_i > EPS && cos_t > EPS)
@@ -8562,12 +8601,9 @@ static inline bool apply_parametric_lens_from_f32(
     if (n_surf < 1 || n_surf > 64 || n_spectral < 0
         || spectral_offset < 0 || spectral_stride < 0)
         return true;
-    const int surface_end = 8 + n_surf * 8;
-    const int payload_end = n_spectral > 0
-        ? spectral_offset + n_surf * spectral_stride : surface_end;
-    if (payload_end < surface_end
-        || payload_bytes < payload_end * (int)sizeof(float))
-        return true;
+    const int payload_end =
+        plens_payload_floats(p, payload_bytes / (int)sizeof(float));
+    if (payload_end < 0) return true;
     const bool canonical = payload_bytes == payload_end * (int)sizeof(float);
     const bool context_placed = context_frame && context_frame->context_id >= 0;
     if (canonical && !context_placed)
@@ -8585,15 +8621,21 @@ static inline bool apply_parametric_lens_from_f32(
         /* Native rigid-frame trailer after the canonical conic/spectral tables:
          * magic, origin xyz, local X/Y/Z axes in world coordinates. Refuse any
          * unknown trailer so a framed lens cannot silently run on the +X rail. */
-        if (payload_bytes != (payload_end + 13) * (int)sizeof(float)
+        const int trailer = payload_bytes / (int)sizeof(float) - payload_end;
+        if ((trailer != 13 && trailer != 25)
+            || payload_bytes != (payload_end + trailer) * (int)sizeof(float)
             || p[payload_end] != PLENS_FRAME_MAGIC)
             return true;
         const float* f = p + payload_end + 1;
+        /* A 25-word trailer repeats the twelve numbers as what float32 dropped,
+         * so a lens in a tight seat stands where it was declared. */
+        const auto at = [&](int i) {
+            return double(f[i]) + (trailer == 25 ? double(f[12 + i]) : 0.0); };
         frame = {
-            V3d(f[0], f[1], f[2]),
-            V3d(f[3], f[4], f[5]),
-            V3d(f[6], f[7], f[8]),
-            V3d(f[9], f[10], f[11])};
+            V3d(at(0), at(1), at(2)),
+            V3d(at(3), at(4), at(5)),
+            V3d(at(6), at(7), at(8)),
+            V3d(at(9), at(10), at(11))};
         const V3d* axes[] = {&frame.axis_x, &frame.axis_y, &frame.axis_z};
         for (const V3d* axis : axes) {
             if (!axis->allFinite() || std::abs(axis->squaredNorm() - 1.0) > 3e-5)
@@ -8609,6 +8651,9 @@ static inline bool apply_parametric_lens_from_f32(
 
     V3d local_pos = frame.to_local_point(pos);
     V3d local_dir = frame.to_local_vector(dir);
+    /* A placed lens is met from either side: the ray's own direction along the
+     * axis orders its faces, so light coming back crosses them in reverse. */
+    is_backward = local_dir.x() < 0.0;
     Eigen::Matrix3d world_from_lens;
     world_from_lens << frame.axis_x, frame.axis_y, frame.axis_z;
     if (diff) diff->rotate(world_from_lens.transpose());
@@ -8846,6 +8891,7 @@ static inline bool seek_parametric_entry_s0(
     if (n_surf < 1) return false;
 
     const int    sb   = 8;   /* s=0 surface record start */
+    if ((int)p[sb + 6] & PLENS_FLAG_BEZIER) return false;
     const double x_v  = (double)p[sb + 0];
     const double R    = (double)p[sb + 1];
     const double n_bf = (double)p[sb + 2];
@@ -20825,6 +20871,20 @@ static int pipeline_intersector(RayPipelineState& ps)
             double t_hit   = 1e18;
             int    hit_tri = -1;
             int skip_proxy_group = -1;
+            /* A ray that only grazed its T2 region is already past it: the step
+             * over the boundary is longer than the chord. It has left. */
+            if (intent.active_lens_context_id >= 0)
+                for (const auto& lens : ps.lens_contexts)
+                    if (lens.context_id == intent.active_lens_context_id) {
+                        double enter = 0.0, leave = 0.0;
+                        if (!ray_sphere_intersect(pos0, dir, lens.center, lens.radius, enter, leave)
+                            || leave <= EPS) {
+                            intent.active_lens_context_id = -1;
+                            intent.completed_lens_context_id = -1;
+                            intent.interaction_flags |= (1u << lens.context_kind);
+                        }
+                        break;
+                    }
             if (intent.completed_lens_context_id >= 0
                 && intent.completed_lens_context_id == intent.active_lens_context_id)
                 for (const auto& lens : ps.lens_contexts)
@@ -22763,6 +22823,19 @@ RayPipelineState* ray_pipeline_create(
         return nullptr;
     }
     if (ps->cfg.use_gpu_compute) {
+        for (size_t gid = 0; gid < st->tri_group_parametric_payload.size(); ++gid) {
+            const auto& bytes = st->tri_group_parametric_payload[gid];
+            if (st->tri_group_parametric_kind[gid] != TRI_PARAM_SURFACE_PARAMETRIC_LENS
+                || bytes.size() < 16 * sizeof(float)) continue;
+            const float* q = reinterpret_cast<const float*>(bytes.data());
+            if (q[0] != 14949.0f) continue;
+            for (int s = 0; s < (int)q[1] && (size_t)(16 + 8*s) * sizeof(float) <= bytes.size(); ++s)
+                if ((int)q[14 + 8*s] & (PLENS_FLAG_BEZIER | PLENS_FLAG_BARE)) {
+                    fprintf(stderr, "[T2] Bezier and bare faces require CPU stages\n");
+                    delete ps;
+                    return nullptr;
+                }
+        }
         for (const RtParametricContextFrame& placed : st->tri_group_context_frame) {
             if (placed.context_id < 0) continue;
             fprintf(stderr,

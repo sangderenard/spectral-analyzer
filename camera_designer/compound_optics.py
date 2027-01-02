@@ -48,7 +48,7 @@ Human-interest properties
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -56,6 +56,7 @@ import numpy as np
 __all__ = [
     # Elements
     "ConicSurface",
+    "BezierSurface",
     "FlatSurface",
     "ApertureStop",
     "LensHood",
@@ -493,6 +494,113 @@ class ConicSurface:
 
 
 @dataclass
+class BezierSurface(ConicSurface):
+    """Exact refracting face of revolution: a conic (R = 0: a plane) plus a
+    piecewise cubic Bezier departure along +X.
+
+    breakpoints  : increasing, from 0, in r (metres) or, when ``squared``, in r^2
+    ordinates_m  : (segments, 4) Bezier control heights
+    Beyond the last breakpoint the last height holds. Native T2 carries the same
+    table (``csrc/include/plens_surface.h``).
+    """
+    breakpoints: Sequence[float] = ()
+    ordinates_m: Sequence[Sequence[float]] = ()
+    squared: bool = False
+
+    def __post_init__(self):
+        edges = np.asarray(self.breakpoints, np.float64)
+        heights = np.asarray(self.ordinates_m, np.float64)
+        if (edges.ndim != 1 or len(edges) < 2 or edges[0] != 0. or np.any(np.diff(edges) <= 0)
+                or heights.shape != (len(edges) - 1, 4)
+                or not np.isfinite(edges).all() or not np.isfinite(heights).all()):
+            raise ValueError("a Bezier face needs increasing breakpoints from 0 and four heights a segment")
+        self._edges, self._heights = edges, heights
+
+    def table(self) -> np.ndarray:
+        rows = np.column_stack((self._edges[:-1], self._edges[1:], self._heights))
+        return np.r_[float(len(rows)), float(self.squared), rows.ravel()].astype(np.float32)
+
+    def profile(self, q: float) -> Tuple[float, float]:
+        """Height of the face over its vertex and its derivative in q = r^2."""
+        c = 1. / self.R_curvature if self.R_curvature else 0.
+        inside = 1. - (1. + self.conic_k) * c * c * q
+        if inside <= 0.:
+            return math.nan, math.nan
+        root = math.sqrt(inside)
+        h, hq = c * q / (1. + root), .5 * c / root
+        r = math.sqrt(q)
+        u = q if self.squared else r
+        if u >= self._edges[-1]:
+            return h + self._heights[-1, 3], hq
+        i = int(np.searchsorted(self._edges, u, "right")) - 1
+        width = self._edges[i + 1] - self._edges[i]
+        s = (u - self._edges[i]) / width
+        m, b = 1. - s, self._heights[i]
+        h += m*m*m*b[0] + 3.*m*m*s*b[1] + 3.*m*s*s*b[2] + s*s*s*b[3]
+        slope = 3. * (m*m*(b[1]-b[0]) + 2.*m*s*(b[2]-b[1]) + s*s*(b[3]-b[2])) / width
+        if self.squared:
+            hq += slope
+        elif r > 1e-10:
+            hq += slope / (2. * r)
+        else:
+            hq += 3. * (b[2] - 2.*b[1] + b[0]) / (width * width)
+        return h, hq
+
+    def hit(self, origin, direction) -> Optional[Tuple[float, np.ndarray]]:
+        """(distance, unit normal) where the ray meets the face, by safeguarded
+        Newton between the two conics that bound the control polygon."""
+        ends = []
+        for height in (self._heights.min(), self._heights.max()):
+            if self.R_curvature:
+                t = _conic_intersect(origin, direction, self.x_pos + height, self.R_curvature, self.conic_k)
+            else:
+                t = (self.x_pos + height - origin[0]) / direction[0] if abs(direction[0]) > _EPS else None
+            if t is None or t <= _EPS:
+                return None
+            ends.append(t)
+        a, b = min(ends) - 1e-12, max(ends) + 1e-12
+
+        def gap(t):
+            p = origin + t * direction
+            h, hq = self.profile(p[1]*p[1] + p[2]*p[2])
+            return (p[0] - self.x_pos - h,
+                    direction[0] - 2.*hq*(p[1]*direction[1] + p[2]*direction[2]), p, hq)
+
+        fa, fb = gap(a)[0], gap(b)[0]
+        if not fa * fb <= 0.:
+            return None
+        t = .5 * (a + b)
+        for _ in range(100):
+            f, df, _, _ = gap(t)
+            if (f < 0.) == (fa < 0.):
+                a = t
+            else:
+                b = t
+            step = t - f / df if df else math.nan
+            new = step if a < step < b else .5 * (a + b)
+            if new == t or abs(new - t) < 1e-18:
+                break
+            t = new
+        _, _, p, hq = gap(t)
+        normal = np.array([-1., 2.*hq*p[1], 2.*hq*p[2]])
+        return t, normal / np.linalg.norm(normal)
+
+    def refract(self, origin, direction, opl):
+        found = self.hit(origin, direction)
+        if found is None:
+            return None, None, opl, TerminationReason.MISSED_SURFACE
+        t, normal = found
+        hit = origin + t * direction
+        if self.aperture_r > 0. and math.hypot(hit[1], hit[2]) > self.aperture_r:
+            return None, None, opl, TerminationReason.VIGNETTED
+        opl += self.n_before * t
+        refracted = _snell(direction, normal, self.n_before, self.n_after)
+        if refracted is None:
+            return None, None, opl, TerminationReason.TIR
+        return hit, refracted, opl, TerminationReason.PASSED
+
+
+@dataclass
 class FlatSurface:
     """Exact refracting flat interface (R → ∞ limit).
 
@@ -702,6 +810,8 @@ class CompoundLens:
     def __init__(self) -> None:
         self._elements: List[_Element] = []
         self.hood:      Optional[LensHood] = None
+        #: Uncoated glass: native T2 keeps 1 - R (Fresnel) at every refracting face.
+        self.bare = False
 
     # ── Construction ─────────────────────────────────────────────────────────
 
@@ -1313,7 +1423,9 @@ class CompoundLens:
                                 reason = TerminationReason.PASSED
                                 d2 = refracted
             else:
-                t = _conic_intersect(o, d, el.x_pos, el.R_curvature, el.conic_k)
+                found = el.hit(o, d) if isinstance(el, BezierSurface) else None
+                t = (found and found[0]) if isinstance(el, BezierSurface) else _conic_intersect(
+                    o, d, el.x_pos, el.R_curvature, el.conic_k)
                 if t is None:
                     reason = TerminationReason.MISSED_SURFACE
                     hit = p0
@@ -1321,7 +1433,8 @@ class CompoundLens:
                 else:
                     geom_len = float(t)
                     hit = o + t * d
-                    normal = _conic_normal(hit, el.x_pos, el.R_curvature, el.conic_k)
+                    normal = (found[1] if found else
+                              _conic_normal(hit, el.x_pos, el.R_curvature, el.conic_k))
                     if el.aperture_r > 0.0 and math.hypot(hit[1], hit[2]) > el.aperture_r:
                         reason = TerminationReason.VIGNETTED
                         d2 = d
@@ -1907,8 +2020,9 @@ class CompoundLens:
           [3]  n_after
           [4]  aperture_r
           [5]  conic_k
-          [6]  flags  (bit 0 = is_stop: aperture check only, no refraction)
-          [7]  reserved
+          [6]  flags  (1 = stop: aperture check only, no refraction;
+                       2 = Bezier departure; 4 = bare glass, Fresnel loss)
+          [7]  float offset of the face's Bezier table, after the spectral tail
 
         Optional spectral tail, surface-major:
           n_before[0:n_spectral_bands], n_after[0:n_spectral_bands]
@@ -2002,20 +2116,35 @@ class CompoundLens:
                     spectral_base + 2 * n_spectral
                 ] = after
 
-        return buf
+        tables = []
+        end = buf.size
+        for i, el in enumerate(refracting):
+            off = PLENS_HEADER + i * PLENS_SURF_STRIDE
+            if isinstance(el, ApertureStop):
+                continue
+            if self.bare:
+                buf[off + 6] += 4.0
+            if isinstance(el, BezierSurface):
+                buf[off + 6] += 2.0
+                buf[off + 7] = float(end)
+                tables.append(el.table())
+                end += tables[-1].size
+        return np.concatenate((buf, *tables)).astype(np.float32)
 
     def build_native_payload(
         self,
         *,
         origin_m: Sequence[float],
         axes_world: Sequence[Sequence[float]],
+        double_frame: bool = False,
     ) -> np.ndarray:
         """Append a rigid world frame to the exact T2 conic payload.
 
         The three rows of ``axes_world`` are local +X (optical), +Y, +Z
         expressed in world coordinates. CPU T2 reads the trailer after the
         ordinary surface and spectral tables; the conic prescription remains
-        in its canonical local +X frame.
+        in its canonical local +X frame. ``double_frame`` also carries what
+        float32 drops from the twelve numbers (CPU T2).
         """
         origin = np.asarray(origin_m, np.float64)
         axes = np.asarray(axes_world, np.float64)
@@ -2025,7 +2154,10 @@ class CompoundLens:
             raise ValueError("native lens frame must be finite")
         if not np.allclose(axes @ axes.T, np.eye(3), atol=2e-6, rtol=0) or np.linalg.det(axes) < 1 - 2e-6:
             raise ValueError("native lens frame must be a proper orthonormal frame")
-        trailer = np.r_[PLENS_FRAME_MAGIC, origin, axes.reshape(-1)].astype(np.float32)
+        exact = np.r_[origin, axes.reshape(-1)]
+        trailer = np.r_[PLENS_FRAME_MAGIC, exact].astype(np.float32)
+        if double_frame:
+            trailer = np.r_[trailer, (exact - exact.astype(np.float32).astype(np.float64)).astype(np.float32)]
         return np.r_[self.build_gpu_payload(), trailer].astype(np.float32)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
@@ -2047,6 +2179,11 @@ class CompoundLens:
                     n_before_spectral=el.n_after_spectral,
                     n_after_spectral=el.n_before_spectral,
                 ))
+            elif isinstance(el, BezierSurface):
+                rev.append(replace(
+                    el, n_before=el.n_after, n_after=el.n_before,
+                    n_before_spectral=el.n_after_spectral,
+                    n_after_spectral=el.n_before_spectral))
             elif isinstance(el, ConicSurface):
                 rev.append(ConicSurface(
                     x_pos=float(el.x_pos),
@@ -2077,6 +2214,11 @@ class CompoundLens:
                     n_before_spectral=el.n_after_spectral,
                     n_after_spectral=el.n_before_spectral,
                 )))
+            elif isinstance(el, BezierSurface):
+                rev.append((idx, replace(
+                    el, n_before=el.n_after, n_after=el.n_before,
+                    n_before_spectral=el.n_after_spectral,
+                    n_after_spectral=el.n_before_spectral)))
             elif isinstance(el, ConicSurface):
                 rev.append((idx, ConicSurface(
                     x_pos=float(el.x_pos),
